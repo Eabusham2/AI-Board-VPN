@@ -268,7 +268,7 @@ type legacyForwardingBackend struct {
 	filter  *iptOwnedSnapshot
 }
 
-func legacyForwardingBackends(ctx context.Context, c cfg) ([]*legacyForwardingBackend, bool, error) {
+func legacyForwardingBackends(ctx context.Context, c cfg, repairPolicy bool) ([]*legacyForwardingBackend, bool, error) {
 	if exec.CommandContext(ctx, "nft", "-j", "list", "tables").Run() == nil {
 		return nil, false, nil
 	}
@@ -277,6 +277,7 @@ func legacyForwardingBackends(ctx context.Context, c cfg) ([]*legacyForwardingBa
 		return nil, true, fmt.Errorf("legacy forwarding requires verified ingress: %w", err)
 	}
 	var backends []*legacyForwardingBackend
+	repairDenials := map[*legacyForwardingBackend]*enrollmentIPTGuardState{}
 	for _, family := range ingress {
 		backend := &legacyForwardingBackend{command: family.command, ipv6: strings.HasPrefix(family.command, "ip6")}
 		rows, err := iptTableListing(ctx, backend.command, "nat")
@@ -317,11 +318,27 @@ func legacyForwardingBackends(ctx context.Context, c cfg) ([]*legacyForwardingBa
 			}
 			for _, chain := range legacyPolicyChains() {
 				if !legacyPolicyHookPrecedesAccepts(rows, chain, denial) {
-					return nil, true, errors.New("legacy administrative policy no longer precedes permissive rules")
+					if !repairPolicy || chain.name != legacyAdminFilterChain {
+						return nil, true, errors.New("legacy administrative policy no longer precedes permissive rules")
+					}
+					_, _, err = legacyPolicyHookReorder(backend.filter, denial, c.WANInterface)
+					if err != nil {
+						return nil, true, err
+					}
+					repairDenials[backend] = denial
 				}
 			}
 		}
 		backends = append(backends, backend)
+	}
+	// Validate both address families before any repair changes an owned hook.
+	for _, backend := range backends {
+		if denial := repairDenials[backend]; denial != nil {
+			backend.filter, err = reorderLegacyPolicyHook(ctx, backend.command, c.WANInterface, backend.filter, denial)
+			if err != nil {
+				return nil, true, err
+			}
+		}
 	}
 	return backends, true, nil
 }
@@ -350,6 +367,87 @@ func legacyPolicyHookPrecedesAccepts(rows [][]string, chain iptOwnedChain, denia
 		}
 	}
 	return false
+}
+
+// Only a validated administrative FORWARD hook may move, and only behind the
+// already first, owned enrollment denial. Foreign rules retain their exact order.
+func legacyPolicyHookReorder(before *iptOwnedSnapshot, denial *enrollmentIPTGuardState, wan string) (string, [][]string, error) {
+	chains := legacyPolicyChains()
+	for _, chain := range chains {
+		if !before.owned[chain.name] || !legacyPolicyRowsOrdered(before.bodies[chain.name], chain.name, wan) {
+			return "", nil, errors.New("administrative hook repair requires unchanged narrow denial ownership")
+		}
+	}
+	chain := chains[1]
+	if legacyPolicyHookPrecedesAccepts(before.rows, chain, denial) {
+		return "", before.rows, nil
+	}
+	var guardHook []string
+	for _, guard := range enrollmentIPTGuardChains {
+		if guard.parent == chain.parent && denial.owned[guard.name] && denial.first[guard.name] {
+			guardHook = enrollmentIPTGuardHook(guard.parent)
+			if denial.compat {
+				guardHook = enrollmentCompatIPTGuardHook(guard.parent)
+			}
+		}
+	}
+	first, hooks := true, 0
+	expected := make([][]string, 0, len(before.rows))
+	for _, row := range before.rows {
+		if row[0] == "-A" && row[1] == chain.parent && first {
+			if guardHook == nil || !reflect.DeepEqual(row, guardHook) {
+				return "", nil, errors.New("administrative hook repair requires the enrollment denial first")
+			}
+			first = false
+		}
+		if reflect.DeepEqual(row, chain.hook) {
+			hooks++
+			continue
+		}
+		expected = append(expected, row)
+		if reflect.DeepEqual(row, guardHook) {
+			expected = append(expected, chain.hook)
+		}
+	}
+	if first || hooks != 1 {
+		return "", nil, errors.New("administrative hook repair source changed")
+	}
+	var batch strings.Builder
+	batch.WriteString("*filter\n")
+	iptWriteRow(&batch, append([]string{"-D", chain.parent}, chain.hook[2:]...))
+	iptWriteRow(&batch, append([]string{"-I", chain.parent, "2"}, chain.hook[2:]...))
+	batch.WriteString("COMMIT\n")
+	return batch.String(), expected, nil
+}
+
+func reorderLegacyPolicyHook(ctx context.Context, command, wan string, before *iptOwnedSnapshot, denial *enrollmentIPTGuardState) (*iptOwnedSnapshot, error) {
+	batch, expected, err := legacyPolicyHookReorder(before, denial, wan)
+	if err != nil || batch == "" {
+		return before, err
+	}
+	if _, err := enrollmentFirewallCommand(ctx, command+"-restore", batch, "-w", "2", "--test", "--noflush"); err != nil {
+		return nil, fmt.Errorf("administrative hook repair preflight: %w", err)
+	}
+	current, err := iptTableListing(ctx, command, "filter")
+	if err != nil || !reflect.DeepEqual(current, before.rows) {
+		return nil, errors.New("administrative hook repair source changed before application")
+	}
+	if _, err := enrollmentFirewallCommand(ctx, command+"-restore", batch, "-w", "2", "--noflush"); err != nil {
+		return nil, err
+	}
+	rows, err := iptTableListing(ctx, command, "filter")
+	if err != nil || !reflect.DeepEqual(rows, expected) {
+		return nil, errors.New("administrative hook repair changed an unrelated rule or priority")
+	}
+	after, err := inspectIPTOwned(rows, legacyPolicyChains())
+	if err != nil || !bytes.Equal(before.legacy, after.legacy) {
+		return nil, errors.New("administrative hook repair changed foreign ownership")
+	}
+	denial, err = readEnrollmentIPTGuard(ctx, command, wan)
+	if err != nil || !legacyPolicyHookPrecedesAccepts(rows, legacyPolicyChains()[1], denial) {
+		return nil, errors.New("administrative hook repair priority is unconfirmed")
+	}
+	return after, nil
 }
 
 func validateLegacyNAT(state *iptOwnedSnapshot, c cfg, ipv6 bool) error {
@@ -404,11 +502,19 @@ func legacyNATDesired(state *iptOwnedSnapshot, wan string) map[string][][]string
 }
 
 func withLegacyForwarding(c cfg, change func(context.Context, []*legacyForwardingBackend) error) (bool, error) {
+	return withLegacyForwardingPolicy(c, false, change)
+}
+
+func withLegacyForwardingWrite(c cfg, change func(context.Context, []*legacyForwardingBackend) error) (bool, error) {
+	return withLegacyForwardingPolicy(c, true, change)
+}
+
+func withLegacyForwardingPolicy(c cfg, repairPolicy bool, change func(context.Context, []*legacyForwardingBackend) error) (bool, error) {
 	iptMutationMu.Lock()
 	defer iptMutationMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	backends, enabled, err := legacyForwardingBackends(ctx, c)
+	backends, enabled, err := legacyForwardingBackends(ctx, c, repairPolicy)
 	if err != nil || !enabled {
 		return enabled, err
 	}
@@ -416,7 +522,7 @@ func withLegacyForwarding(c cfg, change func(context.Context, []*legacyForwardin
 }
 
 func ensureLegacyForwarding(c cfg) (bool, error) {
-	return withLegacyForwarding(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
+	return withLegacyForwardingWrite(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
 		wants := make([]map[string][][]string, len(backends))
 		for index, backend := range backends {
 			want := legacyNATDesired(backend.nat, c.WANInterface)
@@ -432,7 +538,7 @@ func ensureLegacyForwarding(c cfg) (bool, error) {
 }
 
 func applyLegacyPeerForward(c cfg, ip net.IP, request *common.ForwardRequest) (bool, error) {
-	return withLegacyForwarding(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
+	return withLegacyForwardingWrite(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
 		if !legacyTunnelTarget(c, ip) {
 			return errors.New("legacy forwarding target is outside the tunnel")
 		}
@@ -487,7 +593,7 @@ func uniqueLegacyRows(rows [][]string) [][]string {
 }
 
 func applyLegacyAdminPolicy(c cfg, state adminPersistentState, lan4, lan6 string) (bool, error) {
-	return withLegacyForwarding(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
+	return withLegacyForwardingWrite(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
 		wants := make([]map[string][][]string, len(backends))
 		for index, backend := range backends {
 			var err error
@@ -531,7 +637,7 @@ func legacyAdminDNATRules(c cfg, state adminPersistentState, ipv6 bool) ([][]str
 }
 
 func applyLegacyAdminForwards(c cfg, state adminPersistentState) (bool, error) {
-	return withLegacyForwarding(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
+	return withLegacyForwardingWrite(c, func(ctx context.Context, backends []*legacyForwardingBackend) error {
 		wants := make([]map[string][][]string, len(backends))
 		for index, backend := range backends {
 			want := legacyNATDesired(backend.nat, c.WANInterface)
@@ -547,7 +653,7 @@ func applyLegacyAdminForwards(c cfg, state adminPersistentState) (bool, error) {
 }
 
 func (s *adminForwardingExtensionServer) applyLegacyProtectedDMZ(dmz *adminProtectedDMZ) (bool, error) {
-	return withLegacyForwarding(s.cfg, func(ctx context.Context, backends []*legacyForwardingBackend) error {
+	return withLegacyForwardingWrite(s.cfg, func(ctx context.Context, backends []*legacyForwardingBackend) error {
 		var target net.IP
 		var protocols, ranges []string
 		if dmz != nil && dmz.Enabled {
