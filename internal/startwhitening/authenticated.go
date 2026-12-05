@@ -39,7 +39,17 @@ func (g *cipherGuard) adopt(closer io.Closer) error {
 	}
 	return nil
 }
-func (g *cipherGuard) close(closer io.Closer, cipher io.Closer) error {
+func (g *cipherGuard) current(closer io.Closer) bool {
+	if g.closed.Load() || g.raw == nil || g.raw.owner == nil {
+		return false
+	}
+	o := g.raw.owner
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return !o.closed && o.ctx.Err() == nil && o.generation == g.raw.generation && o.conns[g.raw] == closer
+}
+
+func (g *cipherGuard) close(closer io.Closer, cipher io.Closer, retire func()) error {
 	g.once.Do(func() {
 		defer close(g.closeDone)
 		g.closed.Store(true)
@@ -47,6 +57,9 @@ func (g *cipherGuard) close(closer io.Closer, cipher io.Closer) error {
 		g.readMu.Lock()
 		g.writeMu.Lock()
 		second := cipher.Close()
+		if retire != nil {
+			retire()
+		}
 		g.writeMu.Unlock()
 		g.readMu.Unlock()
 		o := g.raw.owner
@@ -82,7 +95,7 @@ func OwnAuthenticatedStream(raw *Conn, cipher net.Conn) (*AuthenticatedStream, e
 func (c *AuthenticatedStream) Read(b []byte) (int, error) {
 	c.guard.readMu.Lock()
 	defer c.guard.readMu.Unlock()
-	if c.guard.closed.Load() {
+	if !c.guard.current(c) {
 		return 0, net.ErrClosed
 	}
 	return c.Conn.Read(b)
@@ -90,12 +103,36 @@ func (c *AuthenticatedStream) Read(b []byte) (int, error) {
 func (c *AuthenticatedStream) Write(b []byte) (int, error) {
 	c.guard.writeMu.Lock()
 	defer c.guard.writeMu.Unlock()
-	if c.guard.closed.Load() {
+	if !c.guard.current(c) {
 		return 0, net.ErrClosed
 	}
 	return c.Conn.Write(b)
 }
-func (c *AuthenticatedStream) Close() error                  { return c.guard.close(c, c.Conn) }
+
+func (c *AuthenticatedStream) ReadAuthenticatedStream(operation func(net.Conn) error) error {
+	c.guard.readMu.Lock()
+	defer c.guard.readMu.Unlock()
+	if !c.guard.current(c) {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated stream read")
+	}
+	return operation(c.Conn)
+}
+
+func (c *AuthenticatedStream) WriteAuthenticatedStream(operation func(net.Conn) error) error {
+	c.guard.writeMu.Lock()
+	defer c.guard.writeMu.Unlock()
+	if !c.guard.current(c) {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated stream write")
+	}
+	return operation(c.Conn)
+}
+func (c *AuthenticatedStream) Close() error                  { return c.guard.close(c, c.Conn, nil) }
 func (c *AuthenticatedStream) SetDeadline(t time.Time) error { return c.guard.raw.SetDeadline(t) }
 func (c *AuthenticatedStream) SetReadDeadline(t time.Time) error {
 	return c.guard.raw.SetReadDeadline(t)
@@ -107,7 +144,7 @@ func (c *AuthenticatedStream) SetWriteDeadline(t time.Time) error {
 type AuthenticatedPacket struct {
 	net.PacketConn
 	guard   cipherGuard
-	scratch []byte // private ciphertext buffer, protected by readMu
+	scratch []byte // authenticated plaintext, protected by readMu
 }
 
 func OwnAuthenticatedPacket(raw *Conn, cipher net.PacketConn) (*AuthenticatedPacket, error) {
@@ -123,7 +160,7 @@ func OwnAuthenticatedPacket(raw *Conn, cipher net.PacketConn) (*AuthenticatedPac
 func (c *AuthenticatedPacket) ReadFrom(b []byte) (int, net.Addr, error) {
 	c.guard.readMu.Lock()
 	defer c.guard.readMu.Unlock()
-	if c.guard.closed.Load() {
+	if !c.guard.current(c) {
 		return 0, nil, net.ErrClosed
 	}
 	// A caller's plaintext buffer may be smaller than the encrypted frame.
@@ -143,12 +180,47 @@ func (c *AuthenticatedPacket) ReadFrom(b []byte) (int, net.Addr, error) {
 func (c *AuthenticatedPacket) WriteTo(b []byte, a net.Addr) (int, error) {
 	c.guard.writeMu.Lock()
 	defer c.guard.writeMu.Unlock()
-	if c.guard.closed.Load() {
+	if !c.guard.current(c) {
 		return 0, net.ErrClosed
 	}
 	return c.PacketConn.WriteTo(b, a)
 }
-func (c *AuthenticatedPacket) Close() error                  { return c.guard.close(c, c.PacketConn) }
+
+// Packet adapters execute the original cipher's complete-frame operation under
+// the same direction lock, owner generation and Close boundary as scalar I/O.
+// The callback must not retain the cipher or expose its upstream transport.
+func (c *AuthenticatedPacket) ReadAuthenticatedPacket(operation func(net.PacketConn) error) error {
+	c.guard.readMu.Lock()
+	defer c.guard.readMu.Unlock()
+	if !c.guard.current(c) {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated packet read")
+	}
+	return operation(c.PacketConn)
+}
+
+func (c *AuthenticatedPacket) WriteAuthenticatedPacket(operation func(net.PacketConn) error) error {
+	c.guard.writeMu.Lock()
+	defer c.guard.writeMu.Unlock()
+	if !c.guard.current(c) {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated packet write")
+	}
+	return operation(c.PacketConn)
+}
+
+func (c *AuthenticatedPacket) Close() error {
+	return c.guard.close(c, c.PacketConn, func() {
+		// Still inside close's once and both direction locks. No concurrent
+		// Close or owner Reset can acknowledge before this plaintext is gone.
+		clear(c.scratch)
+		c.scratch = nil
+	})
+}
 func (c *AuthenticatedPacket) SetDeadline(t time.Time) error { return c.guard.raw.SetDeadline(t) }
 func (c *AuthenticatedPacket) SetReadDeadline(t time.Time) error {
 	return c.guard.raw.SetReadDeadline(t)

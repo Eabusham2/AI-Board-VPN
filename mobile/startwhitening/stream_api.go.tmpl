@@ -1,0 +1,88 @@
+package routervpnwhitening
+
+import (
+	"net"
+
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/startwhitening"
+	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
+)
+
+func ownStreamAPI(raw *startwhitening.Conn, cipher net.Conn) (net.Conn, error) {
+	owned, err := startwhitening.OwnAuthenticatedStream(raw, cipher)
+	if err != nil {
+		return nil, err
+	}
+	_, reader := cipher.(N.ExtendedReader)
+	_, writer := cipher.(N.ExtendedWriter)
+	if !reader || !writer {
+		return owned, nil
+	}
+	_, waiter := cipher.(N.ReadWaiter)
+	return &authenticatedStreamAPI{AuthenticatedStream: owned, waiter: waiter,
+		front: N.CalculateFrontHeadroom(cipher), rear: N.CalculateRearHeadroom(cipher)}, nil
+}
+
+// Direct buffer capabilities belong to the vetted authenticated cipher. Every
+// invocation remains inside the original std-only owner's direction lock.
+type authenticatedStreamAPI struct {
+	*startwhitening.AuthenticatedStream
+	waiter      bool
+	front, rear int
+}
+
+func (c *authenticatedStreamAPI) ReadBuffer(buffer *buf.Buffer) error {
+	return c.ReadAuthenticatedStream(func(cipher net.Conn) error {
+		return cipher.(N.ExtendedReader).ReadBuffer(buffer)
+	})
+}
+
+func (c *authenticatedStreamAPI) WriteBuffer(buffer *buf.Buffer) error {
+	called := false
+	defer func() {
+		if !called {
+			buffer.Release()
+		}
+	}()
+	return c.WriteAuthenticatedStream(func(cipher net.Conn) error {
+		called = true
+		buffer = (N.ReadWaitOptions{FrontHeadroom: c.front, RearHeadroom: c.rear}).Copy(buffer)
+		return cipher.(N.ExtendedWriter).WriteBuffer(buffer)
+	})
+}
+
+func (c *authenticatedStreamAPI) FrontHeadroom() int { return c.front }
+func (c *authenticatedStreamAPI) RearHeadroom() int  { return c.rear }
+func (c *authenticatedStreamAPI) CreateReadWaiter() (N.ReadWaiter, bool) {
+	if !c.waiter {
+		return nil, false
+	}
+	return &authenticatedStreamReadWaiter{owner: c}, true
+}
+
+type authenticatedStreamReadWaiter struct {
+	owner *authenticatedStreamAPI
+	inner N.ReadWaiter
+	err   error
+}
+
+func (w *authenticatedStreamReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	needCopy = true
+	w.err = w.owner.ReadAuthenticatedStream(func(cipher net.Conn) error {
+		w.inner = cipher.(N.ReadWaiter)
+		needCopy = w.inner.InitializeReadWaiter(options)
+		return nil
+	})
+	return
+}
+
+func (w *authenticatedStreamReadWaiter) WaitReadBuffer() (buffer *buf.Buffer, err error) {
+	if w.err != nil {
+		return nil, w.err
+	}
+	err = w.owner.ReadAuthenticatedStream(func(net.Conn) error {
+		buffer, err = w.inner.WaitReadBuffer()
+		return err
+	})
+	return
+}

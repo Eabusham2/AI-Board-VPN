@@ -1,0 +1,81 @@
+package routervpnwhitening
+
+import (
+	"net"
+
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/startwhitening"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+func ownPacketAPI(raw *startwhitening.Conn, cipher N.NetPacketConn) (net.PacketConn, error) {
+	owned, err := startwhitening.OwnAuthenticatedPacket(raw, cipher)
+	if err != nil {
+		return nil, err
+	}
+	return &authenticatedPacketAPI{AuthenticatedPacket: owned,
+		front: N.CalculateFrontHeadroom(cipher), rear: N.CalculateRearHeadroom(cipher)}, nil
+}
+
+// Only authenticated packet operations escape the std-only owner. No physical
+// socket, Upstream, replaceable-reader or raw-descriptor method is forwarded.
+type authenticatedPacketAPI struct {
+	*startwhitening.AuthenticatedPacket
+	front, rear int
+}
+
+func (c *authenticatedPacketAPI) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+	err = c.ReadAuthenticatedPacket(func(cipher net.PacketConn) error {
+		packets := cipher.(N.NetPacketConn)
+		if buffer.FreeLen() >= 65535 {
+			destination, err = packets.ReadPacket(buffer)
+			return err
+		}
+		// A plaintext size hint must never truncate the ciphertext before MAC
+		// validation. Only a successfully authenticated frame reaches caller.
+		frame := buf.NewSize(65535)
+		defer frame.Release()
+		destination, err = packets.ReadPacket(frame)
+		if err == nil {
+			buffer.Truncate(copy(buffer.FreeBytes(), frame.Bytes()))
+		}
+		return err
+	})
+	return
+}
+
+func (c *authenticatedPacketAPI) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer func() { buffer.Release() }()
+	return c.WriteAuthenticatedPacket(func(cipher net.PacketConn) error {
+		buffer = (N.ReadWaitOptions{FrontHeadroom: c.front, RearHeadroom: c.rear}).Copy(buffer)
+		return cipher.(N.NetPacketConn).WritePacket(buffer, destination)
+	})
+}
+
+func (c *authenticatedPacketAPI) FrontHeadroom() int { return c.front }
+func (c *authenticatedPacketAPI) RearHeadroom() int  { return c.rear }
+func (c *authenticatedPacketAPI) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	return &authenticatedPacketReadWaiter{owner: c}, true
+}
+
+type authenticatedPacketReadWaiter struct {
+	owner   *authenticatedPacketAPI
+	options N.ReadWaitOptions
+}
+
+func (w *authenticatedPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	w.options = options
+	return false
+}
+
+func (w *authenticatedPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	buffer := w.options.NewBufferSize(65535)
+	destination, err := w.owner.ReadPacket(buffer)
+	if err != nil {
+		buffer.Release()
+		return nil, M.Socksaddr{}, err
+	}
+	w.options.PostReturn(buffer)
+	return buffer, destination, nil
+}

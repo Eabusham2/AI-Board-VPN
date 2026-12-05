@@ -163,7 +163,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			_ = cipher.Close()
 			return nil, err
 		}
-		return startwhitening.OwnAuthenticatedStream(raw, cipher)
+		return ownStreamAPI(raw, cipher)
 	case N.NetworkUDP:
 		if h.uotClient != nil {
 			return h.uotClient.DialContext(ctx, network, destination)
@@ -172,7 +172,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		packet, err := startwhitening.OwnAuthenticatedPacket(raw, h.method.DialPacketConn(raw))
+		packet, err := ownPacketAPI(raw, h.method.DialPacketConn(raw))
 		if err != nil {
 			return nil, err
 		}
@@ -192,7 +192,7 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return startwhitening.OwnAuthenticatedPacket(raw, h.method.DialPacketConn(raw))
+	return ownPacketAPI(raw, h.method.DialPacketConn(raw))
 }
 func (h *Outbound) InterfaceUpdated(context.Context) { h.owner.Reset() }
 func (h *Outbound) Close() error                     { return h.owner.Close() }
