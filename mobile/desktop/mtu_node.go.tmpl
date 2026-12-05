@@ -912,7 +912,9 @@ func routerVPNRunNodeMTUTypedFamiliesCapturedPurpose(parent context.Context, dir
 			primaryFailure = routerVPNNodeFailure("command", primaryFailure)
 		}
 		defer func() {
-			if runtime.GOOS == "windows" && primaryFailure != nil {
+			// Retirement may fail after activation has already failed. Keep the
+			// activation error so a closed policy's readback cannot hide its cause.
+			if primaryFailure != nil && !errors.Is(failure, primaryFailure) {
 				failure = errors.Join(primaryFailure, failure)
 			}
 		}()

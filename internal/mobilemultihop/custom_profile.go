@@ -11,6 +11,7 @@ import (
 	"router-vpn/internal/common"
 	"router-vpn/internal/mobilepq"
 	"router-vpn/internal/multihoprelay"
+	"router-vpn/internal/nativecomposite"
 )
 
 // Unit inputs are private source files, never caller-supplied runnable graphs.
@@ -77,6 +78,50 @@ func customUnitProfile(profile map[string]any) map[string]any {
 	return unit
 }
 
+// A named-device SS receiver and its Hysteria carrier share the paired Router.
+// The source declaration binds the original endpoint, port and key to that
+// exact node. Once inside its encrypted carrier, use that same receiver's
+// loopback endpoint rather than depending on the router's WAN hairpin NAT.
+func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, profile map[string]any) bool {
+	if unit.Mode != "shadowsocks" || node == nil || carrier == nil || carrier.mode != "hysteria2" ||
+		node.inputs.ProfileJSON != carrier.inputs.ProfileJSON || profile["node_kind"] != "router-vpn" {
+		return false
+	}
+	endpoint := predecessorText(profile, "endpoint")
+	if !wireGuardServerIP(endpoint) {
+		return false
+	}
+	assets, err := nodeProfileAssets(unit.Files)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		for _, value := range assets {
+			clear(value)
+		}
+	}()
+	claim := assets[nativecomposite.SSServiceAsset]
+	if nativecomposite.ValidateSSServiceCompanion(assets["sing-box.json"], claim, predecessorText(profile, "node_proof_id")) != nil {
+		return false
+	}
+	var authority map[string]any
+	if exactJSON(claim, &authority, 16384) != nil || authority["schema"] != float64(2) ||
+		authority["owner_kind"] != "named-device-native" || authority["endpoint"] != endpoint {
+		return false
+	}
+	var next map[string]any
+	if exactJSON([]byte(carrier.Config()), &next, 4<<20) != nil {
+		return false
+	}
+	for _, raw := range next["outbounds"].([]any) {
+		row := raw.(map[string]any)
+		if row["tag"] == "proxy" {
+			return row["type"] == "hysteria2" && row["server"] == endpoint && row["detour"] == nil
+		}
+	}
+	return false
+}
+
 func readCustomTransportSource(files map[string][]byte, profile map[string]any) (customTransportSource, error) {
 	var source customTransportSource
 	order, err := customTransportOrder(profile)
@@ -110,11 +155,17 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 	if !multihoprelay.ValidLayerMode(layer) && layer != "" || (layer == "") != (start == "") {
 		return "", errors.New("ordered CUSTOM requires its exact optional outer Start Layer source")
 	}
+	compiledUnits := make([]*NodeProfile, len(source.Units))
 	for position, unit := range source.Units {
 		compiled, err := NewNodeProfile(unit.Mode, unit.Files, string(profileJSON), "", bootstrap)
 		if err != nil {
 			return "", fmt.Errorf("CUSTOM transport %d (%s) source: %w", position+1, unit.Mode, err)
 		}
+		compiledUnits[position] = compiled
+	}
+	for position, unit := range source.Units {
+		compiled := compiledUnits[position]
+		localPeer := position+1 < len(compiledUnits) && customLocalSSPeer(unit, compiled, compiledUnits[position+1], neutral)
 		var original map[string]any
 		if exactJSON([]byte(compiled.Config()), &original, 4<<20) != nil {
 			return "", customTransportError
@@ -168,6 +219,9 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 						return "", customTransportError
 					}
 					row["detour"] = next
+					if localPeer && old == "proxy" && row["type"] == "shadowsocks" && row["server"] == profile["endpoint"] {
+						row["server"] = "127.0.0.1"
+					}
 				}
 				values, _ := graph[family].([]any)
 				graph[family] = append(values, row)
@@ -273,6 +327,17 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 					}
 					if field == "detour" && next != "" && text == next {
 						boundary[name] = true
+						if row["server"] == "127.0.0.1" && mode == "shadowsocks" && name == "proxy" {
+							carrier := p.nodes[next]
+							endpoint := predecessorText(profile, "endpoint")
+							if position+1 >= len(order) || order[position+1] != "hysteria2" || !wireGuardServerIP(endpoint) ||
+								carrier == nil || carrier["type"] != "hysteria2" || carrier["server"] != endpoint {
+								return customTransportError
+							}
+							// Validate the original public peer in this disposable
+							// reconstruction; the runtime retains loopback+detour.
+							row["server"] = endpoint
+						}
 						delete(row, field)
 						continue
 					}
