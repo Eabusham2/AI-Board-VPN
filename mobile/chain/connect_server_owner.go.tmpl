@@ -252,42 +252,39 @@ func (c *Capture) ServerConnectionRetirement(original net.Conn) func(context.Con
 	}
 	return c.serverConnectionRetirement(original)
 }
-func serverConnectionPath(original net.Conn) ([]net.Conn, *ownedConn, *startwhitening.StreamGuard, *startwhitening.AuthenticatedStream) {
+func serverConnectionPath(original net.Conn) ([]net.Conn, *ownedConn, startwhitening.JoinedStreamRetirement) {
 	var path []net.Conn
 	current := original
 	for i := 0; i < 16; i++ {
 		if current == nil {
-			return nil, nil, nil, nil
+			return nil, nil, nil
 		}
 		value := reflect.ValueOf(current)
 		if value.Kind() != reflect.Pointer || value.IsNil() {
-			return nil, nil, nil, nil
+			return nil, nil, nil
 		}
 		for _, prior := range path {
 			if prior == current {
-				return nil, nil, nil, nil
+				return nil, nil, nil
 			}
 		}
 		path = append(path, current)
 		if owned, ok := current.(*ownedConn); ok {
-			return path, owned, nil, nil
+			return path, owned, nil
 		}
-		if guard, ok := current.(*startwhitening.StreamGuard); ok {
-			return path, nil, guard, nil
-		}
-		if authenticated, ok := current.(*startwhitening.AuthenticatedStream); ok {
-			return path, nil, nil, authenticated
+		if guard, ok := current.(startwhitening.JoinedStreamRetirement); ok {
+			return path, nil, guard
 		}
 		upstream, ok := current.(interface{ Upstream() any })
 		if !ok {
-			return nil, nil, nil, nil
+			return nil, nil, nil
 		}
 		current, ok = upstream.Upstream().(net.Conn)
 		if !ok {
-			return nil, nil, nil, nil
+			return nil, nil, nil
 		}
 	}
-	return nil, nil, nil, nil
+	return nil, nil, nil
 }
 
 // Error membership is by original object, never errno/message matching. Only
@@ -321,9 +318,9 @@ func serverRetirementErrors(original, actual error, depth int) bool {
 	return false
 }
 func (c *Capture) serverConnectionRetirement(original net.Conn) func(context.Context, net.Conn, error) error {
-	path, connection, guard, authenticated := serverConnectionPath(original)
+	path, connection, guard := serverConnectionPath(original)
 	var joinedGuard func(context.Context) error
-	if c != nil && c.self == c && c.middle != nil && c.middle.self == c.middle && (guard != nil || authenticated != nil) {
+	if c != nil && c.self == c && c.middle != nil && c.middle.self == c.middle && guard != nil {
 		c.middle.mu.Lock()
 		if len(c.middle.operations) <= operationLimit {
 			for candidate := range c.middle.operations {
@@ -333,12 +330,7 @@ func (c *Capture) serverConnectionRetirement(original net.Conn) func(context.Con
 				if known == nil {
 					continue
 				}
-				var joined func(context.Context) error
-				if guard != nil {
-					joined = guard.CaptureJoinedRetirement(known)
-				} else {
-					joined = authenticated.CaptureJoinedRetirement(known)
-				}
+				joined := startwhitening.CaptureJoinedStreamRetirement(guard, known)
 				if joined != nil {
 					if connection != nil {
 						c.middle.mu.Unlock()
@@ -383,8 +375,8 @@ func (c *Capture) serverConnectionRetirement(original net.Conn) func(context.Con
 		if ctx == nil || ctx.Err() != nil || actual != original || c.self != c || c.server != server || server.self != server || c.middle != owner || owner.self != owner || owner.capture != c || server.policy != policy || !reflect.DeepEqual(server.capture, source) || server.lower.Load() != lower || c.final != final || c.finalSS != finalSS || c.finalWhitening != finalWhitening || c.finalManager != finalManager {
 			return errCapture
 		}
-		current, owned, actualGuard, actualAuthenticated := serverConnectionPath(actual)
-		if actualGuard != guard || actualAuthenticated != authenticated || (guard == nil && authenticated == nil && owned != connection) || ((guard != nil || authenticated != nil) && (joinedGuard == nil || joinedGuard(ctx) != nil)) || len(current) != len(path) {
+		current, owned, actualGuard := serverConnectionPath(actual)
+		if actualGuard != guard || (guard == nil && owned != connection) || (guard != nil && (joinedGuard == nil || joinedGuard(ctx) != nil)) || len(current) != len(path) {
 			return errCapture
 		}
 		for i := range path {

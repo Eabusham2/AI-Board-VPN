@@ -33,9 +33,88 @@ func (c *routerVPNInboundStream) Close() error {
 func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 	DialConn(net.Conn, M.Socksaddr) (net.Conn, error)
 }, destination M.Socksaddr) (net.Conn, error) {
-	return startwhitening.DialAuthenticatedStream(ctx, raw, func(owned net.Conn) (net.Conn, error) {
-		return method.DialConn(owned, destination)
+	var cipher net.Conn
+	owned, err := startwhitening.DialAuthenticatedStream(ctx, raw, func(physical net.Conn) (net.Conn, error) {
+		var err error
+		cipher, err = method.DialConn(physical, destination)
+		return cipher, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	_, reader := cipher.(N.ExtendedReader)
+	_, writer := cipher.(N.ExtendedWriter)
+	if !reader || !writer {
+		return owned, nil
+	}
+	_, waiter := cipher.(N.ReadWaiter)
+	return &routerVPNStreamGuard{StreamGuard: owned.(*startwhitening.StreamGuard), waiter: waiter,
+		frontHeadroom: N.CalculateFrontHeadroom(cipher), rearHeadroom: N.CalculateRearHeadroom(cipher)}, nil
+}
+
+// Preserve only the actual authenticated cipher's buffer capabilities. Each
+// operation stays inside the original guard's direction lock and Close join.
+type routerVPNStreamGuard struct {
+	*startwhitening.StreamGuard
+	waiter                      bool
+	frontHeadroom, rearHeadroom int
+}
+
+func (c *routerVPNStreamGuard) ReadBuffer(buffer *buf.Buffer) error {
+	return c.ReadAuthenticatedStream(func(cipher net.Conn) error {
+		return cipher.(N.ExtendedReader).ReadBuffer(buffer)
+	})
+}
+
+func (c *routerVPNStreamGuard) WriteBuffer(buffer *buf.Buffer) error {
+	called := false
+	defer func() {
+		if !called {
+			buffer.Release()
+		}
+	}()
+	return c.WriteAuthenticatedStream(func(cipher net.Conn) error {
+		called = true
+		buffer = (N.ReadWaitOptions{FrontHeadroom: c.frontHeadroom, RearHeadroom: c.rearHeadroom}).Copy(buffer)
+		return cipher.(N.ExtendedWriter).WriteBuffer(buffer)
+	})
+}
+
+func (c *routerVPNStreamGuard) FrontHeadroom() int { return c.frontHeadroom }
+func (c *routerVPNStreamGuard) RearHeadroom() int  { return c.rearHeadroom }
+
+func (c *routerVPNStreamGuard) CreateReadWaiter() (N.ReadWaiter, bool) {
+	if !c.waiter {
+		return nil, false
+	}
+	return &routerVPNStreamReadWaiter{owner: c}, true
+}
+
+type routerVPNStreamReadWaiter struct {
+	owner *routerVPNStreamGuard
+	inner N.ReadWaiter
+	err   error
+}
+
+func (w *routerVPNStreamReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	needCopy = true
+	w.err = w.owner.ReadAuthenticatedStream(func(cipher net.Conn) error {
+		w.inner = cipher.(N.ReadWaiter)
+		needCopy = w.inner.InitializeReadWaiter(options)
+		return nil
+	})
+	return
+}
+
+func (w *routerVPNStreamReadWaiter) WaitReadBuffer() (buffer *buf.Buffer, err error) {
+	if w.err != nil {
+		return nil, w.err
+	}
+	err = w.owner.ReadAuthenticatedStream(func(net.Conn) error {
+		buffer, err = w.inner.WaitReadBuffer()
+		return err
+	})
+	return
 }
 
 func routerVPNGuardPacket(raw net.Conn, method interface {

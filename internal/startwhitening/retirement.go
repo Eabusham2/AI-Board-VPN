@@ -10,6 +10,28 @@ import (
 
 var errOriginalOwner = errors.New("authenticated whitening lost its original owner")
 
+// JoinedStreamRetirement is sealed cleanup authority. Native adapters may
+// promote it by embedding an original guard, but cannot implement or override
+// its unexported capture method. It reveals neither socket nor cipher.
+type JoinedStreamRetirement interface {
+	captureJoinedStreamRetirement(net.Conn) func(context.Context) error
+}
+
+func CaptureJoinedStreamRetirement(stream JoinedStreamRetirement, knownRaw net.Conn) func(context.Context) error {
+	if stream == nil {
+		return nil
+	}
+	return stream.captureJoinedStreamRetirement(knownRaw)
+}
+
+func (c *StreamGuard) captureJoinedStreamRetirement(knownRaw net.Conn) func(context.Context) error {
+	return c.CaptureJoinedRetirement(knownRaw)
+}
+
+func (c *AuthenticatedStream) captureJoinedStreamRetirement(knownRaw net.Conn) func(context.Context) error {
+	return c.CaptureJoinedRetirement(knownRaw)
+}
+
 func lockOriginalOwner(ctx context.Context, o *Owner) error {
 	if ctx == nil || o == nil {
 		return errOriginalOwner

@@ -126,6 +126,33 @@ func (c *StreamGuard) Write(p []byte) (int, error) {
 	}
 	return c.cipher.Write(p)
 }
+
+// Native buffer adapters may call the captured cipher only while holding the
+// same direction lock as scalar I/O. No upstream or replacement is published.
+func (c *StreamGuard) ReadAuthenticatedStream(operation func(net.Conn) error) error {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.self != c || c.closed.Load() {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated stream read")
+	}
+	return operation(c.cipher)
+}
+
+func (c *StreamGuard) WriteAuthenticatedStream(operation func(net.Conn) error) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.self != c || c.closed.Load() {
+		return net.ErrClosed
+	}
+	if operation == nil {
+		return errors.New("missing authenticated stream write")
+	}
+	return operation(c.cipher)
+}
+
 func (c *StreamGuard) NeedHandshake() bool {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
