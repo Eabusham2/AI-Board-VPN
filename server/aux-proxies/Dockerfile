@@ -35,6 +35,7 @@ COPY server/aux-proxies/patches/ssr-stream-backpressure.patch /patches/ssr-strea
 COPY server/aux-proxies/patches/ssr-tcp-nodelay.patch /patches/ssr-tcp-nodelay.patch
 COPY server/aux-proxies/patches/ssr-auth-server-cursor.patch /patches/ssr-auth-server-cursor.patch
 COPY server/aux-proxies/patches/ssr-auth-hmac-borrowed.patch /patches/ssr-auth-hmac-borrowed.patch
+COPY server/aux-proxies/patches/ssr-openssl-stack-hmac.patch /patches/ssr-openssl-stack-hmac.patch
 COPY server/aux-proxies/test-ssr-obfs-abi.sh /tests/test-ssr-obfs-abi.sh
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential autoconf automake cmake git libtool pkg-config ca-certificates libssl-dev \
@@ -70,6 +71,12 @@ RUN apt-get update \
  && echo "0608d39cabd6ab437aac1fee4dc85857071367b9c5cda53dc7b566e0decc1f60  /src/ssr/src/obfs/auth.c" | sha256sum --check - \
  && echo "504ed4f7429efefc8f9a721426f4231310c8967c9535af332f21bee9fbe2950c  /src/ssr/src/encrypt.c" | sha256sum --check - \
  && echo "bb9eca415ed8078230771b3fe43b64f6f70a501a63a16a0c672a057b14a10ac2  /src/ssr/src/encrypt.h" | sha256sum --check - \
+ && echo "f99fb734134f0177d4672e7df0cfff2e82f7eb2346ea6e6b6230539cd6a40580  /src/ssr/src/CMakeLists.txt" | sha256sum --check - \
+ && echo "2e965cbb55352dec64bfd578fffa4afd3e7cb910f46077faaffb4b86d4df9fd1  /patches/ssr-openssl-stack-hmac.patch" | sha256sum --check - \
+ && git -C /src/ssr apply --check /patches/ssr-openssl-stack-hmac.patch \
+ && git -C /src/ssr apply /patches/ssr-openssl-stack-hmac.patch \
+ && echo "af9c97d5298f80b26f721a65080d303735ec6491e594ed64af4da3f65c63bb25  /src/ssr/src/CMakeLists.txt" | sha256sum --check - \
+ && echo "9f038cb1c20246c7dfccdb22e1464455090888ef4d271949a8a3391e34b9b3d6  /src/ssr/src/encrypt.c" | sha256sum --check - \
  && cmake -S /src/ssr -B /src/ssr/build -DCMAKE_BUILD_TYPE=Release -DROUTERVPN_OPENSSL_AES=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
  && sh /tests/test-ssr-obfs-abi.sh /src/ssr /src/ssr/build \
  && cmake --build /src/ssr/build --parallel 2 \

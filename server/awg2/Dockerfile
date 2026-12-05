@@ -1,12 +1,14 @@
 FROM golang:1.26.3-bookworm AS go-build
 ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
 ARG ROUTER_GSO_PATCH_SHA256=80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a
+ARG ROUTER_QUEUE_PATCH_SHA256=924afad91d0db3eeaf15011b616cb0a422c0f292daf4eca3796ab9d901a452e7
 ARG AWG_GO_SHA256=e33d8a62928222592df23b75356d79e0ea6b590943cbe3a4cfcdf9c357bb416e
 RUN apt-get -o Acquire::Retries=5 update \
  && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl gzip tar gcc libc6-dev python3 \
  && rm -rf /var/lib/apt/lists/*
 COPY deploy/prepare-amnezia-timers.py deploy/prepare-server-amnezia-timers.py /opt/routervpn-build/deploy/
 COPY server/wireguard/gso-scatter-gather.patch /opt/routervpn-build/gso-scatter-gather.patch
+COPY server/awg2/queue-control.patch /opt/routervpn-build/queue-control.patch
 COPY mobile/amneziatimers/timers_test.go.tmpl /opt/routervpn-build/mobile/amneziatimers/timers_test.go.tmpl
 WORKDIR /src/amneziawg-go
 RUN set -eux; \
@@ -34,6 +36,9 @@ RUN set -eux; \
     git apply --check --whitespace=error-all /opt/routervpn-build/gso-scatter-gather.patch; \
     git apply --whitespace=error-all /opt/routervpn-build/gso-scatter-gather.patch; \
     printf '%s  %s\n' '37af0c30998dadd9150f85c36daad5f2c1d4bc390a5c6741df6c99b2ef5abc57' conn/bind_std.go '23daec25dee527b0d5141619a70ead1a1f56a4b17dad9e5cd4f6ce3a8f67ae3c' conn/bind_std_test.go | sha256sum -c -; \
+    printf '%s  %s\n' "$ROUTER_QUEUE_PATCH_SHA256" /opt/routervpn-build/queue-control.patch | sha256sum -c -; \
+    git apply --check --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
+    git apply --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
     CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -v -o /out/amneziawg-go .
 
 FROM debian:bookworm AS tools-build

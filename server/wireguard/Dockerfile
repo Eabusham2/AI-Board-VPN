@@ -2,7 +2,9 @@ FROM golang:1.26.3-bookworm AS go-build
 # Latest upstream stable tag 0.0.20250522, authenticated by the Go checksum log.
 ARG WIREGUARD_GO_COMMIT=f333402bd9cbe0f3eeb02507bd14e23d7d639280
 ARG ROUTER_GSO_PATCH_SHA256=80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a
+ARG ROUTER_QUEUE_PATCH_SHA256=5b1d47aaadc480d52c101da9693eb21124b35a2e2b76752fee20c2716de2b2f9
 COPY server/wireguard/gso-scatter-gather.patch /opt/routervpn-build/gso-scatter-gather.patch
+COPY server/wireguard/queue-control.patch /opt/routervpn-build/queue-control.patch
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN set -eux; \
     printf '%s  %s\n' "$ROUTER_GSO_PATCH_SHA256" /opt/routervpn-build/gso-scatter-gather.patch | sha256sum -c -; \
@@ -18,6 +20,9 @@ RUN set -eux; \
     git apply --check --whitespace=error-all /opt/routervpn-build/gso-scatter-gather.patch; \
     git apply --whitespace=error-all /opt/routervpn-build/gso-scatter-gather.patch; \
     printf '%s  %s\n' 'd196f05467244830e6dc685072604be1aba5864e8cdf9d614c160e7798cf58f6' conn/bind_std.go '23daec25dee527b0d5141619a70ead1a1f56a4b17dad9e5cd4f6ce3a8f67ae3c' conn/bind_std_test.go | sha256sum -c -; \
+    printf '%s  %s\n' "$ROUTER_QUEUE_PATCH_SHA256" /opt/routervpn-build/queue-control.patch | sha256sum -c -; \
+    git apply --check --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
+    git apply --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
     go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -o /out/wireguard-go .; \
     go mod verify
 

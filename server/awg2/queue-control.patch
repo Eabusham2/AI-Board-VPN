@@ -1,0 +1,423 @@
+--- a/conn/controlfns_linux.go
++++ b/conn/controlfns_linux.go
+@@ -7,6 +7,7 @@
+ 
+ import (
+ 	"fmt"
++	"os"
+ 	"runtime"
+ 	"syscall"
+ 
+@@ -50,13 +51,18 @@
+ 		// fail silently - the result of failure is lower performance on very fast
+ 		// links or high latency links.
+ 		func(network, address string, c syscall.RawConn) error {
++			sendBuffer := socketBufferSize
++			profile := os.Getenv("ROUTER_VPN_QUEUE_PROFILE")
++			if profile == "internet" || profile == "lan" {
++				sendBuffer = 256 << 10
++			}
+ 			return c.Control(func(fd uintptr) {
+ 				// Set up to *mem_max
+ 				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, socketBufferSize)
+-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, socketBufferSize)
++				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, sendBuffer)
+ 				// Set beyond *mem_max if CAP_NET_ADMIN
+ 				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, socketBufferSize)
+-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, socketBufferSize)
++				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, sendBuffer)
+ 			})
+ 		},
+ 
+--- a/device/device.go
++++ b/device/device.go
+@@ -18,7 +18,12 @@
+ )
+ 
+ type Device struct {
+-	state struct {
++	aqmEnabled             bool
++	aqmTarget, aqmInterval time.Duration
++	aqmEpoch               time.Time
++	aqmBytes               atomic.Int64
++	aqmDrops               atomic.Uint64
++	state                  struct {
+ 		// state holds the device's state. It is accessed atomically.
+ 		// Use the device.deviceState method to read it.
+ 		// device.deviceState does not acquire the mutex, so it captures only a snapshot.
+@@ -326,6 +331,11 @@
+ 	var rang UintRange
+ 
+ 	device := new(Device)
++	device.aqmEnabled = queueControlEnabled()
++	if device.aqmEnabled {
++		device.aqmEpoch = time.Now()
++		device.aqmTarget, device.aqmInterval = queueControlParams()
++	}
+ 	device.state.state.Store(uint32(deviceStateDown))
+ 	device.closed = make(chan struct{})
+ 	device.log = logger
+@@ -448,6 +458,9 @@
+ 	device.rate.limiter.Close()
+ 
+ 	device.log.Verbosef("Device closed")
++	if device.aqmEnabled {
++		device.log.Verbosef("Outbound queue congestion drops: %d", device.aqmDrops.Load())
++	}
+ 	close(device.closed)
+ }
+ 
+--- /dev/null
++++ b/device/ordered_queue.go
+@@ -0,0 +1,66 @@
++package device
++
++import "sync"
++
++type preparedOutboundSlot struct {
++	container *QueueOutboundElementsContainer
++	ready     chan struct{}
++}
++
++// Only preparation runs concurrently. Output remains in original peer order.
++// Fixed slots bound prefetch and avoid per-packet/task allocations.
++func prepareOutboundOrdered(in <-chan *QueueOutboundElementsContainer, workers int) (<-chan *QueueOutboundElementsContainer, <-chan struct{}) {
++	if workers < 1 || workers > 4 {
++		panic("queue worker count outside supported bounds")
++	}
++	out := make(chan *QueueOutboundElementsContainer)
++	done := make(chan struct{})
++	tasks := make(chan *preparedOutboundSlot, workers)
++	ordered := make(chan *preparedOutboundSlot, workers)
++	free := make(chan *preparedOutboundSlot, 2*workers+1)
++	for n := 0; n < cap(free); n++ {
++		free <- &preparedOutboundSlot{ready: make(chan struct{}, 1)}
++	}
++	var active sync.WaitGroup
++	active.Add(workers)
++	for n := 0; n < workers; n++ {
++		go func() {
++			defer active.Done()
++			for task := range tasks {
++				task.container.Lock()
++				task.ready <- struct{}{}
++			}
++		}()
++	}
++	go func() {
++		defer close(ordered)
++		defer close(tasks)
++		for c := range in {
++			slot := <-free
++			slot.container = c
++			ordered <- slot
++			if c == nil {
++				slot.ready <- struct{}{}
++				return
++			}
++			tasks <- slot
++		}
++	}()
++	go func() {
++		defer close(done)
++		defer close(out)
++		for slot := range ordered {
++			<-slot.ready
++			c := slot.container
++			out <- c
++			slot.container = nil
++			free <- slot
++			if c == nil {
++				active.Wait()
++				return
++			}
++		}
++		active.Wait()
++	}()
++	return out, done
++}
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -16,6 +16,8 @@
+ )
+ 
+ type Peer struct {
++	aqmState          outboundCoDel
++	aqmBytes          *atomic.Int64
+ 	isRunning         atomic.Bool
+ 	keypairs          Keypairs
+ 	handshake         Handshake
+@@ -79,6 +81,11 @@
+ 
+ 	// create peer
+ 	peer := new(Peer)
++	if device.aqmEnabled {
++		peer.aqmBytes = new(atomic.Int64)
++		peer.aqmState.target = device.aqmTarget
++		peer.aqmState.interval = device.aqmInterval
++	}
+ 
+ 	peer.udpWindow.Store(DefaultUdpWindow)
+ 
+--- a/device/pools.go
++++ b/device/pools.go
+@@ -87,6 +87,7 @@
+ }
+ 
+ func (device *Device) PutOutboundElementsContainer(c *QueueOutboundElementsContainer) {
++	c.releaseAQM(device)
+ 	for i := range c.elems {
+ 		c.elems[i] = nil
+ 	}
+--- /dev/null
++++ b/device/queue_control.go
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: MIT
++// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
++package device
++
++import (
++	"math"
++	"os"
++	"time"
++)
++
++const outboundCoDelTarget = 5 * time.Millisecond
++const outboundCoDelInterval = 100 * time.Millisecond
++
++type outboundCoDel struct {
++	target, interval time.Duration
++	firstAbove, next time.Duration
++	count, last      uint32
++	dropping         bool
++	maxPacket        int64
++}
++
++func (q *outboundCoDel) nextDrop(t time.Duration, n uint32) time.Duration {
++	return t + time.Duration(float64(q.period())/math.Sqrt(float64(n)))
++}
++func (q *outboundCoDel) drop(now, entered time.Duration, backlog, maxPacket int64) bool {
++	if maxPacket > q.maxPacket {
++		q.maxPacket = maxPacket
++	}
++	if now < entered || now-entered < q.delayTarget() || backlog <= q.maxPacket {
++		q.firstAbove = 0
++		q.dropping = false
++		return false
++	}
++	if q.firstAbove == 0 {
++		q.firstAbove = now + q.period()
++		return false
++	}
++	if now < q.firstAbove {
++		return false
++	}
++	if q.dropping {
++		if now < q.next {
++			return false
++		}
++		if q.count < math.MaxUint32 {
++			q.count++
++		}
++		q.next = q.nextDrop(q.next, q.count)
++		return true
++	}
++	delta := q.count - q.last
++	q.count = 1
++	if delta > 1 && now-q.next < 16*q.period() {
++		q.count = delta
++	}
++	q.last = q.count
++	q.dropping = true
++	q.next = q.nextDrop(now, q.count)
++	return true
++}
++func (q *outboundCoDel) period() time.Duration {
++	if q.interval > 0 {
++		return q.interval
++	}
++	return outboundCoDelInterval
++}
++func (q *outboundCoDel) delayTarget() time.Duration {
++	if q.target > 0 {
++		return q.target
++	}
++	return outboundCoDelTarget
++}
++func queueControlParams() (time.Duration, time.Duration) {
++	if os.Getenv("ROUTER_VPN_QUEUE_PROFILE") == "lan" {
++		return time.Millisecond, 20 * time.Millisecond
++	}
++	return outboundCoDelTarget, outboundCoDelInterval
++}
++func queueControlEnabled() bool {
++	profile := os.Getenv("ROUTER_VPN_QUEUE_PROFILE")
++	return profile == "internet" || profile == "lan"
++}
++func (p *Peer) trackAQM(c *QueueOutboundElementsContainer) {
++	if !p.device.aqmEnabled {
++		return
++	}
++	if c.aqmAccount != nil {
++		panic("outbound container accounted twice")
++	}
++	c.aqmAccount = p.aqmBytes
++	c.aqmAt = time.Since(p.device.aqmEpoch)
++}
++
++// AWG padding/header protection can change wire length or reject a frame.
++// Account final ciphertext only after encryption, without drawing entropy twice.
++func (d *Device) finishAQM(c *QueueOutboundElementsContainer) {
++	if c.aqmAccount == nil {
++		return
++	}
++	var bytes int64
++	maxPacket := 0
++	for _, e := range c.elems {
++		n := len(e.packet)
++		bytes += int64(n)
++		if n > maxPacket {
++			maxPacket = n
++		}
++	}
++	c.aqmBytes = bytes
++	c.aqmMax = maxPacket
++	c.aqmAccount.Add(bytes)
++	d.aqmBytes.Add(bytes)
++}
++func (c *QueueOutboundElementsContainer) releaseAQM(device *Device) {
++	if counter := c.aqmAccount; counter != nil {
++		counter.Add(-c.aqmBytes)
++		device.aqmBytes.Add(-c.aqmBytes)
++		c.aqmAccount = nil
++		c.aqmBytes = 0
++		c.aqmMax = 0
++		c.aqmAt = 0
++	}
++}
++func (p *Peer) dropAQM(c *QueueOutboundElementsContainer, elem *QueueOutboundElement, now time.Duration, processed int64) bool {
++	if c.aqmAccount != p.aqmBytes || elem.packet == nil || elem.isKeepalive {
++		return false
++	}
++	packet := elem.packet
++	remaining := p.device.aqmBytes.Load() - processed - int64(len(packet))
++	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+int64(p.device.paddings.transport.Load())+MinMessageSize)) {
++		p.device.aqmDrops.Add(1)
++		return true
++	}
++	return false
++}
+--- a/device/send.go
++++ b/device/send.go
+@@ -14,6 +14,7 @@
+ 	"os"
+ 	"slices"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+@@ -58,6 +59,10 @@
+ }
+ 
+ type QueueOutboundElementsContainer struct {
++	aqmAccount *atomic.Int64
++	aqmAt      time.Duration
++	aqmBytes   int64
++	aqmMax     int
+ 	sync.Mutex
+ 	elems []*QueueOutboundElement
+ }
+@@ -476,6 +481,7 @@
+ 
+ 			// add to parallel and sequential queue
+ 			if peer.isRunning.Load() {
++				peer.trackAQM(elemsContainer)
+ 				peer.queue.outbound.c <- elemsContainer
+ 				peer.device.queue.encryption.c <- elemsContainer
+ 			} else {
+@@ -665,6 +671,7 @@
+ 				cip.XORKeyStream(header, header)
+ 			}
+ 		}
++		device.finishAQM(elemsContainer)
+ 		elemsContainer.Unlock()
+ 	}
+ }
+@@ -677,9 +684,17 @@
+ 	}()
+ 	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
+ 
++	var outbound <-chan *QueueOutboundElementsContainer = peer.queue.outbound.c
++	prepared := false
++	if os.Getenv("ROUTER_VPN_QUEUE_WORKERS") == "4" {
++		var done <-chan struct{}
++		outbound, done = prepareOutboundOrdered(outbound, 4)
++		prepared = true
++		defer func() { <-done }()
++	}
+ 	bufs := make([][]byte, 0, maxBatchSize)
+ 
+-	for elemsContainer := range peer.queue.outbound.c {
++	for elemsContainer := range outbound {
+ 		bufs = bufs[:0]
+ 		if elemsContainer == nil {
+ 			return
+@@ -691,7 +706,9 @@
+ 			// The timers and SendBuffers code are resilient to a few stragglers.
+ 			// TODO: rework peer shutdown order to ensure
+ 			// that we never accidentally keep timers alive longer than necessary.
+-			elemsContainer.Lock()
++			if !prepared {
++				elemsContainer.Lock()
++			}
+ 			for _, elem := range elemsContainer.elems {
+ 				device.PutMessageBuffer(elem.buffer)
+ 				device.PutOutboundElement(elem)
+@@ -700,12 +717,24 @@
+ 			continue
+ 		}
+ 		dataSent := false
+-		elemsContainer.Lock()
++		if !prepared {
++			elemsContainer.Lock()
++		}
++		var now time.Duration
++		var processed int64
++		if device.aqmEnabled {
++			now = time.Since(device.aqmEpoch)
++		}
+ 		for _, elem := range elemsContainer.elems {
+ 			if elem.packet == nil {
+ 				// encryption failed
+ 				continue
+ 			}
++			drop := device.aqmEnabled && peer.dropAQM(elemsContainer, elem, now, processed)
++			processed += int64(len(elem.packet))
++			if drop {
++				continue
++			}
+ 			if !elem.isKeepalive {
+ 				dataSent = true
+ 			}
+@@ -713,12 +742,14 @@
+ 			bufs = append(bufs, elem.packet)
+ 		}
+ 
+-		peer.timersAnyAuthenticatedPacketTraversal()
+-		peer.timersAnyAuthenticatedPacketSent()
+-
+-		err := peer.SendBuffers(bufs)
+-		if dataSent {
+-			peer.timersDataSent()
++		var err error
++		if len(bufs) > 0 {
++			peer.timersAnyAuthenticatedPacketTraversal()
++			peer.timersAnyAuthenticatedPacketSent()
++			err = peer.SendBuffers(bufs)
++			if dataSent {
++				peer.timersDataSent()
++			}
+ 		}
+ 
+ 		for _, elem := range elemsContainer.elems {

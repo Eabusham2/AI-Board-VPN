@@ -3,6 +3,15 @@ set -euo pipefail
 CONF=${WG_CONFIG:-/data/wg0.conf}
 WAN=${WAN_INTERFACE:?WAN_INTERFACE is required}
 BACKEND=${ROUTER_VPN_FIREWALL_BACKEND:-auto}
+# Userspace queue control is opt-in; preserve the throughput profile by default.
+case ${ROUTER_VPN_QUEUE_WORKERS:-1} in
+  1|4) ;;
+  *) echo 'ERROR: ROUTER_VPN_QUEUE_WORKERS must be 1 or 4.' >&2; exit 1 ;;
+esac
+case ${ROUTER_VPN_QUEUE_PROFILE:-disabled} in
+  disabled|internet|lan) ;;
+  *) echo 'ERROR: ROUTER_VPN_QUEUE_PROFILE must be disabled, internet or lan.' >&2; exit 1 ;;
+esac
 
 pick_nat(){
   local family=$1 candidate

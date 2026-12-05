@@ -27,6 +27,9 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE}
       WG_CONFIG: /data/wg0.conf
+      # Userspace WG: disabled=legacy queueing; internet=controlled delay; lan=local low RTT.
+      ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
+      ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
 
   awg2:
     build:
@@ -44,6 +47,8 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE}
       AWG_CONFIG: /data/awg0.conf
+      ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
+      ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
 
   transports:
     image: ghcr.io/eabusham2/router-vpn-init:sing-box-v1.14.7

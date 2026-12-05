@@ -1,0 +1,112 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -249,7 +249,7 @@
+     target_include_directories(ssr-client PRIVATE ${OPENSSL_INCLUDE_DIR})
+     target_link_libraries(ssr-client OpenSSL::Crypto)
+     if(TARGET ssr-server)
+-        target_compile_definitions(ssr-server PRIVATE ROUTERVPN_OPENSSL_AES=1)
++        target_compile_definitions(ssr-server PRIVATE ROUTERVPN_OPENSSL_AES=1 ROUTERVPN_OPENSSL_HMAC=1)
+         target_include_directories(ssr-server PRIVATE ${OPENSSL_INCLUDE_DIR})
+         target_link_libraries(ssr-server OpenSSL::Crypto)
+     endif()
+--- a/src/encrypt.c
++++ b/src/encrypt.c
+@@ -88,6 +88,12 @@
+ #error You have to use openssl or mbedtls, one of them, and can NOT both.
+ #endif
+ 
++#if defined(ROUTERVPN_OPENSSL_HMAC)
++#include <openssl/crypto.h>
++#include <openssl/md5.h>
++#include <openssl/sha.h>
++#endif
++
+ #include <sodium.h>
+ 
+ #if !defined(__MINGW32__) && !defined(_WIN32)
+@@ -713,9 +719,73 @@
+ #endif
+ }
+ 
++/* Stack-only HMAC keeps the existing digest and avoids per-frame contexts. */
++#if defined(ROUTERVPN_OPENSSL_HMAC) && !defined(OPENSSL_NO_DEPRECATED_3_0)
++/* This optional fast path intentionally supports the retained OpenSSL 1.1 API. */
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++#endif
++#define ROUTERVPN_DEFINE_STACK_HMAC(name, context_type, digest_size, init, update, final) \
++static bool name(uint8_t *auth, const uint8_t *msg, size_t msg_len, \
++    const uint8_t *key, size_t key_len) \
++{ \
++    context_type context = {0}; \
++    uint8_t pad[64] = {0}; \
++    uint8_t digest[digest_size] = {0}; \
++    bool success = false; \
++    size_t i; \
++    if (key_len > sizeof(pad)) { \
++        if (init(&context) != 1 || update(&context, key, key_len) != 1 \
++            || final(digest, &context) != 1) { \
++            goto done; \
++        } \
++        memcpy(pad, digest, sizeof(digest)); \
++    } else if (key_len != 0) { \
++        memcpy(pad, key, key_len); \
++    } \
++    for (i = 0; i < sizeof(pad); ++i) { pad[i] ^= 0x36; } \
++    if (init(&context) != 1 || update(&context, pad, sizeof(pad)) != 1 \
++        || (msg_len != 0 && update(&context, msg, msg_len) != 1) \
++        || final(digest, &context) != 1) { \
++        goto done; \
++    } \
++    for (i = 0; i < sizeof(pad); ++i) { pad[i] ^= 0x36 ^ 0x5c; } \
++    if (init(&context) != 1 || update(&context, pad, sizeof(pad)) != 1 \
++        || update(&context, digest, sizeof(digest)) != 1 \
++        || final(digest, &context) != 1) { \
++        goto done; \
++    } \
++    memcpy(auth, digest, sizeof(digest)); \
++    success = true; \
++ done: \
++    OPENSSL_cleanse(&context, sizeof(context)); \
++    OPENSSL_cleanse(pad, sizeof(pad)); \
++    OPENSSL_cleanse(digest, sizeof(digest)); \
++    return success; \
++}
++#ifndef OPENSSL_NO_MD5
++ROUTERVPN_DEFINE_STACK_HMAC(routervpn_md5_hmac, MD5_CTX, MD5_BYTES, MD5_Init, MD5_Update, MD5_Final)
++#define ROUTERVPN_STACK_MD5_HMAC 1
++#endif
++#if !defined(OPENSSL_NO_SHA) && !defined(OPENSSL_NO_SHA1)
++ROUTERVPN_DEFINE_STACK_HMAC(routervpn_sha1_hmac, SHA_CTX, SHA1_BYTES, SHA1_Init, SHA1_Update, SHA1_Final)
++#define ROUTERVPN_STACK_SHA1_HMAC 1
++#endif
++#undef ROUTERVPN_DEFINE_STACK_HMAC
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC diagnostic pop
++#endif
++#endif
++
+ size_t
+ ss_md5_hmac_raw(uint8_t auth[MD5_BYTES], const uint8_t *msg, size_t msg_len, const uint8_t *key, size_t key_len)
+ {
++#if defined(ROUTERVPN_STACK_MD5_HMAC)
++    if (routervpn_md5_hmac(auth, msg, msg_len, key, key_len)) {
++        return 0;
++    }
++#endif
+     uint8_t hash[MD5_BYTES + 1] = { 0 };
+ #if defined(USE_CRYPTO_OPENSSL)
+     HMAC(EVP_md5(), key, (int)key_len, msg, msg_len, hash, NULL);
+@@ -749,6 +819,11 @@
+ size_t
+ ss_sha1_hmac_raw(uint8_t auth[SHA1_BYTES], const uint8_t *msg, size_t msg_len, const uint8_t *key, size_t key_len)
+ {
++#if defined(ROUTERVPN_STACK_SHA1_HMAC)
++    if (routervpn_sha1_hmac(auth, msg, msg_len, key, key_len)) {
++        return 0;
++    }
++#endif
+     uint8_t hash[SHA1_BYTES + 1] = { 0 };
+ #if defined(USE_CRYPTO_OPENSSL)
+     HMAC(EVP_sha1(), key, (int)key_len, msg, msg_len, hash, NULL);

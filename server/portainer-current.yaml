@@ -141,6 +141,8 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE:-eth0}
       WG_CONFIG: /data/wg0.conf
+      ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
+      ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
 
   awg2:
     image: ghcr.io/eabusham2/router-vpn-awg2:e2a616278142ff4579a11728f05b081bd7e4d665
@@ -158,6 +160,8 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE:-eth0}
       AWG_CONFIG: /data/awg0.conf
+      ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
+      ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
 
   rosenpass:
     image: ghcr.io/eabusham2/router-vpn-rosenpass:e2a616278142ff4579a11728f05b081bd7e4d665
