@@ -148,9 +148,23 @@ handlers=egress["caddy_handlers"](context,naive_user,naive_pw)
 wrapped=runpy.run_path('/src/server/scripts/naive-wrapped-quic.py')
 wrapped_port=int(wrapped_port)
 read_private=runpy.run_path('/src/server/scripts/verified-regular-read.py')['read_verified_regular']
-transport=json.loads(read_private(base/'config/transports/server.json',private=True))
+ss_capability=runpy.run_path('/src/server/scripts/ss_service_capability.py')
+def paired_ss_declaration(original_body, replacement_body, client_body, declared):
+    if not isinstance(declared,dict) or type(declared.get('schema')) is not int or declared['schema'] != 1:
+        raise ValueError('Original SS capability declaration is invalid')
+    expected=ss_capability['declaration'](original_body,client_body,declared.get('generator_image'),declared.get('configured_image'))
+    if declared != expected:
+        raise ValueError('Original SS capability declaration does not match its captured sources')
+    return ss_capability['declaration'](replacement_body,client_body,declared['generator_image'],declared['configured_image'])
+transport_body=read_private(base/'config/transports/server.json',private=True)
+transport=json.loads(transport_body)
 wrapped_transport=wrapped["apply_route"](transport,naive_port,wrapped_port)
-(tmp/'transports-wrapped.json').write_text(json.dumps(wrapped_transport,indent=2)+'\n',encoding='utf-8')
+wrapped_body=(json.dumps(wrapped_transport,indent=2)+'\n').encode('utf-8')
+ss_client=read_private(gen/'shadowsocks/sing-box.json',private=True)
+ss_declared=json.loads(read_private(base/'config/transports/ss-service.json',private=True))
+ss_refreshed=paired_ss_declaration(transport_body,wrapped_body,ss_client,ss_declared)
+(tmp/'transports-wrapped.json').write_bytes(wrapped_body)
+(tmp/'ss-service.json').write_bytes(ss_capability['encoded'](ss_refreshed))
 wrapped_check=copy.deepcopy(wrapped_transport)
 for inbound in wrapped_check.get('inbounds',[]):
     if inbound.get('tls',{}).get('enabled'):
@@ -188,6 +202,7 @@ python3 "$PRIVATE_BATCH" \
   "$BASE/config/tls/naive-wrapped-options.caddy=$GEN_TMP/naive-wrapped-options.caddy" \
   "$BASE/config/tls/naive-wrapped-site.caddy=$GEN_TMP/naive-wrapped-site.caddy" \
   "$BASE/config/transports/server.json=$GEN_TMP/transports-wrapped.json" \
+  "$BASE/config/transports/ss-service.json=$GEN_TMP/ss-service.json" \
   "$BASE/client-bundle/generated/ss-v2ray/sslocal.json=$GEN_TMP/ss-v2ray/sslocal.json" \
   "$BASE/client-bundle/generated/ss-v2ray/sing-box.json=$GEN_TMP/ss-v2ray/sing-box.json" \
   "$BASE/client-bundle/generated/ss-v2ray/cert.pem=$GEN_TMP/ss-v2ray/cert.pem" \
