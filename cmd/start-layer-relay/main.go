@@ -247,9 +247,8 @@ func relayTCP(listen, target string, key [32]byte) error {
 }
 
 type udpSession struct {
-	conn     *net.UDPConn
-	peer     *net.UDPAddr
-	lastUsed time.Time
+	conn *net.UDPConn
+	peer *net.UDPAddr
 }
 
 func relayUDP(listen, target string, key [32]byte) error {
@@ -285,7 +284,6 @@ func relayUDP(listen, target string, key [32]byte) error {
 		id := peer.String()
 		mu.Lock()
 		if session := sessions[id]; session != nil {
-			session.lastUsed = time.Now()
 			mu.Unlock()
 			return session, nil
 		}
@@ -302,7 +300,7 @@ func relayUDP(listen, target string, key [32]byte) error {
 			_ = conn.Close()
 			return nil, err
 		}
-		session := &udpSession{conn: conn, peer: peer, lastUsed: time.Now()}
+		session := &udpSession{conn: conn, peer: peer}
 		mu.Lock()
 		if existing := sessions[id]; existing != nil {
 			mu.Unlock()
@@ -325,19 +323,13 @@ func relayUDP(listen, target string, key [32]byte) error {
 					closeSession(id, session)
 					return
 				}
-				out := make([]byte, n)
 				for i := 0; i < n; i++ {
-					out[i] = buf[i] ^ key[i%len(key)]
+					buf[i] ^= key[i%len(key)]
 				}
-				if _, err := ln.WriteToUDP(out, session.peer); err != nil {
+				if _, err := ln.WriteToUDP(buf[:n], session.peer); err != nil {
 					closeSession(id, session)
 					return
 				}
-				mu.Lock()
-				if sessions[id] == session {
-					session.lastUsed = time.Now()
-				}
-				mu.Unlock()
 			}
 		}(id, session)
 		return session, nil
@@ -353,11 +345,10 @@ func relayUDP(listen, target string, key [32]byte) error {
 		if err != nil {
 			continue
 		}
-		out := make([]byte, n)
 		for i := 0; i < n; i++ {
-			out[i] = buf[i] ^ key[i%len(key)]
+			buf[i] ^= key[i%len(key)]
 		}
-		if _, err := session.conn.Write(out); err != nil {
+		if _, err := session.conn.Write(buf[:n]); err != nil {
 			closeSession(peer.String(), session)
 		}
 	}
