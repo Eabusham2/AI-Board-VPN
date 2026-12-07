@@ -100,6 +100,13 @@ func validateMTUOwnerReplyFields(raw []byte, scoped bool) error {
 	if scoped {
 		expected = append(expected, "original_interface", "interface_policy")
 	}
+	if raw, present := fields["native_protection_scope"]; present {
+		var scope string
+		if scoped || json.Unmarshal(raw, &scope) != nil || scope != mtuLinuxNativeProtectionScope {
+			return errors.New("MTU reply changed its original native protection scope")
+		}
+		expected = append(expected, "native_protection_scope")
+	}
 	if len(fields) != len(expected) {
 		return errors.New("MTU reply changed its exact original field inventory")
 	}

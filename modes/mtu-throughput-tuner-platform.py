@@ -16,7 +16,9 @@ sys.modules[SPEC.name] = CORE
 SPEC.loader.exec_module(CORE)
 
 
-def enforce_platform_kill_switch() -> None:
+def enforce_platform_kill_switch(alias: str, family: int) -> None:
+    if CORE.native_owner_protected(alias, family):
+        return
     helper = HERE / "kill-switch-platform.py"
     proc = subprocess.run([sys.executable, str(helper), "apply"], env=CORE.mtu_kill_switch_environment(), text=True, capture_output=True, check=False)
     if proc.returncode != 0:

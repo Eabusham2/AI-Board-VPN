@@ -37,15 +37,18 @@ type mtuLiveOwner struct {
 	changed, restored          bool
 }
 
+const mtuLinuxNativeProtectionScope = "linux-node-owner-v1"
+
 type mtuOwnerReply struct {
-	Owner     string `json:"owner_token"`
-	Interface string `json:"interface"`
-	Family    int    `json:"family"`
-	Index     int    `json:"index"`
-	MTU       int    `json:"mtu"`
-	Identity  string `json:"identity"`
-	OriginalInterface string `json:"original_interface,omitempty"`
-	InterfacePolicy string `json:"interface_policy,omitempty"`
+	Owner                 string `json:"owner_token"`
+	Interface             string `json:"interface"`
+	Family                int    `json:"family"`
+	Index                 int    `json:"index"`
+	MTU                   int    `json:"mtu"`
+	Identity              string `json:"identity"`
+	NativeProtectionScope string `json:"native_protection_scope,omitempty"`
+	OriginalInterface     string `json:"original_interface,omitempty"`
+	InterfacePolicy       string `json:"interface_policy,omitempty"`
 }
 
 // A failed begin/close still owns its native command. Keep that handle until
@@ -217,6 +220,12 @@ func (owner *mtuLiveOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "captured MTU reply lost its original owner", http.StatusConflict)
 		return
+	}
+	// validLocked above just proved the original native host and its policy.
+	// Only the sealed Linux Node owner may attest this scope; no environment
+	// flag, interface name or saved profile can substitute for that readback.
+	if _, native := owner.kernel.(interface{ retainsMTUNativeProtection() }); native {
+		reply.NativeProtectionScope = mtuLinuxNativeProtectionScope
 	}
 	w.Header().Set("content-type", "application/json")
 	_ = json.NewEncoder(w).Encode(reply)

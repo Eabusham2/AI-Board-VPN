@@ -301,6 +301,11 @@ func (owner *desktopLinuxNodeMTUOwner) enterCurrent(ctx context.Context) (func()
 	return release, nil
 }
 
+// Read is bracketed by currentLocked/readReadyLocked, including the original
+// native protection proof. Only this sealed owner may attest that scope to its
+// authenticated MTU helper; legacy kernel owners continue their own guard.
+func (*desktopLinuxNodeMTUOwner) retainsMTUNativeProtection() {}
+
 func (owner *desktopLinuxNodeMTUOwner) Read() (mtuKernelState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()

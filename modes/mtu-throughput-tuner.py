@@ -112,7 +112,15 @@ def prove_node(profile: dict[str, Any]) -> None:
         raise RuntimeError("selected-node identity changed during MTU optimization")
 
 
-def enforce_kill_switch() -> None:
+def native_owner_protected(alias: str, family: int) -> bool:
+    # The existing captured helper reads the original live host/protection.
+    # Its authenticated reply, never an environment skip flag, is authority.
+    return owner_state(alias, family).get("native_protection_scope") == "linux-node-owner-v1"
+
+
+def enforce_kill_switch(alias: str, family: int) -> None:
+    if native_owner_protected(alias, family):
+        return
     helper = Path(__file__).with_name("kill-switch.py")
     proc = subprocess.run([sys.executable, str(helper), "apply"], env=mtu_kill_switch_environment(), text=True, capture_output=True, check=False)
     if proc.returncode != 0:
@@ -288,9 +296,13 @@ def owner_state(alias: str, family: int, mtu: int | None = None) -> dict[str, An
     except (UnicodeError, ValueError) as exc:
         raise RuntimeError("invalid captured MTU owner reply") from exc
     fields = {"owner_token", "interface", "family", "index", "mtu", "identity"}
+    native_scope = isinstance(reply, dict) and "native_protection_scope" in reply
+    if native_scope:
+        fields.add("native_protection_scope")
     if interface_policy:
         fields |= {"original_interface", "interface_policy"}
     if (not isinstance(reply, dict) or set(reply) != fields
+            or native_scope and (interface_policy or reply["native_protection_scope"] != "linux-node-owner-v1")
             or reply["owner_token"] != token
             or (not interface_policy and reply["interface"] != alias)
             or (interface_policy and (reply["original_interface"] != original_interface
@@ -600,7 +612,6 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
         raise RuntimeError("Jumbo is explicit; disable Jumbo before automatic MTU optimization")
 
     prove_node(profile)
-    enforce_kill_switch()
     host = str(profile.get("daita_host") or "10.77.0.1").strip().strip("[]")
     ip = private_ip(host)
     family = ip.version
@@ -608,6 +619,7 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise RuntimeError("invalid private MTU benchmark port")
     alias = owner_interface_scope()[0] or route_interface(host)
+    enforce_kill_switch(alias, family)
     original = interface_mtu(alias, family)
     ceiling = int(profile.get("effective_mtu") or 0)
     if not max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= ceiling <= MAX_OPT_MTU:
@@ -680,7 +692,7 @@ def apply_measured_result(*, rollback: bool = False) -> dict[str, Any]:
     if policy != "auto":
         raise RuntimeError("MTU policy changed before measured result adoption")
     prove_node(profile)
-    enforce_kill_switch()
+    enforce_kill_switch(alias, family)
     host = str(profile.get("daita_host") or "10.77.0.1").strip().strip("[]")
     ip = private_ip(host)
     if ip.version != family:
