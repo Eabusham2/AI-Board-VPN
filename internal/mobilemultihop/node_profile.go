@@ -170,6 +170,7 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 		return nil, errors.New("selected Start Layer source is missing")
 	}
 	var source string
+	var autoPacketBudget *nodeAutoPacketBudget
 	switch {
 	case mode == "custom":
 		source, err = compileCustomTransportSource(assets, profile, start, dnsBootstrap)
@@ -203,7 +204,11 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 			source, err = AmneziaExitConfig(string(base), node)
 		}
 		if err == nil && layer != "" {
+			bare := source
 			source, err = ComposeNativeBaseStartLayer(source, string(aes), string(policy))
+			if err == nil {
+				source, autoPacketBudget, err = nodeConservativeAutoPacketMTU(profile, bare, source)
+			}
 		}
 	case XrayEntryMode(mode):
 		source, err = compileNodeProxy(mode, files, "", "", layerPort)
@@ -355,7 +360,11 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 	capture, _ := json.Marshal([]string{"routervpn-node-profile-v1", mode, files, profileJSON, start, dnsBootstrap})
 	sourceSHA := externalDigest(capture)
 	clear(capture)
-	metadata, err := json.Marshal(map[string]any{"schema": 1, "source_sha256": sourceSHA, "config_sha256": externalDigest(encoded), "profile_id": profile["id"], "node_id": node, "mode": mode, "start_layer": layer, "dns_mode": dnsMeta.mode, "dns_protocol": dnsMeta.protocol, "dns_server": dnsMeta.host, "configured_mtu": checked.tun["mtu"], "measurement": "pending-live-proof"})
+	metadataFields := map[string]any{"schema": 1, "source_sha256": sourceSHA, "config_sha256": externalDigest(encoded), "profile_id": profile["id"], "node_id": node, "mode": mode, "start_layer": layer, "dns_mode": dnsMeta.mode, "dns_protocol": dnsMeta.protocol, "dns_server": dnsMeta.host, "configured_mtu": checked.tun["mtu"], "measurement": "pending-live-proof"}
+	if autoPacketBudget != nil {
+		metadataFields["auto_packet_budget"] = autoPacketBudget
+	}
+	metadata, err := json.Marshal(metadataFields)
 	if err != nil {
 		return nil, err
 	}

@@ -26,18 +26,19 @@ type NodeDesktopCapture struct {
 }
 
 type nodeProfileMetadata struct {
-	Schema        int    `json:"schema"`
-	SourceSHA256  string `json:"source_sha256"`
-	ConfigSHA256  string `json:"config_sha256"`
-	ProfileID     string `json:"profile_id"`
-	NodeID        string `json:"node_id"`
-	Mode          string `json:"mode"`
-	StartLayer    string `json:"start_layer"`
-	DNSMode       string `json:"dns_mode"`
-	DNSProtocol   string `json:"dns_protocol"`
-	DNSServer     string `json:"dns_server"`
-	ConfiguredMTU int    `json:"configured_mtu"`
-	Measurement   string `json:"measurement"`
+	Schema           int                   `json:"schema"`
+	SourceSHA256     string                `json:"source_sha256"`
+	ConfigSHA256     string                `json:"config_sha256"`
+	ProfileID        string                `json:"profile_id"`
+	NodeID           string                `json:"node_id"`
+	Mode             string                `json:"mode"`
+	StartLayer       string                `json:"start_layer"`
+	DNSMode          string                `json:"dns_mode"`
+	DNSProtocol      string                `json:"dns_protocol"`
+	DNSServer        string                `json:"dns_server"`
+	ConfiguredMTU    int                   `json:"configured_mtu"`
+	Measurement      string                `json:"measurement"`
+	AutoPacketBudget *nodeAutoPacketBudget `json:"auto_packet_budget,omitempty"`
 }
 
 var nodeDesktopCaptureError = errors.New("desktop Router node capture lost its complete validated constructor source")

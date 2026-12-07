@@ -25,6 +25,17 @@ SOURCE = 'naive_client.go'
 SOURCE_SHA256 = '367a29cbc783270e07f00d28d77f6b463033805bf4e100b53100f9373bf0f5a5'
 STREAM_SOURCE = 'bidirectional_stream_purego.go'
 STREAM_SHA256 = '99165454412c611241c118b5305cf40d846025f570c78e574e7702c68e34bfdf'
+COMPLETION_SOURCE = 'bidirectional_conn.go'
+COMPLETION_SHA256 = '12743a6f923849c4c822b4a030b5363f70cde95581016815573da97bf1f099af'
+COMPLETION_PATCHES = (
+    (b'\t\tread:             make(chan int),', b'\t\tread:             make(chan int, 1),'),
+    (b'\t\twrite:            make(chan struct{}),', b'\t\twrite:            make(chan struct{}, 1),'),
+    (b'\t\t<-c.readDone\n\t\treturn 0, c.err', b'\t\t<-c.readDone\n\t\treturn c.readCompletionBefore(c.err)'),
+    (b'\t\t<-c.readDone\n\t\treturn 0, net.ErrClosed', b'\t\t<-c.readDone\n\t\treturn c.readCompletionBefore(net.ErrClosed)'),
+    (b'\t\t<-c.writeDone\n\t\treturn 0, c.err', b'\t\t<-c.writeDone\n\t\treturn c.writeCompletionBefore(len(p), c.err)'),
+    (b'\t\t<-c.writeDone\n\t\treturn 0, net.ErrClosed', b'\t\t<-c.writeDone\n\t\treturn c.writeCompletionBefore(len(p), net.ErrClosed)'),
+    (b'func (c *BidirectionalConn) Done() <-chan struct{} {', b'// The existing direction semaphore permits one outstanding operation. A\n// completion mailbox holds only its count/token, never another payload. Native\n// callbacks can therefore return without waiting for the application goroutine.\n// If that callback precedes a terminal callback, preserve its completed I/O\n// before exposing the terminal error, as the original rendezvous did.\nfunc (c *BidirectionalConn) readCompletionBefore(terminal error) (int, error) {\n\tselect {\n\tcase n := <-c.read:\n\t\treturn n, nil\n\tdefault:\n\t\treturn 0, terminal\n\t}\n}\n\nfunc (c *BidirectionalConn) writeCompletionBefore(length int, terminal error) (int, error) {\n\tselect {\n\tcase <-c.write:\n\t\treturn length, nil\n\tdefault:\n\t\treturn 0, terminal\n\t}\n}\n\nfunc (c *BidirectionalConn) Done() <-chan struct{} {'),
+)
 OLD = b'\tparamsError := params.SetAsyncDNS(true)\n'
 NEW = (b'\trules, paramsError := routerVPNNaiveLiteralRule(c.serverAddress, c.serverName, c.quicEnabled)\n'
        b'\tif paramsError == nil && rules != "" {\n'
@@ -281,6 +292,8 @@ def transform(relative, raw, *, reverse=False):
         digest, patches = SOURCE_SHA256, PATCHES
     elif relative == STREAM_SOURCE:
         digest, patches = STREAM_SHA256, STREAM_PATCHES
+    elif relative == COMPLETION_SOURCE:
+        digest, patches = COMPLETION_SHA256, COMPLETION_PATCHES
     else:
         return raw
     original = raw
@@ -313,7 +326,7 @@ def helpers():
     return result
 
 
-def verify_tree(directory):
+def verify_tree(directory, *, allow_previous_completion=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared Cronet must be an owned directory')
     generated = helpers()
@@ -337,7 +350,10 @@ def verify_tree(directory):
             if raw != generated[name]:
                 raise ValueError('Prepared Cronet literal helper differs from its exact source')
         else:
-            original = transform(name, raw, reverse=True)
+            if allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == COMPLETION_SHA256:
+                original = raw
+            else:
+                original = transform(name, raw, reverse=True)
             rows.append((PREFIX+name, hashlib.sha256(original).hexdigest()))
         records[name] = hashlib.sha256(raw).hexdigest()
     if not set(generated) <= records.keys() or SOURCE not in records or h1(rows) != SUM:
@@ -411,6 +427,12 @@ def prepare(vendor):
     module_plan(vendor)
     target = vendor/COPY
     if target.exists() or target.is_symlink():
+        # Admit only the exact previous whole-module copy before this one-file upgrade.
+        verify_tree(target, allow_previous_completion=True)
+        completion = target/COMPLETION_SOURCE
+        previous = completion.read_bytes()
+        if hashlib.sha256(previous).hexdigest() == COMPLETION_SHA256:
+            completion.write_bytes(transform(COMPLETION_SOURCE, previous))
         verify_tree(target)
     else:
         info = json.loads(subprocess.check_output(['go', 'mod', 'download', '-json', MODULE+'@'+VERSION], cwd=vendor, text=True))
