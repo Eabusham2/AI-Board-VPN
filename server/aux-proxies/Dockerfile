@@ -45,6 +45,7 @@ COPY server/aux-proxies/patches/ssr-auth-server-cursor.patch /patches/ssr-auth-s
 COPY server/aux-proxies/patches/ssr-auth-hmac-borrowed.patch /patches/ssr-auth-hmac-borrowed.patch
 COPY server/aux-proxies/patches/ssr-openssl-stack-hmac.patch /patches/ssr-openssl-stack-hmac.patch
 COPY server/aux-proxies/patches/ssr-udp-shutdown.patch /patches/ssr-udp-shutdown.patch
+COPY server/aux-proxies/patches/ssr-ordered-download.patch /patches/ssr-ordered-download.patch
 COPY server/aux-proxies/test-ssr-obfs-abi.sh /tests/test-ssr-obfs-abi.sh
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential autoconf automake cmake git libtool pkg-config ca-certificates libssl-dev \
@@ -93,6 +94,19 @@ RUN apt-get update \
  && git -C /src/ssr apply /patches/ssr-udp-shutdown.patch \
  && echo "bc766e6e7156944ccb81c1d9648fe178578b824b5f7be71b3a255fc1b69d3c80  /src/ssr/src/udp_ssr_server.c" | sha256sum --check - \
  && echo "46f5791f3d8ce87a21412043cd54de152b69301bf4f2583a6f2303c1207f135c  /src/ssr/src/udp_ssr_client.c" | sha256sum --check - \
+ && echo "e0387013acd9580fbcabab41f203843aa9308ea16c37ffa0a861648eeae5e716  /patches/ssr-ordered-download.patch" | sha256sum --check - \
+ && echo "de2008ae97291dbff9ec3f28c3ad4c0fc6309daee17ce6b29b680446f137db70  /src/ssr/src/obfs/auth.h" | sha256sum --check - \
+ && echo "3899c7dd946405e0f792b6c624f4ab36d26f38547a1c9b518c804327e004596c  /src/ssr/src/server/server.c" | sha256sum --check - \
+ && echo "516d9f7cbf01e216e8f79486844ce737aa31842c0e32ba236ddff1385f357827  /src/ssr/src/ssr_executive.c" | sha256sum --check - \
+ && echo "909a298dbc56845861ce64de26d05e09cdb83e17113765b69ed5e0b46ae8d29c  /src/ssr/src/ssr_executive.h" | sha256sum --check - \
+ && git -C /src/ssr apply --check --whitespace=error-all /patches/ssr-ordered-download.patch \
+ && git -C /src/ssr apply --whitespace=error-all /patches/ssr-ordered-download.patch \
+ && echo "2a139e7c8130dd9f0fe5fada64358bef6ac443b85ced7bb113bde91bfd38d58e  /src/ssr/src/encrypt.c" | sha256sum --check - \
+ && echo "762a18f74b9230d568652a199bbf0e7b13782b9f4bc1a4b02f77f51b7f1f941a  /src/ssr/src/obfs/auth.c" | sha256sum --check - \
+ && echo "d6aebd909c5fe5e7acbf4994296c238d814b9a03b5514cf0018d4dfb3eefd804  /src/ssr/src/obfs/auth.h" | sha256sum --check - \
+ && echo "1a1149e0ad99dacd997964cc23688c5a88a9378cf51eedd4afd78565b4c7792f  /src/ssr/src/server/server.c" | sha256sum --check - \
+ && echo "bdb7dd81ff77afacc9c534a9dadd75850797157592c9b3492aacc7bc25722d46  /src/ssr/src/ssr_executive.c" | sha256sum --check - \
+ && echo "e0ee670c43ba5a63eb5aaaa4be8811d13b302ef1fd3925c8b1e52ba5ac011021  /src/ssr/src/ssr_executive.h" | sha256sum --check - \
  && cmake -S /src/ssr -B /src/ssr/build -DCMAKE_BUILD_TYPE=Release -DROUTERVPN_OPENSSL_AES=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
  && sh /tests/test-ssr-obfs-abi.sh /src/ssr /src/ssr/build \
  && cmake --build /src/ssr/build --parallel 2 \
