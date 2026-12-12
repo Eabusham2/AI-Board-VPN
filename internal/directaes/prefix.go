@@ -12,6 +12,12 @@ import (
 // listener. It never authenticates a connection or selects a destination.
 const Preface = "RVPN-AES\x00\x01\r\n"
 
+// PacketControlPreface routes authenticated v2 handshakes separately from v1.
+const PacketControlPreface = "RVPN-AES\x00\x02\r\n"
+
+// PacketPreface identifies client-to-board data, never an authenticated peer.
+const PacketPreface = "RVPA\x00\x02"
+
 // Seed accepts the single random credential issued by the paired board. Only
 // protocol-specific HKDF outputs are used by the TLS and DTLS handshakes.
 func Seed(value string) ([32]byte, error) {
@@ -61,10 +67,14 @@ func (c *taggedConn) Write(b []byte) (int, error) {
 		}
 		return c.Conn.Write(b)
 	}
-	if len(b) > 65507-len(Preface) {
+	tag := PacketControlPreface
+	if packetRecord(b) {
+		tag = PacketPreface
+	}
+	if len(b) > 65507-len(tag) {
 		return 0, io.ErrShortBuffer
 	}
-	c.scratch = append(c.scratch[:0], Preface...)
+	c.scratch = append(c.scratch[:0], tag...)
 	c.scratch = append(c.scratch, b...)
 	n, err := c.Conn.Write(c.scratch)
 	if err != nil {

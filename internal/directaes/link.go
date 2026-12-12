@@ -56,6 +56,9 @@ func establish(ctx context.Context, raw net.Conn, key [32]byte, datagram, client
 		return nil, err
 	}
 	err = link.HandshakeContext(ctx)
+	if err == nil && datagram {
+		err = link.(*packetLink).activate(ctx)
+	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}

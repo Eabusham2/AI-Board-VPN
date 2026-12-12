@@ -6,6 +6,8 @@ The installer obtains or builds these upstream projects at deployment/client-ins
 - AmneziaWG Go and AmneziaWG tools
 - sing-box
 - Xray-core
+- [Pion DTLS](https://github.com/pion/dtls), [RTP](https://github.com/pion/rtp)
+  and [SRTP](https://github.com/pion/srtp) for the optional Direct AES packet path
 
 Their licenses and source remain with their respective upstream projects. This repository contains the controller, configuration generator, installers, and integration code; it does not copy their source trees.
 

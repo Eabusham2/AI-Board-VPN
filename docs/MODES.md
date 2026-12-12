@@ -24,10 +24,11 @@ connection without adding a Shadowsocks proxy. Both the app and the board must
 support it. Older saved profiles keep their original settings.
 
 * **Off** leaves the selected transport's encryption in place.
-* **Direct AES-256-GCM** carries streams over mutually authenticated TLS and
-  packets over DTLS. WireGuard and AmneziaWG keep their normal inner encryption.
-  This adds a handshake and packet overhead, so compare speeds with the same
-  mode on the same route.
+* **Direct AES-256-GCM** uses mutually authenticated TLS for streams. For UDP,
+  the app and board establish keys with DTLS 1.3, then protect each packet with
+  SRTP AES-256-GCM. The receiver verifies the packet before delivery and
+  rejects replays. WireGuard and AmneziaWG keep their own encryption.
+  Compare performance with the same mode and route with the layer off.
 * **Shadowsocks AES-256-GCM** and **Shadowsocks AES + XOR** retain the original
   Shadowsocks 2022 transport. XOR adds obfuscation only.
 
@@ -42,6 +43,11 @@ existing 256-bit credential. Direct traffic uses the existing Start Layer
 port. The board authenticates the session before forwarding to a permitted
 local service. A failed handshake does not retry in plaintext or switch to
 Shadowsocks. The official WireGuard app cannot use this additional layer.
+
+Update the board before selecting Direct AES on a new client. The updated
+board still accepts the previous Direct AES format. A new client requires
+the new packet format for UDP. It adds 36 bytes toward the board and 28
+bytes on replies, in addition to the outer IP and UDP headers.
 
 ## Raw runtime catalog
 

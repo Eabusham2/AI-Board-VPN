@@ -94,10 +94,10 @@ func EndpointEnvelope(endpoint, layer map[string]any) (PacketEnvelope, error) {
 	return Envelope(params, ip.Is6(), layerBytes)
 }
 
-// CapturedDirectAESDatagramOverhead bounds both directions. The pinned
-// DTLS 1.3 writer uses a five-byte unified header (no CID), an inner type
-// byte, zero extra padding and a 16-byte GCM tag. Only requests include the
-// two-byte selector. Envelope adds the physical IPv4/IPv6 and UDP headers.
+// CapturedDirectAESDatagramOverhead bounds both directions. Requests have
+// a six-byte discriminator and a two-byte encrypted service selector. Both
+// directions use a fixed 12-byte RTP header and a 16-byte AES-GCM tag.
+// Envelope accounts for the physical IP and UDP headers separately.
 func CapturedDirectAESDatagramOverhead(layer map[string]any) (int, error) {
 	bad := errors.New("invalid direct AES datagram carrier")
 	seed, _ := layer["password"].(string)
@@ -114,5 +114,5 @@ func CapturedDirectAESDatagramOverhead(layer map[string]any) (int, error) {
 	if err != nil || len(key) != 32 || [32]byte(key) == [32]byte{} || base64.StdEncoding.EncodeToString(key) != seed {
 		return 0, bad
 	}
-	return 12 + 5 + 1 + 16 + 2, nil
+	return 6 + 12 + 16 + 2, nil
 }

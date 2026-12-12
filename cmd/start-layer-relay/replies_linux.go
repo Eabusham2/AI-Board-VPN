@@ -1,0 +1,154 @@
+//go:build linux && !android
+
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/ipv4"
+	"router-vpn/internal/directaes"
+)
+
+// Only the per-session, connected loopback upstream is read in batches.
+// False leaves subsequent, unread replies to the original scalar loop.
+func relayPacketReplies(c, up net.Conn) bool {
+	udp, ok := up.(*net.UDPConn)
+	if !ok {
+		return false
+	}
+	peer, ok := udp.RemoteAddr().(*net.UDPAddr)
+	if !ok || peer == nil || !peer.IP.IsLoopback() {
+		return false
+	}
+	send := directaes.NewReplyWriter(c)
+	if send == nil {
+		return false
+	}
+	return drainReplies(udp.SetReadDeadline, ipv4.NewPacketConn(udp).ReadBatch, send)
+}
+
+func drainReplies(deadline func(time.Time) error, read func([]ipv4.Message, int) (int, error), send func([][]byte) error) bool {
+	const width = directaes.MaxDatagram + 1
+	var msgs [directaes.MaxReplyBatch]ipv4.Message
+	var frames, storage [directaes.MaxReplyBatch][]byte
+	buf := make([]byte, width*len(msgs))
+	defer clear(buf)
+	for i := range msgs {
+		storage[i] = buf[i*width : (i+1)*width : (i+1)*width]
+		msgs[i].Buffers = storage[i : i+1 : i+1]
+	}
+	for {
+		if deadline(time.Now().Add(idleTimeout)) != nil {
+			return true
+		}
+		for i := range msgs {
+			msgs[i].N = -1
+			msgs[i].Flags = 0
+			msgs[i].Addr = nil
+		}
+		// Go's UDP socket is nonblocking. ReadBatch waits for a first reply,
+		// then drains available messages without waiting to fill this batch.
+		n, err := read(msgs[:], 0)
+		if n == -1 && err != nil {
+			n = 0
+		}
+		if n < 0 || n > len(msgs) {
+			return true
+		}
+		for i := 0; i < n; i++ {
+			size := msgs[i].N
+			if size < 0 || size > directaes.MaxDatagram || msgs[i].Flags&syscall.MSG_TRUNC != 0 {
+				return true
+			}
+			frames[i] = storage[i][:size:size]
+		}
+		if n > 0 && send(frames[:n]) != nil {
+			return true
+		}
+		if err != nil {
+			return !unavailable(err) && !errors.Is(err, syscall.EAGAIN)
+		}
+		if n == 0 {
+			return true
+		}
+	}
+}
+
+func unavailable(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EAFNOSUPPORT)
+}
+
+// NewPacketReplyWriter borrows the listener socket, never setting its
+// deadlines or closing it. The accepted session supplies its fixed peer.
+func (p *sharedUDP) NewPacketReplyWriter(peer netip.AddrPort, done <-chan struct{}) func(context.Context, [][]byte) (int, error) {
+	if !peer.IsValid() || peer.Port() == 0 {
+		return nil
+	}
+	return replySender(net.UDPAddrFromAddrPort(peer), done, ipv4.NewPacketConn(p.UDPConn).WriteBatch)
+}
+
+// Return exactly the accepted prefix. Unsupported batching or backpressure
+// leaves only the unsent suffix for the session's existing scalar writer.
+func replySender(peer *net.UDPAddr, done <-chan struct{}, send func([]ipv4.Message, int) (int, error)) func(context.Context, [][]byte) (int, error) {
+	var slots [directaes.MaxReplyBatch]ipv4.Message
+	disabled := false
+	return func(ctx context.Context, packets [][]byte) (int, error) {
+		if disabled || len(packets) < 2 || len(packets) > len(slots) {
+			return 0, nil
+		}
+		msgs := slots[:len(packets)]
+		defer clear(msgs)
+		for i, packet := range packets {
+			if len(packet) == 0 {
+				return 0, io.ErrShortWrite
+			}
+			msgs[i] = ipv4.Message{Addr: peer, Buffers: packets[i : i+1 : i+1]}
+		}
+		for sent := 0; ; {
+			select {
+			case <-done:
+				return sent, net.ErrClosed
+			case <-ctx.Done():
+				return sent, context.Cause(ctx)
+			default:
+			}
+			n, err := send(msgs[sent:], syscall.MSG_DONTWAIT)
+			// x/net propagates a raw -1 on kernel rejection.
+			if n == -1 && err != nil {
+				n = 0
+			}
+			if n < 0 || n > len(msgs)-sent {
+				return sent, io.ErrShortWrite
+			}
+			if err != nil {
+				sent += n
+				if unavailable(err) {
+					disabled = true
+					return sent, nil
+				}
+				if errors.Is(err, syscall.EAGAIN) {
+					return sent, nil
+				}
+				return sent, err
+			}
+			if n == 0 {
+				return sent, io.ErrNoProgress
+			}
+			for i := sent; i < sent+n; i++ {
+				if msgs[i].N != len(packets[i]) {
+					return sent + n, io.ErrShortWrite
+				}
+			}
+			sent += n
+			if sent == len(msgs) {
+				return sent, nil
+			}
+		}
+	}
+}

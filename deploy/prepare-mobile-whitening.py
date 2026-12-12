@@ -57,6 +57,11 @@ def direct_aes(vendor):
                   new + '/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=']
     required = {'github.com/pion/dtls/v4': 'v4.0.3', 'github.com/pion/transport/v5': 'v5.1.6',
                 'github.com/pion/logging': 'v0.2.4', 'github.com/stretchr/testify': 'v1.12.1'}
+    if 'github.com/pion/transport/v4 v4.1.0' not in text:
+        if text.count('github.com/pion/transport/v4 v4.0.2') != 1:
+            raise ValueError('Unexpected transport v4 dependency')
+        text = text.replace('github.com/pion/transport/v4 v4.0.2','github.com/pion/transport/v4 v4.1.0')
+    required.update({'github.com/pion/randutil': 'v0.1.0', 'github.com/pion/rtcp': 'v1.2.17', 'github.com/pion/rtp': 'v1.10.5', 'github.com/pion/srtp/v3': 'v3.0.13', 'github.com/pion/transport/v4': 'v4.1.0'})
     for name, version in required.items():
         present = re.findall(r'(?m)^[ \t]*(?:require[ \t]+)?' + re.escape(name) + r'[ \t]+(v\S+)', text)
         if present and present != [version]:

@@ -6,12 +6,8 @@ COPY cmd/start-layer-relay ./cmd/start-layer-relay
 COPY internal/startwhitening ./internal/startwhitening
 COPY cmd/enrollment-supervisor ./cmd/enrollment-supervisor
 COPY internal/enrollment ./internal/enrollment
-RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/router-vpn-enrollment-supervisor ./cmd/enrollment-supervisor
-COPY server/aux-proxies/patches/direct-aes-server-batch.patch server/aux-proxies/patches/pion-dtls-server-batch.patch ./patches/
-COPY server/aux-proxies/prepare-direct-aes.sh /tmp/prepare-direct-aes.sh
-RUN apk add --no-cache git \
- && sh /tmp/prepare-direct-aes.sh \
- && CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags='-s -w' -o /out/router-vpn-start-layer-relay ./cmd/start-layer-relay
+RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/router-vpn-start-layer-relay ./cmd/start-layer-relay \
+ && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/router-vpn-enrollment-supervisor ./cmd/enrollment-supervisor
 
 FROM rust:1.97.1-bookworm AS overtls-upstream-build
 ARG OVERTLS_VERSION=0.3.18

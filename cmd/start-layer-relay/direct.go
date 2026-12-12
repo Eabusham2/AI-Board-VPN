@@ -154,8 +154,9 @@ func (d *directServer) serveTCP(raw net.Conn) {
 // Its listener writes replies directly to the same bound socket.
 type sharedUDP struct {
 	*net.UDPConn
-	packet [65535]byte
-	legacy func([]byte, *net.UDPAddr)
+	packet   [65535]byte
+	legacy   func([]byte, *net.UDPAddr)
+	previous *v1Socket
 }
 
 func (p *sharedUDP) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -164,12 +165,22 @@ func (p *sharedUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, nil, err
 		}
-		body, ok := bytes.CutPrefix(p.packet[:n], []byte(directaes.Preface))
+		if data, ok := bytes.CutPrefix(p.packet[:n], []byte(directaes.PacketPreface)); ok {
+			if len(data) < directaes.PacketOverhead || len(data) > len(b) || data[0] != 0x80 || data[1] != 96 {
+				continue
+			}
+			return copy(b, data), addr, nil
+		}
+		if old, ok := bytes.CutPrefix(p.packet[:n], []byte(directaes.Preface)); ok {
+			p.previous.offer(old, addr)
+			continue
+		}
+		body, ok := bytes.CutPrefix(p.packet[:n], []byte(directaes.PacketControlPreface))
 		if !ok {
 			p.legacy(p.packet[:n], addr)
 			continue
 		}
-		if len(body) == 0 || len(body) > len(b) {
+		if len(body) == 0 || len(body) > len(b) || body[0]&0xc0 == 0x80 {
 			continue
 		}
 		return copy(b, body), addr, nil
@@ -177,16 +188,33 @@ func (p *sharedUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (d *directServer) acceptUDP(socket *sharedUDP) error {
-	// This executable has one DTLS listener. Set its bounded packet ring
-	// before creating the listener or starting any handshake.
+	// Pion requires every peer on an SRTP-enabled listener to offer SRTP.
+	// One socket reader separates the two authenticated protocol versions.
 	dtlsnet.PacketBufferRingbufferSize = 128
-	listener, err := directaes.ListenUDP(socket, d.key)
+	socket.previous = newV1Socket(socket.UDPConn)
+	prior, err := directaes.ListenLegacyUDP(socket.previous, d.key)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
+	current, err := directaes.ListenUDP(socket, d.key)
+	if err != nil {
+		_ = prior.Close()
+		return err
+	}
 	slots := make(chan struct{}, maxUDPSessions)
 	pending := make(chan struct{}, 16)
+	stopped := make(chan error, 2)
+	for _, l := range []net.Listener{prior, current} {
+		go func() { stopped <- d.acceptProfile(l, slots, pending) }()
+	}
+	err = <-stopped
+	_ = prior.Close()
+	_ = current.Close()
+	<-stopped
+	return err
+}
+
+func (d *directServer) acceptProfile(listener net.Listener, slots, pending chan struct{}) error {
 	for {
 		raw, err := listener.Accept()
 		if err != nil {
@@ -248,6 +276,9 @@ func (d *directServer) serveUDP(c net.Conn) {
 	go func() {
 		defer close(done)
 		defer c.Close()
+		if relayPacketReplies(c, up) {
+			return
+		}
 		reply := make([]byte, directaes.MaxDatagram+1)
 		for {
 			if up.SetReadDeadline(time.Now().Add(idleTimeout)) != nil {
