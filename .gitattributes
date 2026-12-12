@@ -30,4 +30,5 @@ server/naive/caddy/caddy-quic-payload.patch whitespace=-blank-at-eol,-space-befo
 server/wireguard/queue-control.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 server/awg2/queue-control.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 server/aux-proxies/patches/ssr-openssl-stack-hmac.patch whitespace=-blank-at-eol,-space-before-tab
+server/aux-proxies/patches/ssr-udp-shutdown.patch whitespace=-blank-at-eol,-space-before-tab
 server/aux-proxies/patches/overtls-tokio-runtime.patch whitespace=-blank-at-eol

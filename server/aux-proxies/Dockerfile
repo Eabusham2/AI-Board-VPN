@@ -44,6 +44,7 @@ COPY server/aux-proxies/patches/ssr-tcp-nodelay.patch /patches/ssr-tcp-nodelay.p
 COPY server/aux-proxies/patches/ssr-auth-server-cursor.patch /patches/ssr-auth-server-cursor.patch
 COPY server/aux-proxies/patches/ssr-auth-hmac-borrowed.patch /patches/ssr-auth-hmac-borrowed.patch
 COPY server/aux-proxies/patches/ssr-openssl-stack-hmac.patch /patches/ssr-openssl-stack-hmac.patch
+COPY server/aux-proxies/patches/ssr-udp-shutdown.patch /patches/ssr-udp-shutdown.patch
 COPY server/aux-proxies/test-ssr-obfs-abi.sh /tests/test-ssr-obfs-abi.sh
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential autoconf automake cmake git libtool pkg-config ca-certificates libssl-dev \
@@ -85,6 +86,13 @@ RUN apt-get update \
  && git -C /src/ssr apply /patches/ssr-openssl-stack-hmac.patch \
  && echo "af9c97d5298f80b26f721a65080d303735ec6491e594ed64af4da3f65c63bb25  /src/ssr/src/CMakeLists.txt" | sha256sum --check - \
  && echo "9f038cb1c20246c7dfccdb22e1464455090888ef4d271949a8a3391e34b9b3d6  /src/ssr/src/encrypt.c" | sha256sum --check - \
+ && echo "ca9c0f6ac310510268e441ece765f40761e95e3e31a6b1649513fda644541c26  /src/ssr/src/udp_ssr_server.c" | sha256sum --check - \
+ && echo "40ad44fb1af23ee6fe60c7f04a9b622808ae9e36fb98354178424243aaf1d3c0  /src/ssr/src/udp_ssr_client.c" | sha256sum --check - \
+ && echo "9f80faabfdc5dadbb7ebbbf1f78eec11b96817b816b0d17480290cc848acef64  /patches/ssr-udp-shutdown.patch" | sha256sum --check - \
+ && git -C /src/ssr apply --check /patches/ssr-udp-shutdown.patch \
+ && git -C /src/ssr apply /patches/ssr-udp-shutdown.patch \
+ && echo "bc766e6e7156944ccb81c1d9648fe178578b824b5f7be71b3a255fc1b69d3c80  /src/ssr/src/udp_ssr_server.c" | sha256sum --check - \
+ && echo "46f5791f3d8ce87a21412043cd54de152b69301bf4f2583a6f2303c1207f135c  /src/ssr/src/udp_ssr_client.c" | sha256sum --check - \
  && cmake -S /src/ssr -B /src/ssr/build -DCMAKE_BUILD_TYPE=Release -DROUTERVPN_OPENSSL_AES=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
  && sh /tests/test-ssr-obfs-abi.sh /src/ssr /src/ssr/build \
  && cmake --build /src/ssr/build --parallel 2 \
