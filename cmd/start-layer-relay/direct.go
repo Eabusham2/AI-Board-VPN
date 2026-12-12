@@ -125,7 +125,8 @@ func (d *directServer) serveTCP(raw net.Conn) {
 	if _, err = io.ReadFull(secure, selector[:]); err != nil {
 		return
 	}
-	target, ok := d.tcp[binary.BigEndian.Uint16(selector[:])]
+	port := binary.BigEndian.Uint16(selector[:])
+	target, ok := d.tcp[port]
 	if !ok {
 		return
 	}
@@ -134,6 +135,11 @@ func (d *directServer) serveTCP(raw net.Conn) {
 		return
 	}
 	defer out.Close()
+	// The paired Naive service is the only grant with TCP and UDP on the
+	// same port. Keep TCP-only destinations on their original socket policy.
+	if d.udp[port] == target {
+		boundRelayQueues(raw, out)
+	}
 	left, right := &idleConn{secure}, &idleConn{out}
 	var group sync.WaitGroup
 	group.Add(2)

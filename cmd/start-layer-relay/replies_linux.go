@@ -12,8 +12,38 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 	"router-vpn/internal/directaes"
 )
+
+// Flow control on a multiplexed stream cannot see data waiting in the two
+// extra relay queues. Keep the backend receive window local to loopback and
+// limit unsent data on the client-facing socket. Leave in-flight TCP data
+// and the remote receive window alone. Unsupported kernels retain defaults.
+func boundRelayQueues(client, backend net.Conn) {
+	local, ok := backend.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	addr, ok := local.RemoteAddr().(*net.TCPAddr)
+	if !ok || !addr.IP.IsLoopback() {
+		return
+	}
+	peer, ok := client.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	raw, err := peer.SyscallConn()
+	if err != nil {
+		return
+	}
+	var applied bool
+	if err := raw.Control(func(fd uintptr) {
+		applied = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 64<<10) == nil
+	}); err == nil && applied {
+		_ = local.SetReadBuffer(128 << 10)
+	}
+}
 
 // Only the per-session, connected loopback upstream is read in batches.
 // False leaves subsequent, unread replies to the original scalar loop.
