@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"router-vpn/internal/mobilemtu"
 	"router-vpn/internal/mobilemultihop"
 )
 
@@ -47,7 +48,9 @@ func withDesktopLinuxNodeMTUHost(ctx context.Context, a *app, action func(*deskt
 	if a == nil {
 		return false, nil
 	}
-	a.mu.Lock()
+	if err := mobilemtu.LockContext(ctx, &a.mu); err != nil {
+		return true, err
+	}
 	controller := a.localController
 	a.mu.Unlock()
 	if controller == nil || controller.nodeParent == nil {

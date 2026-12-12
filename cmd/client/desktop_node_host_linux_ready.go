@@ -205,7 +205,7 @@ func (h *desktopLinuxNodeHost) readReadySourceLocked(ctx context.Context, fresh 
 	if err != nil {
 		return empty, noLive, err
 	}
-	raw, err := readDesktopRuntimeFile(h.launch, "node-ready.json", mobilemultihop.DesktopNodeReadyRecordLimit)
+	raw, err := readDesktopRuntimeFileContext(ctx, h.launch, "node-ready.json", mobilemultihop.DesktopNodeReadyRecordLimit)
 	if err != nil {
 		return empty, noLive, err
 	}
@@ -225,10 +225,10 @@ func (h *desktopLinuxNodeHost) readReadySourceLocked(ctx context.Context, fresh 
 	// Ready is published just before the first heartbeat. Preserve only the
 	// actual missing-file condition as a bounded wait; malformed/stale reads
 	// cannot turn into retries or replacement readiness.
-	if _, err := readDesktopRuntimeFile(h.launch, "node-mtu-status.json", desktopNodeMTURecordLimit); err != nil {
+	if _, err := readDesktopRuntimeFileContext(ctx, h.launch, "node-mtu-status.json", desktopNodeMTURecordLimit); err != nil {
 		return empty, noLive, err
 	}
-	live, err := readDesktopNodeMTU(h.launch)
+	live, err := readDesktopNodeMTUContext(ctx, h.launch)
 	if err != nil {
 		return empty, noLive, err
 	}

@@ -299,7 +299,9 @@ func (h *desktopLinuxNodeHost) currentOrdinary(ctx context.Context, read *mobile
 		return errors.New("Linux Node host changed its original sealed command")
 	}
 	a := h.parent.app
-	a.mu.Lock()
+	if err := desktopnetwork.LockContext(ctx, &a.mu); err != nil {
+		return err
+	}
 	defer a.mu.Unlock()
 	profile, exists := a.profileByIDLocked(meta.ProfileID)
 	if !exists || desktopOwnedNodeProfileToken(profile) != h.revision ||

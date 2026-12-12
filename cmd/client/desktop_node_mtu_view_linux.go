@@ -39,7 +39,12 @@ func captureDesktopLinuxMTUView(ctx context.Context, a *app, request string) (vi
 		if err != nil {
 			return err
 		}
-		session := sessionTrackerFor(a).snapshot(0)
+		// Stop needs this same session gate before it can drain Auto.
+		// A canceled poll must not retain it waiting on a presentation lock.
+		_, session, err := measurementSessionContext(ctx, a, nil)
+		if err != nil {
+			return err
+		}
 		if session.ID == "" || !session.Connected || session.Phase != "connected" || session.PathProof != "passed" ||
 			session.EndedAt != nil || session.RouterID != desktopExternalPathProfileID(h.launch) || session.ActualMode != h.launch.mode {
 			return errors.New("MTU status lost its original proved connection identity")
@@ -50,8 +55,14 @@ func captureDesktopLinuxMTUView(ctx context.Context, a *app, request string) (vi
 		view.identity = mtuViewIdentity{Session: session.ID, Profile: desktopExternalPathProfileID(h.launch)}
 		view.live, view.busy = live, h.mtu != nil || live.Active
 		view.auto = strings.EqualFold(strings.TrimSpace(profile.MTUPolicy), "auto")
-		if operation := lookupMTUViewOperation(a, view.identity, request); operation != nil {
-			operation.mu.Lock()
+		operation := lookupMTUViewOperationContext(ctx, a, view.identity, request)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if operation != nil {
+			if err := mobilemtu.LockContext(ctx, &operation.mu); err != nil {
+				return err
+			}
 			view.hasOperation, view.operation = true, operation.status
 			view.operation.Candidates = append([]mobilemtu.Candidate(nil), operation.status.Candidates...)
 			operation.mu.Unlock()
@@ -62,7 +73,9 @@ func captureDesktopLinuxMTUView(ctx context.Context, a *app, request string) (vi
 		if err := h.current(ctx); err != nil {
 			return err
 		}
-		a.mu.Lock()
+		if err := mobilemtu.LockContext(ctx, &a.mu); err != nil {
+			return err
+		}
 		err = desktopLinuxMTUViewAppCurrentLocked(a, h, view.identity)
 		a.mu.Unlock()
 		return errors.Join(err, ctx.Err())
