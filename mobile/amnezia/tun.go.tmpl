@@ -17,6 +17,7 @@ type nativeTun struct {
 	wg.Device
 	events          chan awgtun.Event
 	output          chan []byte
+	recycle         sync.Pool
 	done            chan struct{}
 	once            sync.Once
 	pumps           sync.WaitGroup
@@ -32,6 +33,31 @@ type packetReturn struct {
 }
 
 var _ awgtun.Device = (*nativeTun)(nil)
+
+// Each device reuses only its own packet storage. The queue owns the
+// copy until Read has copied it to the caller. Keep jumbo buffers out of
+// the pool so one large packet cannot enlarge the working set.
+const outputPacketSize = 1536
+
+func (t *nativeTun) copyOutput(b []byte) []byte {
+	if len(b) > outputPacketSize {
+		return append([]byte{}, b...)
+	}
+	dst, _ := t.recycle.Get().(*[outputPacketSize]byte)
+	if dst == nil {
+		dst = new([outputPacketSize]byte)
+	}
+	copy(dst[:], b)
+	return dst[:len(b)]
+}
+
+func (t *nativeTun) releaseOutput(b []byte) {
+	if cap(b) != outputPacketSize {
+		return
+	}
+	clear(b)
+	t.recycle.Put((*[outputPacketSize]byte)(b[:outputPacketSize]))
+}
 
 func wrapTun(device wg.Device) *nativeTun {
 	t := &nativeTun{Device: device, events: make(chan awgtun.Event, 4), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
@@ -65,10 +91,11 @@ func wrapTun(device wg.Device) *nativeTun {
 				return
 			}
 			if n == 1 && sizes[0] > 0 && sizes[0] <= len(buffer) {
-				packet := append([]byte{}, buffer[:sizes[0]]...)
+				packet := t.copyOutput(buffer[:sizes[0]])
 				select {
 				case t.output <- packet:
 				case <-t.done:
+					t.releaseOutput(packet)
 					return
 				}
 			}
@@ -113,9 +140,11 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 		return 0, net.ErrClosed
 	case packet := <-t.output:
 		if len(packet) > len(buffers[0])-offset {
+			t.releaseOutput(packet)
 			return 0, errors.New("AWG TUN packet exceeds receive buffer")
 		}
 		sizes[0] = copy(buffers[0][offset:], packet)
+		t.releaseOutput(packet)
 		return 1, nil
 	}
 }
@@ -167,12 +196,14 @@ func (t *nativeTun) inject(packets [][]byte) error {
 		if packet[0]>>4 == 6 && len(packet) < 40 {
 			return errors.New("short native AWG IPv6 packet")
 		}
-		copyPacket := append([]byte{}, packet...)
+		copyPacket := t.copyOutput(packet)
 		select {
 		case <-t.done:
+			t.releaseOutput(copyPacket)
 			return net.ErrClosed
 		case t.output <- copyPacket:
 		default:
+			t.releaseOutput(copyPacket)
 			return errors.New("bounded native AWG packet queue is full")
 		}
 	}

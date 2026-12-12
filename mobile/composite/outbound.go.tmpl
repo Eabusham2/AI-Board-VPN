@@ -366,6 +366,9 @@ func (c *ownedStream) Close() error {
 }
 
 type ownedPacket struct {
+	// readLoop is the only reader. A queued result must remain valid
+	// while that loop receives the next datagram.
+	scratch []byte
 	net.PacketConn
 	once    sync.Once
 	err     error
@@ -374,9 +377,24 @@ type ownedPacket struct {
 }
 
 func (c *ownedPacket) ReadPacket() ([]byte, net.Addr, error) {
-	packet := make([]byte, 65535)
-	n, from, err := c.PacketConn.ReadFrom(packet)
-	return packet[:n], from, err
+	if c.scratch == nil {
+		c.scratch = make([]byte, 65535)
+	}
+	n, from, err := c.PacketConn.ReadFrom(c.scratch)
+	if n < 0 || n > len(c.scratch) {
+		clear(c.scratch)
+		return nil, from, io.ErrShortBuffer
+	}
+	if n > len(c.scratch)/2 {
+		// Transfer the entire backing buffer for large datagrams.
+		packet := c.scratch[:n:n]
+		c.scratch = nil
+		return packet, from, err
+	}
+	packet := make([]byte, n)
+	copy(packet, c.scratch[:n])
+	clear(c.scratch[:n])
+	return packet, from, err
 }
 func (c *ownedPacket) WritePacket(packet []byte, to net.Addr) error {
 	n, err := c.PacketConn.WriteTo(packet, to)
