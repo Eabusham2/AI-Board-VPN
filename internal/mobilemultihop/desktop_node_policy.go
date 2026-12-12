@@ -220,6 +220,13 @@ func deriveDesktopNodePolicyCapture(original *NodeProfile, inputs desktopNodePol
 		root["detour"] = DesktopNodePhysicalTag
 		meta.Roots[index].DerivedSHA256 = desktopExternalObjectDigest(root)
 	}
+	// The generated SIP003 adapter's synthetic TCP peer (172.19.0.2)
+	// can be the Linux host's own bridge address. Use the same private
+	// IPv4 pair as native Shadowsocks before sealing the desktop TUN.
+	if targetOS == "linux" && meta.Mode == "ss-v2ray" && tun["interface_name"] == "router-vpn-ss-v2ray" &&
+		reflect.DeepEqual(tun["address"], []any{"172.19.0.1/30", "fdfe:dcba:9876::1/126"}) {
+		tun["address"].([]any)[0] = "172.29.94.1/30"
+	}
 	// Desktop naming is part of the sealed adaptation. A launcher must never
 	// post-edit this graph to select a different interface or config identity.
 	if targetOS == "darwin" {
