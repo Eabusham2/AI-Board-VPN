@@ -31,7 +31,7 @@
  
 --- a/device/device.go
 +++ b/device/device.go
-@@ -18,7 +18,12 @@
+@@ -18,7 +18,11 @@
  )
  
  type Device struct {
@@ -39,13 +39,12 @@
 +	aqmEnabled             bool
 +	aqmTarget, aqmInterval time.Duration
 +	aqmEpoch               time.Time
-+	aqmBytes               atomic.Int64
 +	aqmDrops               atomic.Uint64
 +	state                  struct {
  		// state holds the device's state. It is accessed atomically.
  		// Use the device.deviceState method to read it.
  		// device.deviceState does not acquire the mutex, so it captures only a snapshot.
-@@ -326,6 +331,11 @@
+@@ -326,6 +330,11 @@
  	var rang UintRange
  
  	device := new(Device)
@@ -57,7 +56,7 @@
  	device.state.state.Store(uint32(deviceStateDown))
  	device.closed = make(chan struct{})
  	device.log = logger
-@@ -448,6 +458,9 @@
+@@ -448,6 +457,9 @@
  	device.rate.limiter.Close()
  
  	device.log.Verbosef("Device closed")
@@ -165,13 +164,13 @@
  }
  
  func (device *Device) PutOutboundElementsContainer(c *QueueOutboundElementsContainer) {
-+	c.releaseAQM(device)
++	c.releaseAQM()
  	for i := range c.elems {
  		c.elems[i] = nil
  	}
 --- /dev/null
 +++ b/device/queue_control.go
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,134 @@
 +// SPDX-License-Identifier: MIT
 +// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
 +package device
@@ -283,12 +282,10 @@
 +	c.aqmBytes = bytes
 +	c.aqmMax = maxPacket
 +	c.aqmAccount.Add(bytes)
-+	d.aqmBytes.Add(bytes)
 +}
-+func (c *QueueOutboundElementsContainer) releaseAQM(device *Device) {
++func (c *QueueOutboundElementsContainer) releaseAQM() {
 +	if counter := c.aqmAccount; counter != nil {
 +		counter.Add(-c.aqmBytes)
-+		device.aqmBytes.Add(-c.aqmBytes)
 +		c.aqmAccount = nil
 +		c.aqmBytes = 0
 +		c.aqmMax = 0
@@ -296,11 +293,12 @@
 +	}
 +}
 +func (p *Peer) dropAQM(c *QueueOutboundElementsContainer, elem *QueueOutboundElement, now time.Duration, processed int64) bool {
-+	if c.aqmAccount != p.aqmBytes || elem.packet == nil || elem.isKeepalive {
++	if c.aqmAccount == nil || c.aqmAccount != p.aqmBytes || elem.packet == nil || elem.isKeepalive {
 +		return false
 +	}
 +	packet := elem.packet
-+	remaining := p.device.aqmBytes.Load() - processed - int64(len(packet))
++	// A different peer’s backlog cannot keep this sender busy after a drop.
++	remaining := c.aqmAccount.Load() - processed - int64(len(packet))
 +	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+int64(p.device.paddings.transport.Load())+MinMessageSize)) {
 +		p.device.aqmDrops.Add(1)
 +		return true

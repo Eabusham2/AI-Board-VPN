@@ -1,7 +1,7 @@
 FROM golang:1.26.3-bookworm AS go-build
 ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
 ARG ROUTER_GSO_PATCH_SHA256=80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a
-ARG ROUTER_QUEUE_PATCH_SHA256=924afad91d0db3eeaf15011b616cb0a422c0f292daf4eca3796ab9d901a452e7
+ARG ROUTER_QUEUE_PATCH_SHA256=8e2cc0e81894c636f60ede066a62a80d99f49366230df3970d605a88c84b8e46
 ARG AWG_GO_SHA256=e33d8a62928222592df23b75356d79e0ea6b590943cbe3a4cfcdf9c357bb416e
 RUN apt-get -o Acquire::Retries=5 update \
  && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl gzip tar gcc libc6-dev python3 \
