@@ -2,7 +2,7 @@ FROM golang:1.26.3-bookworm AS go-build
 # Latest upstream stable tag 0.0.20250522, authenticated by the Go checksum log.
 ARG WIREGUARD_GO_COMMIT=f333402bd9cbe0f3eeb02507bd14e23d7d639280
 ARG ROUTER_GSO_PATCH_SHA256=80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a
-ARG ROUTER_QUEUE_PATCH_SHA256=bd83de972ae6147c8abaa0b618ebeada1fa83c196020a16fe00d842f9e8c91a3
+ARG ROUTER_QUEUE_PATCH_SHA256=387f81cd6507729823ae04bd80edfd7c937ea8ad17248a33bc6f7b44d9c55b1b
 COPY server/wireguard/gso-scatter-gather.patch /opt/routervpn-build/gso-scatter-gather.patch
 COPY server/wireguard/queue-control.patch /opt/routervpn-build/queue-control.patch
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local

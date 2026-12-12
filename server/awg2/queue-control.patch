@@ -1,3 +1,16 @@
+--- a/conn/bind_std.go
++++ b/conn/bind_std.go
+@@ -373,8 +373,9 @@
+ 	defer s.udpAddrPool.Put(ua)
+ 	if is6 {
+ 		as16 := endpoint.DstIP().As16()
++		// A pooled address may still have the length of the previous IPv4 peer.
++		ua.IP = ua.IP[:16]
+ 		copy(ua.IP, as16[:])
+-		ua.IP = ua.IP[:16]
+ 	} else {
+ 		as4 := endpoint.DstIP().As4()
+ 		copy(ua.IP, as4[:])
 --- a/conn/controlfns_linux.go
 +++ b/conn/controlfns_linux.go
 @@ -7,6 +7,7 @@

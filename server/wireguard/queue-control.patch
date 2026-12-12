@@ -1,3 +1,168 @@
+--- a/conn/bind_std.go
++++ b/conn/bind_std.go
+@@ -199,16 +199,20 @@
+ 	return fns, uint16(port), nil
+ }
+ 
+-func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
+-	for i := range *msgs {
+-		buffers := (*msgs)[i].Buffers
++func resetMessages(msgs []ipv6.Message) {
++	for i := range msgs {
++		buffers := msgs[i].Buffers
+ 		// Drop every borrowed packet reference, including a prior GSO retry.
+ 		buffers[0] = nil
+ 		if cap(buffers) > 1 {
+ 			clear(buffers[1:cap(buffers)])
+ 		}
+-		(*msgs)[i] = ipv6.Message{Buffers: buffers[:1], OOB: (*msgs)[i].OOB[:0]}
+-	}
++		msgs[i] = ipv6.Message{Buffers: buffers[:1], OOB: msgs[i].OOB[:0]}
++	}
++}
++
++func (s *StdNetBind) putMessages(msgs *[]ipv6.Message, used int) {
++	resetMessages((*msgs)[:used])
+ 	s.msgsPool.Put(msgs)
+ }
+ 
+@@ -237,32 +241,48 @@
+ 	sizes []int,
+ 	eps []Endpoint,
+ ) (n int, err error) {
++	limit := min(IdealBatchSize, len(bufs), len(sizes), len(eps))
++	if limit == 0 {
++		return 0, io.ErrShortBuffer
++	}
+ 	msgs := s.getMessages()
+-	for i := range bufs {
+-		(*msgs)[i].Buffers[0] = bufs[i]
+-		(*msgs)[i].OOB = (*msgs)[i].OOB[:cap((*msgs)[i].OOB)]
+-	}
+-	defer s.putMessages(msgs)
++	batch := (*msgs)[:limit]
++	readAt := 0
++	if rxOffload && (runtime.GOOS == "linux" || runtime.GOOS == "android") {
++		// Reserve output space for expansion. Only the tail goes to the kernel.
++		readAt = limit - max(1, limit/udpSegmentMaxDatagrams)
++	}
++	for i := readAt; i < limit; i++ {
++		batch[i].Buffers[0] = bufs[i]
++		batch[i].OOB = batch[i].OOB[:cap(batch[i].OOB)]
++	}
+ 	var numMsgs int
++	defer func() {
++		// The output prefix can overlap the input tail on a full batch.
++		if readAt > 0 {
++			resetMessages(batch[:min(numMsgs, readAt)])
++		}
++		resetMessages(batch[readAt:])
++		s.msgsPool.Put(msgs)
++	}()
+ 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
++		count, readErr := br.ReadBatch(batch[readAt:], 0)
++		if readErr != nil {
++			return 0, readErr
++		}
++		if count < 0 || count > limit-readAt {
++			return 0, io.ErrUnexpectedEOF
++		}
+ 		if rxOffload {
+-			readAt := len(*msgs) - (IdealBatchSize / udpSegmentMaxDatagrams)
+-			numMsgs, err = br.ReadBatch((*msgs)[readAt:], 0)
++			numMsgs, err = splitCoalescedMessages(batch[:readAt+count], readAt, getGSOSize, bufs)
+ 			if err != nil {
+ 				return 0, err
+ 			}
+-			numMsgs, err = splitCoalescedMessages(*msgs, readAt, getGSOSize)
+-			if err != nil {
+-				return 0, err
+-			}
+ 		} else {
+-			numMsgs, err = br.ReadBatch(*msgs, 0)
+-			if err != nil {
+-				return 0, err
+-			}
++			numMsgs = count
+ 		}
+ 	} else {
+-		msg := &(*msgs)[0]
++		msg := &batch[0]
+ 		msg.N, msg.NN, _, msg.Addr, err = conn.ReadMsgUDP(msg.Buffers[0], msg.OOB)
+ 		if err != nil {
+ 			return 0, err
+@@ -368,13 +388,14 @@
+ 	}
+ 
+ 	msgs := s.getMessages()
+-	defer s.putMessages(msgs)
++	defer s.putMessages(msgs, len(bufs))
+ 	ua := s.udpAddrPool.Get().(*net.UDPAddr)
+ 	defer s.udpAddrPool.Put(ua)
+ 	if is6 {
+ 		as16 := endpoint.DstIP().As16()
++		// A pooled address may still have the length of the previous IPv4 peer.
++		ua.IP = ua.IP[:16]
+ 		copy(ua.IP, as16[:])
+-		ua.IP = ua.IP[:16]
+ 	} else {
+ 		as4 := endpoint.DstIP().As4()
+ 		copy(ua.IP, as4[:])
+@@ -520,11 +541,14 @@
+ 
+ type getGSOFunc func(control []byte) (int, error)
+ 
+-func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFunc) (n int, err error) {
++func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFunc, bufs [][]byte) (n int, err error) {
+ 	for i := firstMsgAt; i < len(msgs); i++ {
+ 		msg := &msgs[i]
+ 		if msg.N == 0 {
+-			return n, err
++			continue
++		}
++		if msg.N < 0 || msg.N > len(msg.Buffers[0]) || msg.NN < 0 || msg.NN > len(msg.OOB) {
++			return n, io.ErrShortBuffer
+ 		}
+ 		var (
+ 			gsoSize    int
+@@ -538,15 +562,25 @@
+ 		}
+ 		if gsoSize > 0 {
+ 			numToSplit = (msg.N + gsoSize - 1) / gsoSize
+-			end = gsoSize
++			end = min(gsoSize, msg.N)
+ 		}
+ 		for j := 0; j < numToSplit; j++ {
+ 			if n > i {
+ 				return n, errors.New("splitting coalesced packet resulted in overflow")
+ 			}
++			// Attach each destination only when it actually receives a packet.
++			if bufs != nil {
++				if len(bufs[n]) < end-start {
++					return n, io.ErrShortBuffer
++				}
++				msgs[n].Buffers[0] = bufs[n]
++			}
+ 			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])
+ 			msgs[n].N = copied
+ 			msgs[n].Addr = msg.Addr
++			// Keep the receive interface and local address for the reply path.
++			msgs[n].OOB = append(msgs[n].OOB[:0], msg.OOB[:msg.NN]...)
++			msgs[n].NN = msg.NN
+ 			start = end
+ 			end += gsoSize
+ 			if end > msg.N {
+--- a/conn/bind_std_test.go
++++ b/conn/bind_std_test.go
+@@ -236,7 +236,7 @@
+ 
+ 	for _, tt := range cases {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			got, err := splitCoalescedMessages(tt.msgs, 2, mockGetGSOSize)
++			got, err := splitCoalescedMessages(tt.msgs, 2, mockGetGSOSize, nil)
+ 			if err != nil && !tt.wantErr {
+ 				t.Fatalf("err: %v", err)
+ 			}
 --- a/conn/controlfns_linux.go
 +++ b/conn/controlfns_linux.go
 @@ -7,6 +7,7 @@
