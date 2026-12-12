@@ -31,3 +31,5 @@ server/wireguard/queue-control.patch whitespace=-blank-at-eol,-space-before-tab,
 server/awg2/queue-control.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 server/aux-proxies/patches/ssr-openssl-stack-hmac.patch whitespace=-blank-at-eol,-space-before-tab
 server/aux-proxies/patches/overtls-tokio-runtime.patch whitespace=-blank-at-eol
+server/aux-proxies/patches/direct-aes-server-batch.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+server/aux-proxies/patches/pion-dtls-server-batch.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
