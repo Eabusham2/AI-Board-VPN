@@ -1,0 +1,45 @@
+package quic
+
+import (
+	"fmt"
+
+	"github.com/sagernet/quic-go/internal/protocol"
+	"github.com/sagernet/quic-go/internal/wire"
+)
+
+// The zero value deliberately preserves both the ordinary1452 default and the
+// separate Chrome1472 receive advertisement. Only an explicit per-connection
+// choice can change the latter after Chrome's parameters have been populated.
+func routerVPNMaxUDPPayloadSize(config *Config) protocol.ByteCount {
+	if config.RouterVPNMaxUDPPayloadSize != 0 {
+		return protocol.ByteCount(config.RouterVPNMaxUDPPayloadSize)
+	}
+	return protocol.MaxPacketBufferSize
+}
+
+func routerVPNValidatePacketBudget(config *Config) error {
+	limit := config.RouterVPNMaxUDPPayloadSize
+	if limit == 0 {
+		return nil
+	}
+	if limit < protocol.MinInitialPacketSize || limit > protocol.MaxPacketBufferSize {
+		return fmt.Errorf("explicit QUIC packet budget is outside 1200..%d", protocol.MaxPacketBufferSize)
+	}
+	initial := config.InitialPacketSize
+	if initial == 0 {
+		initial = protocol.InitialPacketSize
+	}
+	if config.ChromeParrot {
+		initial = chromeInitialPacketSize
+	}
+	if initial > limit {
+		return fmt.Errorf("explicit QUIC packet budget cannot fit the preserved initial packet")
+	}
+	return nil
+}
+
+func routerVPNApplyPacketBudget(config *Config, params *wire.TransportParameters) {
+	if config.RouterVPNMaxUDPPayloadSize != 0 {
+		params.MaxUDPPayloadSize = protocol.ByteCount(config.RouterVPNMaxUDPPayloadSize)
+	}
+}

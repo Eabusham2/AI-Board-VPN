@@ -177,3 +177,14 @@ func (c *ownedLink) Close() error {
 	})
 	return c.err
 }
+
+// RouterVPNDirectUDPOverhead reports the larger of request and reply
+// expansion, only for authenticated v2 datagrams bound to a service.
+// The request also carries the version prefix and the service selector.
+func (c *ownedLink) RouterVPNDirectUDPOverhead() int {
+	link, ok := c.Conn.(*packetLink)
+	if !ok || link.data == nil || link.client == nil || link.port == 0 || link.legacy {
+		return 0
+	}
+	return PacketOverhead + len(PacketPreface) + 2
+}

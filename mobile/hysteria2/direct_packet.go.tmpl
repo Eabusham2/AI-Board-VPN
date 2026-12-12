@@ -1,0 +1,33 @@
+package hysteria2
+
+import (
+	"net"
+
+	"github.com/sagernet/quic-go"
+)
+
+// Discovery runs on the inner path. The remote QUIC endpoint sees a local
+// relay and cannot probe the final encrypted leg. Account for that leg on
+// both directions of this connection without changing shared defaults.
+func routerVPNDirectPacketConfig(conn net.Conn, base *quic.Config, masked bool) *quic.Config {
+	layer, ok := conn.(interface{ RouterVPNDirectUDPOverhead() int })
+	if !ok {
+		return base
+	}
+	overhead := layer.RouterVPNDirectUDPOverhead()
+	if overhead <= 0 || overhead > 164 {
+		return base
+	}
+	// The pinned QUIC engine sends up to 1452 bytes. Salamander appends
+	// its own eight-byte salt independently to each segment.
+	budget := 1452 - overhead
+	if masked {
+		budget -= 8
+	}
+	if int(base.InitialPacketSize) > budget || base.RouterVPNMaxUDPPayloadSize != 0 && int(base.RouterVPNMaxUDPPayloadSize) <= budget {
+		return base
+	}
+	cfg := base.Clone()
+	cfg.RouterVPNMaxUDPPayloadSize = uint16(budget)
+	return cfg
+}

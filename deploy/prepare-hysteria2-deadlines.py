@@ -493,6 +493,75 @@ QUIC['extra']['routervpn_packet_transform.go'] = 'quic_packet_transform.go.tmpl'
 HY2['extra']['hysteria2/routervpn_salamander_transform.go'] = 'salamander_packet_transform.go.tmpl'
 MODULES = (QUIC, HY2)
 
+# This optional native-only API never changes the shared server transform edits.
+# Retain the complete prior owned copies for an exact verified upgrade.
+QUIC['previous'] = previous_module_copy(QUIC)
+HY2['previous'] = previous_module_copy(HY2)
+QUIC['copy'] = 'routervpn-patched-quic-direct-payload'
+HY2['copy'] = 'routervpn-patched-hysteria2-direct-payload'
+QUIC['guards'].update({
+    'interface.go': '3463f9198d241864c34a4bf74def4aecbd08d5dc',
+    'config.go': 'ae0ba0eff83f48c47c7684f6a02e20ab7ab56afe',
+    'server.go': '94c5dbc4f36a81a69451c0c7ad96127d22002ec4',
+})
+QUIC['patches']['interface.go'] = (
+    ('type Config struct {\n',
+     'type Config struct {\n'
+     '\t// RouterVPNMaxUDPPayloadSize is an explicit per-connection packet-envelope\n'
+     '\t// choice. Zero retains all defaults, including Chrome fingerprint values.\n'
+     '\tRouterVPNMaxUDPPayloadSize uint16\n'),
+)
+QUIC['patches']['config.go'] = (
+    ('\t// check that all QUIC versions are actually supported\n',
+     '\tif err := routerVPNValidatePacketBudget(config); err != nil {\n\t\treturn err\n\t}\n'
+     '\t// check that all QUIC versions are actually supported\n'),
+    ('\t\tInitialPacketSize:                initialPacketSize,\n',
+     '\t\tInitialPacketSize:                initialPacketSize,\n'
+     '\t\tRouterVPNMaxUDPPayloadSize:       config.RouterVPNMaxUDPPayloadSize,\n'),
+)
+QUIC['patches']['connection.go'] = (
+    ('\t\tMaxUDPPayloadSize:               protocol.MaxPacketBufferSize,\n',
+     '\t\tMaxUDPPayloadSize:               routerVPNMaxUDPPayloadSize(s.config),\n'),
+    ('\t\tMaxUDPPayloadSize:              protocol.MaxPacketBufferSize,\n',
+     '\t\tMaxUDPPayloadSize:              routerVPNMaxUDPPayloadSize(s.config),\n'),
+    ('\tif s.config.ChromeParrot {\n\t\tchromeParrotTransportParameters(params)\n\t}\n',
+     '\tif s.config.ChromeParrot {\n\t\tchromeParrotTransportParameters(params)\n\t}\n'
+     '\trouterVPNApplyPacketBudget(s.config, params)\n'),
+    ('\tc.sentPacketHandler.MigratedPath(now, initialPacketSize)\n'
+     '\tmaxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)\n',
+     '\tc.sentPacketHandler.MigratedPath(now, initialPacketSize)\n'
+     '\tmaxPacketSize := routerVPNMaxUDPPayloadSize(c.config)\n'),
+    ('\tc.sentPacketHandler.MigratedPath(p.rcvTime, protocol.ByteCount(c.config.InitialPacketSize))\n'
+     '\tmaxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)\n',
+     '\tc.sentPacketHandler.MigratedPath(p.rcvTime, protocol.ByteCount(c.config.InitialPacketSize))\n'
+     '\tmaxPacketSize := routerVPNMaxUDPPayloadSize(c.config)\n'),
+    ('\tmaxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)\n'
+     '\tif params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {\n',
+     '\tmaxPacketSize := routerVPNMaxUDPPayloadSize(c.config)\n'
+     '\tif params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {\n'),
+)
+QUIC['patches']['server.go'] = (
+    ('\t\tconfig = populateConfig(conf)\n',
+     '\t\tconfig = populateConfig(conf)\n'
+     '\t\tif err := routerVPNValidatePacketBudget(config); err != nil {\n'
+     '\t\t\ts.logger.Debugf("Rejecting new connection with invalid explicit packet budget")\n'
+     '\t\t\ts.refuseNewConn(p, hdr)\n\t\t\treturn nil\n\t\t}\n'),
+)
+QUIC['extra']['routervpn_packet_budget.go'] = 'quic_packet_budget.go.tmpl'
+HY2['patches']['hysteria2/client.go'] += (
+    ('\tfirstDial := true\n',
+     '\tquicConfig := c.quicConfig\n\tfirstDial := true\n'),
+    ('\t\tif c.geckoPassword == "" && c.salamanderPassword == "" {\n',
+     '\t\tif len(c.serverPorts) == 0 && c.geckoPassword == "" {\n'
+     '\t\t\tquicConfig = routerVPNDirectPacketConfig(udpConn, c.quicConfig, c.salamanderPassword != "")\n'
+     '\t\t}\n'
+     '\t\tif c.geckoPassword == "" && c.salamanderPassword == "" {\n'),
+    ('\t\treturn qtls.CreateTransport(rawConn, quicConnPtr, c.tlsConfig, c.quicConfig)\n',
+     '\t\treturn qtls.CreateTransport(rawConn, quicConnPtr, c.tlsConfig, quicConfig)\n'),
+)
+HY2['extra']['hysteria2/routervpn_direct_packet.go'] = 'direct_packet.go.tmpl'
+
+
 
 def inputs():
     return [Path(__file__).resolve(), *sorted((ROOT/'mobile/hysteria2').glob('*.tmpl'))]
