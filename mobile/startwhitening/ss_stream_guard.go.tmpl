@@ -1,11 +1,13 @@
 package shadowsocks
 
 import (
+	"bufio"
 	"context"
 	"net"
 	"sync"
 
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/startwhitening"
+	vmess "github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -30,12 +32,25 @@ func (c *routerVPNInboundStream) Close() error {
 	return c.closeErr
 }
 
+// sing-vmess v0.2.8 reads each six-byte mux header into its caller's
+// buffer. An SS2022 record can end just 1–5 bytes into a new mux frame.
+// Keep those short reads inside the authenticated stream's read lock.
+type routerVPNMuxStream struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *routerVPNMuxStream) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
 func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 	DialConn(net.Conn, M.Socksaddr) (net.Conn, error)
 }, destination M.Socksaddr) (net.Conn, error) {
 	var cipher net.Conn
 	owned, err := startwhitening.DialAuthenticatedStream(ctx, raw, func(physical net.Conn) (net.Conn, error) {
 		var err error
+		if _, ok := raw.(*vmess.MuxConnWrapper); ok {
+			physical = &routerVPNMuxStream{Conn: physical, reader: bufio.NewReaderSize(physical, 16)}
+		}
 		cipher, err = method.DialConn(physical, destination)
 		return cipher, err
 	})
