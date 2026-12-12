@@ -726,7 +726,22 @@ jobs:
         run: |
           set -euo pipefail
           docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:candidate"
-          docker push "$IMAGE:candidate"
+          # GHCR can reject a layer during staging with "unknown blob".
+          # Retry the same local image only. Other push failures stay fatal.
+          push_log=$(mktemp)
+          trap 'rm -f "$push_log"' EXIT
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE:candidate" 2>&1 | tee "$push_log"; then
+              break
+            else
+              status=$?
+            fi
+            if (( attempt == 3 )) || ! grep -Eiq '(^|: )unknown blob[[:space:]]*$' "$push_log"; then
+              exit "$status"
+            fi
+            echo "Registry reported an unknown blob. Retrying upload after $((attempt * 10)) seconds."
+            sleep "$((attempt * 10))"
+          done
           ref=$(docker image inspect "$IMAGE:$GITHUB_SHA" --format '{{index .RepoDigests 0}}')
           [[ "$ref" == "$IMAGE@sha256:"* ]]
           docker pull --platform linux/arm64 "$ref" >/dev/null
