@@ -113,6 +113,18 @@ The 16 logical choices are:
 
 **SMART AUTO** gets connected first, remembers the last-good stack, tests declared simplifications/replacements, and restores the last-good path when a reduction fails.
 
+The desktop controller normally returns the first verified connection and
+compares paths in the background. When `optimizing` is true, the response
+describes the initial connection. Check the current runtime in `/api/status`.
+If the initial speed measurement is unavailable, SMART keeps the verified path.
+
+For metered or isolated networks, authenticated desktop API clients can use
+`POST /api/strategy/smart-auto?optimization=connectivity`. This skips bulk
+speed tests, tries the configured simplifications using the same connection
+and DNS checks, and waits for selection or restoration before replying.
+It does not rank paths by speed. Omitting the parameter or selecting
+`optimization=measured` keeps the normal background behavior.
+
 On Linux, SMART can try WireGuard from WG-PQ, or Hysteria2 and Naive H2 from Naive H3. With Kill Switch Off, the installed controller checks that the old firewall guard is absent and saves the working bundled graph and live tunnel MTU before stopping the wrapper. With On-connect or Always, a new connection on a native installation starts under the retained Linux controller. That owner can stage a successor, transfer protection and restore the captured source, selected DNS and live MTU if its trial fails. This applies to Start Layer Off, AES-256-GCM and AES-256-GCM with XOR whitening. A protected wrapper started under its earlier owner keeps its working connection when it cannot transfer its guard.
 
 The Linux release qualification exercises those transitions with independent peers, the packaged controller, stock PolicyKit, real TUN interfaces and kernel firewall observations. A release run must pass on both Linux architectures to qualify the full matrix.

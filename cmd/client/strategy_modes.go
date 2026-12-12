@@ -136,6 +136,22 @@ func (a *app) strategySmartAuto(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	// A caller on a metered or isolated network can explicitly request
+	// connectivity checks alone. In this mode the caller owns the operation
+	// until simplification or restoration settles, including on failures.
+	switch r.URL.RawQuery {
+	case "optimization=connectivity":
+		defer finish()
+		result, err := a.runSmartStrategyWith(smartStrategyRuntime{})
+		writeStrategyResult(w, result, err)
+		return
+	case "", "optimization=measured":
+		// Existing clients get the first verified path immediately.
+	default:
+		finish()
+		http.Error(w, "unknown SMART optimization policy", http.StatusBadRequest)
+		return
+	}
 	// The worker takes the existing transaction lifetime. Returning the first
 	// proven connection must not defer-cancel its subsequent optimization.
 	result, err := a.runSmartStrategyBackground(finish)

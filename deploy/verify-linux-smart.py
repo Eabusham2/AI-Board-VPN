@@ -879,7 +879,11 @@ def qualify(work, user, password, peer_ns, source, candidate, policy, layer, suc
                         run("nft", "delete", "table", "inet", marker)
                     wait_for(listening, "kernel nftables monitor", 5)
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        future = pool.submit(api, "/api/strategy/smart-auto", method="POST", headers=headers, timeout=420)
+                        # The isolated peer has no public speed-test route. Ask
+                        # SMART to complete its real connectivity trials and
+                        # restoration before returning the final owner.
+                        future = pool.submit(api, "/api/strategy/smart-auto?optimization=connectivity",
+                                             method="POST", headers=headers, timeout=420)
                         first = None
                         rejected = 0
                         while True:
@@ -937,7 +941,8 @@ def qualify(work, user, password, peer_ns, source, candidate, policy, layer, suc
                             status["logical_mode"] == "smart-auto" and status["router_id"] == profile["id"]):
                         raise RuntimeError("SMART's published winner differs from the live installed owner")
                     actions = [(a["mode"], a["action"], a["success"]) for a in result["attempts"]]
-                    if not (result["ok"] and result["strategy"] == "smart-auto" and result["runtime_mode"] == wanted and
+                    if not (result["ok"] and not result.get("optimizing") and
+                            result["strategy"] == "smart-auto" and result["runtime_mode"] == wanted and
                             (source, "candidate", True) in actions and (candidate, "simplify", succeed) in actions):
                         raise RuntimeError(f"Unexpected SMART outcome {actions}")
                     after = list(sessions.values())[list(sessions).index(first["session"])+1:]
