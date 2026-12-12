@@ -46,6 +46,7 @@ COPY server/aux-proxies/patches/ssr-auth-hmac-borrowed.patch /patches/ssr-auth-h
 COPY server/aux-proxies/patches/ssr-openssl-stack-hmac.patch /patches/ssr-openssl-stack-hmac.patch
 COPY server/aux-proxies/patches/ssr-udp-shutdown.patch /patches/ssr-udp-shutdown.patch
 COPY server/aux-proxies/patches/ssr-ordered-download.patch /patches/ssr-ordered-download.patch
+COPY server/aux-proxies/patches/ssr-owned-ticket.patch /patches/ssr-owned-ticket.patch
 COPY server/aux-proxies/test-ssr-obfs-abi.sh /tests/test-ssr-obfs-abi.sh
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential autoconf automake cmake git libtool pkg-config ca-certificates libssl-dev \
@@ -107,6 +108,20 @@ RUN apt-get update \
  && echo "1a1149e0ad99dacd997964cc23688c5a88a9378cf51eedd4afd78565b4c7792f  /src/ssr/src/server/server.c" | sha256sum --check - \
  && echo "bdb7dd81ff77afacc9c534a9dadd75850797157592c9b3492aacc7bc25722d46  /src/ssr/src/ssr_executive.c" | sha256sum --check - \
  && echo "e0ee670c43ba5a63eb5aaaa4be8811d13b302ef1fd3925c8b1e52ba5ac011021  /src/ssr/src/ssr_executive.h" | sha256sum --check - \
+ && echo "5e6c3fb190a77686594ed4af66a2e7444dc289c8a32f13a3aa25d31118133a7a  /patches/ssr-owned-ticket.patch" | sha256sum --check - \
+ && echo "c93f91b1c47bbaf41516e14378935ff07bf5d29e94b5fa23ff4fa5e6ce8b24de  /src/ssr/src/obfs/tls1.2_ticket.c" | sha256sum --check - \
+ && echo "9e897837937c1057a3c13666f0ab4b37ec047ce2123a3cb4c76fc89181012183  /src/ssr/src/obfs/tls1.2_ticket.h" | sha256sum --check - \
+ && echo "36edfd320e2beaffab1c2a91f40bfa6a8464cfc85b398d684bc9587a65c7f7ce  /src/ssr/src/tunnel.c" | sha256sum --check - \
+ && echo "f4bdaaf2280cd815f2296baa19564212f5fd2abb2e6ced16eff906d9fd2649b3  /src/ssr/src/tunnel.h" | sha256sum --check - \
+ && git -C /src/ssr apply --check --whitespace=error-all /patches/ssr-owned-ticket.patch \
+ && git -C /src/ssr apply --whitespace=error-all /patches/ssr-owned-ticket.patch \
+ && echo "7b72d60c7e65607f3e4542fe2f0e85e5e93ceec5b3af5089ef8c49c05fba5c09  /src/ssr/src/obfs/tls1.2_ticket.c" | sha256sum --check - \
+ && echo "0142194e8cc5d0f7ade799ff14c2cd7aa32d7bdcf54a1fe9d14949cc4873d4a3  /src/ssr/src/obfs/tls1.2_ticket.h" | sha256sum --check - \
+ && echo "1b58b5c99956f25b70faadead274754f469a8ce05d6871549a5efb11e1229212  /src/ssr/src/server/server.c" | sha256sum --check - \
+ && echo "0f26a13e27b2214ac5e9d3a5cb757e4dae06f9e5a6dd7c26369e9d6c753e2528  /src/ssr/src/ssr_executive.c" | sha256sum --check - \
+ && echo "e833e773f9247c5768699b4b255f3053647f9d0452e67ab759920f2aab093039  /src/ssr/src/ssr_executive.h" | sha256sum --check - \
+ && echo "e9fe80868fb6f501cf3a165cd61ff5fe049338c69e5ae0fe329cb5b001f3bbae  /src/ssr/src/tunnel.c" | sha256sum --check - \
+ && echo "5e673e049ca032e31ab99ffa299f14eb640153d9998dbcd8ca45a482a3f9cbae  /src/ssr/src/tunnel.h" | sha256sum --check - \
  && cmake -S /src/ssr -B /src/ssr/build -DCMAKE_BUILD_TYPE=Release -DROUTERVPN_OPENSSL_AES=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
  && sh /tests/test-ssr-obfs-abi.sh /src/ssr /src/ssr/build \
  && cmake --build /src/ssr/build --parallel 2 \

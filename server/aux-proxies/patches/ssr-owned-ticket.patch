@@ -1,0 +1,296 @@
+--- a/src/obfs/tls1.2_ticket.c
++++ b/src/obfs/tls1.2_ticket.c
+@@ -469,6 +469,53 @@
+     return generic_server_pre_encrypt(obfs, buf);
+ }
+ 
++/* Called only for an exclusively owned, encrypted download. Check the
++ * worst-case size before drawing any randomness. Short buffers and all
++ * handshake/custom encoders use the original path with their RNG intact. */
++bool tls12_ticket_frame_owned(struct obfs_t *obfs, struct buffer_t *buf) {
++    enum { max_bytes = 18 * 1024, min_record = 100, header = 5 };
++    uint16_t sizes[max_bytes / min_record + 1];
++    struct tls12_ticket_auth_local_data *local;
++    const uint8_t *version;
++    size_t src = buffer_get_length(buf), left = src, count = 0, dst;
++    uint8_t *data;
++    if (!obfs || obfs->server_encode != tls12_ticket_auth_server_encode ||
++        !src || src > max_bytes ||
++        buffer_get_capacity(buf) < src + header * (src / min_record + 1)) return false;
++    local = (struct tls12_ticket_auth_local_data *)obfs->l_data;
++    if (!local || local->handshake_status == -1 || !(local->handshake_status & 8) ||
++        buffer_get_length(local->tls_version) != 2) return false;
++    version = buffer_get_data(local->tls_version);
++    /* Match server_encode's draws and record boundaries in forward order.
++     * Every nonfinal record consumes at least min_record bytes. */
++    while (left) {
++        size_t n = left;
++        if (left > SSR_BUFF_SIZE) {
++            uint16_t random_size;
++            rand_bytes((uint8_t *)&random_size, sizeof(random_size));
++            n = min((size_t)ntohs(random_size) % 4096 + min_record, left);
++        }
++        sizes[count++] = (uint16_t)n;
++        left -= n;
++    }
++    /* Expand into existing tailroom from the end. No earlier record can
++     * be overwritten and each byte of ciphertext moves exactly once. */
++    dst = src + header * count;
++    buffer_set_lenth(buf, dst, false);
++    data = (uint8_t *)buffer_get_data(buf);
++    while (count) {
++        size_t n = sizes[--count];
++        src -= n;
++        dst -= n + header;
++        memmove(data + dst + header, data + src, n);
++        data[dst] = 0x17;
++        memcpy(data + dst + 1, version, 2);
++        data[dst + 3] = (uint8_t)(n >> 8);
++        data[dst + 4] = (uint8_t)n;
++    }
++    return true;
++}
++
+ struct buffer_t * tls12_ticket_auth_server_encode(struct obfs_t *obfs, const struct buffer_t *buf) {
+     struct tls12_ticket_auth_local_data *local = (struct tls12_ticket_auth_local_data*)obfs->l_data;
+     struct tls12_ticket_auth_global_data *global = (struct tls12_ticket_auth_global_data*)obfs->server_info.g_data;
+--- a/src/obfs/tls1.2_ticket.h
++++ b/src/obfs/tls1.2_ticket.h
+@@ -7,7 +7,11 @@
+ #ifndef _OBFS_TLS1_2_TICKET_H
+ #define _OBFS_TLS1_2_TICKET_H
+ 
++#include <stdbool.h>
++
++struct buffer_t;
+ struct obfs_t * tls12_ticket_auth_new_obfs(void);
++bool tls12_ticket_frame_owned(struct obfs_t *obfs, struct buffer_t *buf);
+ 
+ //============================= tls1.2_ticket_fastauth ==================================
+ 
+--- a/src/server/server.c
++++ b/src/server/server.c
+@@ -1342,7 +1342,8 @@
+         struct server_ctx *ctx = (struct server_ctx *)tunnel->data;
+         ctx->download = NULL;
+         if (!tunnel->tunnel_is_terminated(tunnel) && status == 0) {
+-            struct buffer_t *wire = tunnel_finish_download(ctx->cipher, frames);
++            bool owned_ticket;
++            struct buffer_t *wire = tunnel_finish_download(ctx->cipher, frames, &owned_ticket);
+             if (!wire) {
+                 tunnel->tunnel_shutdown(tunnel);
+                 return;
+@@ -1354,7 +1355,11 @@
+              * been consumed. read_started tracks the active libuv handle.
+              * A synchronous high-water pause must be resumable at drain. */
+             tunnel->outgoing->rdstate = socket_state_stop;
+-            tunnel_socket_ctx_write(tunnel, tunnel->incoming, buffer_get_data(wire), buffer_get_length(wire));
++            if (owned_ticket) {
++                tunnel_socket_ctx_write_buffer(tunnel, tunnel->incoming, wire);
++            } else {
++                tunnel_socket_ctx_write(tunnel, tunnel->incoming, buffer_get_data(wire), buffer_get_length(wire));
++            }
+             buffer_release(wire);
+             return;
+         }
+--- a/src/ssr_executive.c
++++ b/src/ssr_executive.c
+@@ -39,6 +39,7 @@
+ #include "obfsutil.h"
+ #include "ssrbuffer.h"
+ #include "obfs.h"
++#include "tls1.2_ticket.h"
+ #include "crc32.h"
+ #include <c_stl_lib.h>
+ #include "strtrim.h"
+@@ -507,13 +508,18 @@
+     return ssr_ok;
+ }
+ 
+-struct buffer_t *tunnel_finish_download(struct tunnel_cipher_ctx *tc, struct buffer_t *ret) {
++struct buffer_t *tunnel_finish_download(struct tunnel_cipher_ctx *tc, struct buffer_t *ret, bool *owned_ticket) {
+     struct obfs_t *obfs = tc->obfs;
++    if (owned_ticket) *owned_ticket = false;
+     if (ret && ss_encrypt(tc->env->cipher, ret, tc->e_ctx, SSR_BUFF_SIZE) != 0) {
+         buffer_release(ret);
+         return NULL;
+     }
+     if (ret && obfs && obfs->server_encode) {
++        if (owned_ticket && tls12_ticket_frame_owned(obfs, ret)) {
++            *owned_ticket = true;
++            return ret;
++        }
+         struct buffer_t *tmp = obfs->server_encode(obfs, ret);
+         buffer_release(ret);
+         ret = tmp;
+@@ -525,7 +531,7 @@
+     struct obfs_t *protocol = tc->protocol;
+     struct buffer_t *ret = protocol && protocol->server_pre_encrypt
+         ? protocol->server_pre_encrypt(protocol, buf) : buffer_clone(buf);
+-    return tunnel_finish_download(tc, ret);
++    return tunnel_finish_download(tc, ret, NULL);
+ }
+ 
+ struct buffer_t * 
+--- a/src/ssr_executive.h
++++ b/src/ssr_executive.h
+@@ -120,7 +120,7 @@
+ enum ssr_error tunnel_cipher_client_encrypt(struct tunnel_cipher_ctx *tc, struct buffer_t *buf);
+ enum ssr_error tunnel_cipher_client_decrypt(struct tunnel_cipher_ctx *tc, struct buffer_t *buf, struct buffer_t **feedback);
+ 
+-struct buffer_t *tunnel_finish_download(struct tunnel_cipher_ctx *tc, struct buffer_t *ret);
++struct buffer_t *tunnel_finish_download(struct tunnel_cipher_ctx *tc, struct buffer_t *ret, bool *owned_ticket);
+ struct buffer_t * tunnel_cipher_server_encrypt(struct tunnel_cipher_ctx *tc, const struct buffer_t *buf);
+ struct buffer_t * tunnel_cipher_server_decrypt(struct tunnel_cipher_ctx *tc, const struct buffer_t *buf, struct buffer_t **obfs_receipt, struct buffer_t **proto_confirm);
+ 
+--- a/src/tunnel.c
++++ b/src/tunnel.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "tunnel.h"
++#include "ssrbuffer.h"
+ #include "common.h"
+ #include "dump_info.h"
+ #include <errno.h>
+@@ -302,19 +303,20 @@
+ }
+ 
+ struct socket_write_data {
++    uv_write_t request; /* First member, recovered by the completion callback. */
+     size_t length;
++    struct buffer_t* retained;
+ };
+ 
+ static void uv_socket_write_done_cb(uv_write_t* req, int status) {
+-    struct socket_ctx* socket = CONTAINER_OF(req->handle, struct socket_ctx, handle.stream);
+-    struct socket_write_data* write_data = NULL;
+-
+-    VERIFY((write_data = (struct socket_write_data*)req->data));
++    struct socket_ctx* socket = (struct socket_ctx*)req->data;
++    struct socket_write_data* write_data = (struct socket_write_data*)req;
++
++    VERIFY(socket != NULL);
+     VERIFY(socket->pending_write_bytes >= write_data->length);
+     socket->pending_write_bytes -= write_data->length;
++    if (write_data->retained) buffer_release(write_data->retained);
+     free(write_data);
+-
+-    free(req);
+ 
+     socket->result = status;
+ 
+@@ -323,38 +325,50 @@
+     }
+ }
+ 
+-void socket_ctx_write(struct socket_ctx* socket, const void* data, size_t len) {
++static void socket_ctx_submit(struct socket_ctx* socket, const void* data, size_t len, struct buffer_t* retained) {
+     uv_buf_t buf;
+     char* write_buf = NULL;
+     struct socket_write_data* write_data;
+-    uv_write_t* req;
+     int status;
+ 
+     socket->wrstate = socket_state_busy;
+ 
+-    // It's okay to cast away constness here, uv_write() won't modify the memory.
+-    write_data = (struct socket_write_data*)calloc(1, sizeof(*write_data) + len + 1);
++    write_data = (struct socket_write_data*)calloc(1, sizeof(*write_data) + (retained ? 0 : len + 1));
++    if (!write_data) {
++        status = UV_ENOMEM;
++        goto fail;
++    }
+     write_data->length = len;
+-    write_buf = (char*)(write_data + 1);
+-    memcpy(write_buf, data, len);
++    if (retained) {
++        /* uv_write borrows these bytes until its callback, including
++         * cancellation. All references are owned by the event loop. */
++        buffer_add_ref(retained);
++        write_data->retained = retained;
++        write_buf = (char*)data;
++    } else {
++        write_buf = (char*)(write_data + 1);
++        memcpy(write_buf, data, len);
++    }
+     buf = uv_buf_init(write_buf, (unsigned int)len);
+-
+-    req = (uv_write_t*)calloc(1, sizeof(uv_write_t));
+-    req->data = write_data;
++    write_data->request.data = socket;
+ 
+     socket->pending_write_bytes += len;
+-    status = uv_write(req, &socket->handle.stream, &buf, 1, uv_socket_write_done_cb);
+-    if (status < 0) {
+-        VERIFY(socket->pending_write_bytes >= len);
+-        socket->pending_write_bytes -= len;
+-        free(write_data);
+-        free(req);
+-        socket->result = status;
+-        socket->wrstate = socket_state_stop;
+-        if (socket->on_written) {
+-            socket->on_written(socket, status, socket->on_written_p);
+-        }
+-    }
++    status = uv_write(&write_data->request, &socket->handle.stream, &buf, 1, uv_socket_write_done_cb);
++    if (status == 0) return;
++    VERIFY(socket->pending_write_bytes >= len);
++    socket->pending_write_bytes -= len;
++    if (retained) buffer_release(retained);
++fail:
++    free(write_data);
++    socket->result = status;
++    socket->wrstate = socket_state_stop;
++    if (socket->on_written) {
++        socket->on_written(socket, status, socket->on_written_p);
++    }
++}
++
++void socket_ctx_write(struct socket_ctx* socket, const void* data, size_t len) {
++    socket_ctx_submit(socket, data, len, NULL);
+ }
+ 
+ bool socket_ctx_is_terminated(struct socket_ctx* socket) {
+@@ -793,11 +807,12 @@
+     }
+ }
+ 
+-void tunnel_socket_ctx_write(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const void* data, size_t len) {
++static void tunnel_socket_submit(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const void* data, size_t len,
++                                 struct buffer_t* retained) {
+     if (tunnel->tunnel_is_in_streaming(tunnel) == false) {
+         ASSERT(socket->wrstate == socket_state_stop);
+     }
+-    socket_ctx_write(socket, data, len);
++    socket_ctx_submit(socket, data, len, retained);
+     tunnel_stream_activity(tunnel);
+     if (tunnel->supports_tcp_half_close && !tunnel->tunnel_is_terminated(tunnel)
+         && tunnel->tunnel_is_in_streaming(tunnel)) {
+@@ -810,6 +825,14 @@
+             tunnel_stream_activity(tunnel);
+         }
+     }
++}
++
++void tunnel_socket_ctx_write(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const void* data, size_t len) {
++    tunnel_socket_submit(tunnel, socket, data, len, NULL);
++}
++
++void tunnel_socket_ctx_write_buffer(struct tunnel_ctx* tunnel, struct socket_ctx* socket, struct buffer_t* buffer) {
++    tunnel_socket_submit(tunnel, socket, buffer_get_data(buffer), buffer_get_length(buffer), buffer);
+ }
+ 
+ void tunnel_dump_error_info(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const char* title) {
+--- a/src/tunnel.h
++++ b/src/tunnel.h
+@@ -137,6 +137,9 @@
+ REF_COUNT_RELEASE_DECL(tunnel_ctx); // tunnel_ctx_release
+ 
+ void tunnel_socket_ctx_write(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const void* data, size_t len);
++struct buffer_t;
++/* The write takes its own reference. Its contents stay immutable until completion. */
++void tunnel_socket_ctx_write_buffer(struct tunnel_ctx* tunnel, struct socket_ctx* socket, struct buffer_t* buffer);
+ void tunnel_dump_error_info(struct tunnel_ctx* tunnel, struct socket_ctx* socket, const char* title);
+ 
+ #endif // !defined(__tunnel_h__)
