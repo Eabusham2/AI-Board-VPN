@@ -177,7 +177,8 @@ func (s *packetState) txTimestamp() uint32 {
 	return s.tx.timestamp + uint32(time.Since(s.born)/time.Millisecond*90)
 }
 
-// The caller holds tx.mu and provides disjoint output with room for the tag.
+// The caller holds tx.mu and provides room for the tag. Plain is either
+// disjoint from out or already at its exact payload position in out.
 // Each packet has its own index, including packets with a common timestamp.
 func (s *packetState) sealLocked(out, plain []byte, stamp uint32) ([]byte, error) {
 	d := &s.tx

@@ -56,21 +56,20 @@ func relayPacketReplies(c, up net.Conn) bool {
 	if !ok || peer == nil || !peer.IP.IsLoopback() {
 		return false
 	}
-	send := directaes.NewReplyWriter(c)
+	buffers := new(directaes.ReplyBuffers)
+	send := buffers.NewReplyWriter(c)
 	if send == nil {
 		return false
 	}
-	return drainReplies(udp.SetReadDeadline, ipv4.NewPacketConn(udp).ReadBatch, send)
+	return drainReplies(buffers, udp.SetReadDeadline, connectedReplyReader(udp, buffers), send)
 }
 
-func drainReplies(deadline func(time.Time) error, read func([]ipv4.Message, int) (int, error), send func([][]byte) error) bool {
-	const width = directaes.MaxDatagram + 1
+func drainReplies(buffers *directaes.ReplyBuffers, deadline func(time.Time) error, read func([]ipv4.Message, int) (int, error), send func([][]byte) error) bool {
 	var msgs [directaes.MaxReplyBatch]ipv4.Message
 	var frames, storage [directaes.MaxReplyBatch][]byte
-	buf := make([]byte, width*len(msgs))
-	defer clear(buf)
+	defer clear(buffers[:])
 	for i := range msgs {
-		storage[i] = buf[i*width : (i+1)*width : (i+1)*width]
+		storage[i] = buffers.Payload(i)
 		msgs[i].Buffers = storage[i : i+1 : i+1]
 	}
 	for {
