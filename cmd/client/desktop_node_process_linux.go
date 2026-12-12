@@ -33,7 +33,7 @@ type desktopLinuxNodePin struct {
 // its Close does not attest firewall retirement or settle a protection journal.
 type desktopLinuxNodeProcess struct {
 	parent                                    *desktopLinuxNodeParentCapture
-	ctx                                       context.Context
+	ctx, retirement                           context.Context
 	cancel                                    context.CancelFunc
 	gate                                      chan struct{}
 	root                                      *os.Root
@@ -79,8 +79,14 @@ func startDesktopLinuxNodeProcessWithVerifier(ctx context.Context, parent *deskt
 	if err != nil || relative == "." || relative == ".." || filepath.IsAbs(relative) || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return nil, errors.New("Linux Node workspace belongs to another installed controller")
 	}
-	lifetime, cancel := context.WithCancel(parent.lifetime)
-	p := &desktopLinuxNodeProcess{parent: parent, ctx: lifetime, cancel: cancel, gate: make(chan struct{}, 1), joined: make(chan struct{})}
+	// Owner EOF ends ordinary use immediately. As with the journal, retain
+	// the original witnesses for the terminal exchange. Otherwise the parent
+	// can send its final ACK but refuse to close the channel the child awaits.
+	lifetime, stopAdmission := context.WithCancel(parent.lifetime)
+	retirement, stopRetirement := context.WithCancel(parent.parent.retirement)
+	cancel := func() { stopAdmission(); stopRetirement() }
+	p := &desktopLinuxNodeProcess{parent: parent, ctx: lifetime, retirement: retirement,
+		cancel: cancel, gate: make(chan struct{}, 1), joined: make(chan struct{})}
 	// Register before opening any native owner. Parent Close joins this same
 	// partial construction and never drops its borrowed process witness first.
 	controller := parent.parent
@@ -235,12 +241,15 @@ func (p *desktopLinuxNodeProcess) currentFiles(ctx context.Context) error {
 }
 
 func (p *desktopLinuxNodeProcess) currentFilesMode(ctx context.Context, retirement bool) error {
-	if p == nil || ctx == nil || ctx.Err() != nil || p.ctx.Err() != nil || p.retiring.Load() || p.closed {
+	if p == nil || ctx == nil || ctx.Err() != nil || p.retiring.Load() || p.closed {
 		return errors.New("Linux Node process owner is retired")
 	}
-	current := p.parent.Current
+	lifetime, current := p.ctx, p.parent.Current
 	if retirement {
-		current = p.parent.retirementCurrent
+		lifetime, current = p.retirement, p.parent.retirementCurrent
+	}
+	if lifetime == nil || lifetime.Err() != nil {
+		return errors.New("Linux Node process owner is retired")
 	}
 	if err := current(ctx); err != nil {
 		p.cancel()
