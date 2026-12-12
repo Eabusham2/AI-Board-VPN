@@ -57,8 +57,8 @@ func (p *RouterVPNDesktopLinuxImportedPreparation) JoinedSource(ctx context.Cont
 	return p.network.JoinedLinuxPhysicalSource(ctx, p.policy)
 }
 
-// CloseSource joins only this original native service after the caller has
-// joined its Box. A partial preparation may predate ServiceManager.Initialize,
+// CloseSource joins only this original service before the one-shot Box
+// close and rechecks it afterward. Preparation may predate Initialize,
 // whose ordinary Close therefore has no started service to visit. Keeping the
 // retained preparation lets that exact source close without a later lookup or
 // an invented absence receipt. It never releases the parent-owned baseline.
@@ -66,7 +66,7 @@ func (p *RouterVPNDesktopLinuxImportedPreparation) CloseSource(ctx context.Conte
 	if p == nil || p.network == nil || p.policy == nil || p.policy.Validate() != nil || ctx == nil || ctx.Err() != nil {
 		return errors.New("Linux source cleanup lost its retained preparation")
 	}
-	if err := p.network.Close(); err != nil {
+	if err := p.network.CloseContext(ctx); err != nil {
 		return err
 	}
 	_, _, err := p.network.JoinedLinuxPhysicalSource(ctx, p.policy)

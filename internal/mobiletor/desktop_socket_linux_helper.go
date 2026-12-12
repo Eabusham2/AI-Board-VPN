@@ -341,7 +341,10 @@ func desktopLinuxAllocateAccount(c DesktopSocketCapture) (string, uint32, error)
 	return "", 0, errors.New("Linux physical guardian could not allocate its locked identity")
 }
 
-func desktopLinuxRetireAccount(account string, uid uint32) error {
+func desktopLinuxRetireAccount(ctx context.Context, account string, uid uint32) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := desktopLinuxVerifyAccount(account, uid); err != nil {
 		return err
 	}
@@ -352,6 +355,9 @@ func desktopLinuxRetireAccount(account string, uid uint32) error {
 		return err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, e := strconv.ParseUint(entry.Name(), 10, 32); e != nil {
 			continue
 		}
@@ -372,8 +378,6 @@ func desktopLinuxRetireAccount(account string, uid uint32) error {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	if _, err := desktopLinuxCommand(ctx, "/usr/sbin/userdel", account); err != nil {
 		return err
 	}
@@ -408,7 +412,7 @@ type desktopLinuxGuardian struct {
 // RunDesktopLinuxSocketHelper is called only by the packaged native command.
 // An inherited channel and kernel sender credentials, rather than CLI JSON or
 // stdout receipts, authenticate every operation and transferred descriptor.
-func RunDesktopLinuxSocketHelper(role string) error {
+func RunDesktopLinuxSocketHelper(role string) (failure error) {
 	channel, err := desktopLinuxHelperChannel()
 	if err != nil {
 		return err
@@ -456,7 +460,11 @@ func RunDesktopLinuxSocketHelper(role string) error {
 	// Every exceptional exit quarantines the managed account. Cleanup first
 	// proves exact rules/sets absent, then closes retained sockets. It cannot
 	// release UID ownership on an unacknowledged native crash.
-	defer g.cleanup(false)
+	defer func() {
+		if g.account != "" {
+			failure = errors.Join(failure, g.cleanup(context.Background(), false))
+		}
+	}()
 	g.nft, err = desktopLinuxNewNFT(g.capture, g.uid, g.options, request.NodeScoped)
 	if err != nil {
 		return err
@@ -532,7 +540,9 @@ func RunDesktopLinuxSocketHelper(role string) error {
 		case "release":
 			err = g.release(next.Creation)
 		case "finish":
-			err = g.cleanup(true)
+			// Share the native request budget across rule retirement, process
+			// checks and userdel. Do not restart it inside the account tool.
+			err = g.cleanup(ctx, true)
 		default:
 			err = errors.New("unknown Linux physical operation")
 		}
@@ -544,7 +554,7 @@ func RunDesktopLinuxSocketHelper(role string) error {
 			reply.Error = err.Error()
 		}
 		if sendErr := desktopLinuxSend(channel, reply, transferred); sendErr != nil {
-			return sendErr
+			return errors.Join(err, sendErr)
 		}
 		if next.Operation == "finish" && err == nil {
 			return nil
@@ -813,16 +823,19 @@ func (g *desktopLinuxGuardian) revoke(ctx context.Context, grant DesktopSocketGr
 	return nil
 }
 
-func (g *desktopLinuxGuardian) cleanup(release bool) error {
+func (g *desktopLinuxGuardian) cleanup(parent context.Context, release bool) error {
 	if release && len(g.sockets) != 0 {
 		return errors.New("Linux physical finish precedes native descriptor retirement")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, desktopSocketControlWait)
 	defer cancel()
 	if g.nft != nil {
 		if err := g.nft.closeKeepingOffDeny(ctx, !release && g.nft.HostProtectionOff); err != nil {
 			return err
 		}
+		// The original sender is closed. A retried finish must still read
+		// back absence, without attempting to reuse that closed descriptor.
+		g.nft.tupleNetlink = nil
 	}
 	for id, owned := range g.sockets {
 		if err := owned.file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
@@ -831,7 +844,7 @@ func (g *desktopLinuxGuardian) cleanup(release bool) error {
 		delete(g.sockets, id)
 	}
 	if release && g.account != "" {
-		if err := desktopLinuxRetireAccount(g.account, g.uid); err != nil {
+		if err := desktopLinuxRetireAccount(ctx, g.account, g.uid); err != nil {
 			return err
 		}
 		g.account = ""

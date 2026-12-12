@@ -461,6 +461,12 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 	if err != nil {
 		return err
 	}
+	// Box.Close permanently records its first result. Let Stop retry a
+	// pending join on the original preparation before consuming that close.
+	// joinNative still verifies this exact source again after Box teardown.
+	if control.preparation != nil {
+		native.retirePhysical = control.preparation.CloseSource
+	}
 	if err := instance.RouterVPNDesktopStartupContext(ctx); err != nil {
 		return err
 	}

@@ -163,6 +163,7 @@ type DesktopLinuxSocketPolicy struct {
 	closing              atomic.Bool
 	joined               chan struct{}
 	monitorDone          chan struct{}
+	monitorStop          chan struct{}
 	joinErr              error
 	parentStop           func() bool
 	nativeGuardian       *desktopLinuxGuardianProcess
@@ -207,7 +208,7 @@ func newDesktopLinuxSocketPolicy(ctx context.Context, capture DesktopSocketCaptu
 		return nil, err
 	}
 	child.Close()
-	p := &DesktopLinuxSocketPolicy{capture: capture, options: options, channel: channel, command: command, joined: make(chan struct{}), monitorDone: make(chan struct{})}
+	p := &DesktopLinuxSocketPolicy{capture: capture, options: options, channel: channel, command: command, joined: make(chan struct{}), monitorDone: make(chan struct{}), monitorStop: make(chan struct{})}
 	if node {
 		p.nativeGuardian = desktopLinuxNewGuardianProcess(clonePIDFD)
 	}
@@ -367,7 +368,9 @@ func (p *DesktopLinuxSocketPolicy) Revoke(ctx context.Context, g DesktopSocketGr
 
 func (p *DesktopLinuxSocketPolicy) Cancel() {
 	if p != nil {
-		p.closing.Store(true)
+		if !p.closing.Swap(true) && p.monitorStop != nil {
+			close(p.monitorStop)
+		}
 		p.current.Store(false)
 	}
 }
@@ -474,6 +477,10 @@ func (p *DesktopLinuxSocketPolicy) monitor() {
 	for {
 		select {
 		case <-p.joined:
+			return
+		case <-p.monitorStop:
+			// Wake an idle monitor immediately. A probe already on the
+			// authenticated stream still owns its request through receipt.
 			return
 		case <-tick.C:
 		}
