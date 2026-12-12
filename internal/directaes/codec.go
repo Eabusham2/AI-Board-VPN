@@ -170,12 +170,23 @@ func (c *PacketCodec) Seal(dst, plain []byte) ([]byte, error) {
 	d := &s.tx
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err = s.reserve(d); err != nil {
+	return s.sealLocked(out, plain, s.txTimestamp())
+}
+
+func (s *packetState) txTimestamp() uint32 {
+	return s.tx.timestamp + uint32(time.Since(s.born)/time.Millisecond*90)
+}
+
+// The caller holds tx.mu and provides disjoint output with room for the tag.
+// Each packet has its own index, including packets with a common timestamp.
+func (s *packetState) sealLocked(out, plain []byte, stamp uint32) ([]byte, error) {
+	d := &s.tx
+	if err := s.reserve(d); err != nil {
 		return nil, err
 	}
 	d.header = rtp.Header{Version: 2, PayloadType: packetType, SSRC: d.ssrc,
-		SequenceNumber: uint16(d.next - 1), Timestamp: d.timestamp + uint32(time.Since(s.born)/time.Millisecond*90)}
-	if _, err = d.header.MarshalTo(out); err != nil {
+		SequenceNumber: uint16(d.next - 1), Timestamp: stamp}
+	if _, err := d.header.MarshalTo(out); err != nil {
 		return nil, err
 	}
 	copy(out[packetHeader:], plain)

@@ -299,6 +299,7 @@ func (d *directServer) serveUDP(c net.Conn) {
 			}
 		}
 	}()
+	pump := requestWriter(c, up, port)
 	for {
 		if c.SetReadDeadline(time.Now().Add(idleTimeout)) != nil {
 			break
@@ -307,7 +308,7 @@ func (d *directServer) serveUDP(c net.Conn) {
 		if err != nil || n < 2 || binary.BigEndian.Uint16(buf[:2]) != port {
 			break
 		}
-		if _, err = up.Write(buf[2:n]); err != nil {
+		if err = pump(buf[2:n]); err != nil {
 			break
 		}
 	}

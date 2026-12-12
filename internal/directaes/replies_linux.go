@@ -54,24 +54,11 @@ func NewReplyWriter(link net.Conn) func([][]byte) error {
 		if err := d.canReply(); err != nil {
 			return err
 		}
-		for i, reply := range replies {
-			if cap(encrypted[i]) < len(reply)+PacketOverhead {
-				size := 1536
-				if len(reply)+PacketOverhead > size {
-					size = MaxDatagram + PacketOverhead
-				}
-				encrypted[i] = make([]byte, 0, size)
-			}
-			// Each call consumes a distinct sequence number. Never re-seal a
-			// suffix when a partial send leaves some ciphertext outstanding.
-			wire, err := d.codec.Seal(encrypted[i], reply)
-			if err != nil {
-				d.failOnce.Do(func() { go d.retire() })
-				return err
-			}
-			encrypted[i] = wire
-		}
 		records := encrypted[:len(replies)]
+		if err := d.codec.sealReplies(records, replies); err != nil {
+			d.failOnce.Do(func() { go d.retire() })
+			return err
+		}
 		n, err := send(d.writeDeadline.Context(), records)
 		if err != nil {
 			return err
@@ -104,4 +91,32 @@ func (d *dataPath) canReply() error {
 	default:
 		return nil
 	}
+}
+
+// Sample the clock and enter the cipher once for an already available burst.
+// Release the cipher before any socket I/O, including scalar fallback.
+func (c *PacketCodec) sealReplies(records, replies [][]byte) error {
+	if c == nil || c.state == nil {
+		return net.ErrClosed
+	}
+	s := c.state
+	s.tx.mu.Lock()
+	defer s.tx.mu.Unlock()
+	stamp := s.txTimestamp()
+	for i, reply := range replies {
+		size := len(reply) + PacketOverhead
+		if cap(records[i]) < size {
+			capacity := 1536
+			if size > capacity {
+				capacity = MaxDatagram + PacketOverhead
+			}
+			records[i] = make([]byte, 0, capacity)
+		}
+		wire, err := s.sealLocked(records[i][:size], reply, stamp)
+		if err != nil {
+			return err
+		}
+		records[i] = wire
+	}
+	return nil
 }
