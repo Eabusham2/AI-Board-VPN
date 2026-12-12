@@ -219,6 +219,7 @@ final class AndroidTorProfile {
                 entryBytes = AndroidPrivateFileStore.read(entryFile, AndroidNodeStore.MAX_BUNDLE);
                 entry = new JSONObject(strictText(entryBytes));
                 AndroidNodeStore.validateBundle(entry);
+                AndroidStartLayer.selectedHopMode(entry);
                 predecessorProfile = AndroidProfileSelection.selectedRouterProfile(entry);
                 String node = AndroidNodeStore.stableNodeIdentity(entry);
                 if (!node.matches("[0-9a-f]{64}") || !node.equals(predecessorProfile.optString("node_proof_id"))

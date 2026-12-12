@@ -88,6 +88,9 @@ func externalProfileJSONObject(raw []byte, limit int) (map[string]json.RawMessag
 // normalizing an imported profile. This validates the stored schema; the native
 // compiler then binds the provision to the actual graph before starting it.
 func validateExternalStartLayer(profile *RouterProfile) error {
+	if profile.StartLayer == StartLayerDirectAES256GCM {
+		return errors.New("direct AES requires a paired AI-Board-VPN service and its enrolled device credential")
+	}
 	if profile.External == nil {
 		return errors.New("external Start Layer requires its private node configuration")
 	}

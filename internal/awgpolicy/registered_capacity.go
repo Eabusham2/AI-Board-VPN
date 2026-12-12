@@ -79,6 +79,16 @@ func CapturedPacketCapacity(packet map[string]any, all map[string]map[string]any
 			return requested, nil
 		case "hysteria2":
 			return (HysteriaPacketEnvelope{dataOverhead: e.DataOverhead, controlMax: e.ControlMax, bound: true}).Capacity(requested, fixed)
+		case "routervpn-direct-aes":
+			overhead, failure := CapturedDirectAESDatagramOverhead(v)
+			remote, _ := v["server"].(string)
+			addr, parseErr := netip.ParseAddr(remote)
+			if failure != nil || parseErr != nil || addr.Is4In6() || addr.Zone() != "" {
+				return 0, bad
+			}
+			e.DataOverhead += overhead
+			e.ControlMax += overhead
+			ipHeader = header(addr.Is6())
 		case "wireguard", Type, "routervpn-pq", "openvpn-client":
 			cap, ok := v["mtu"].(float64)
 			if !ok || cap != float64(int(cap)) {

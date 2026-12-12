@@ -117,7 +117,7 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 	if layer == "off" {
 		layer = ""
 	}
-	if layer != "" && !multihoprelay.ValidLayerMode(layer) {
+	if layer != "" && !multihoprelay.ValidLayerMode(layer) && layer != common.StartLayerDirectAES256GCM {
 		return nil, errors.New("native Start Layer requires authenticated AES, with optional ciphertext whitening")
 	}
 	if (layer == "" || MAXMode(mode) || mode == "shadowsocks") && start != "" {
@@ -166,6 +166,11 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 			}
 		}
 		aes = captured["sing-box.json"]
+		if layer == common.StartLayerDirectAES256GCM {
+			if _, err := directSeedSource(start, profile); err != nil {
+				return nil, err
+			}
+		}
 	} else if layer != "" && !MAXMode(mode) && mode != "shadowsocks" {
 		return nil, errors.New("selected Start Layer source is missing")
 	}
@@ -191,7 +196,11 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 	case IsPQMode(mode):
 		source, err = CompilePQProfile(mode, files, node)
 		if err == nil && layer != "" {
+			bare := source
 			source, err = ComposeNativeBaseStartLayer(source, string(aes), string(policy))
+			if err == nil && layer == common.StartLayerDirectAES256GCM {
+				source, autoPacketBudget, err = nodeConservativeAutoPacketMTU(profile, bare, source)
+			}
 		}
 	case mode == "wg" || mode == "awg2-fast" || mode == "awg2-strong":
 		base, baseErr := NativeBaseSourceForEndpoint(mode, assets, predecessorText(profile, "endpoint"))
@@ -439,6 +448,11 @@ func compileNodeProxy(mode, files, start, layer string, layerPort float64) (stri
 		}
 		if layer == "aes-256-gcm+xor-whitening" {
 			outer["type"], outer["server_port"] = "routervpn-aes-xor", layerPort
+		}
+		if layer == common.StartLayerDirectAES256GCM && mode != "shadowsocks" {
+			if err := selectDirectAES(outer, layerPort); err != nil {
+				return "", err
+			}
 		}
 		if mode != "shadowsocks" {
 			if mode == "hysteria2" {

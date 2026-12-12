@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -145,20 +146,51 @@ type Conn struct {
 	datagram                bool
 	readMu, writeMu         sync.Mutex
 	readOffset, writeOffset uint64
+	writeScratch            []byte // owned by writeMu, never passed back to callers
+	retired                 bool   // set with both direction locks held
 	closeOnce               sync.Once
 	closeErr                error
 	owner                   *Owner
 	generation              context.Context
 }
 
-func apply(b []byte, key [32]byte, offset uint64) {
-	for i := range b {
-		b[i] ^= key[(offset+uint64(i))%uint64(len(key))]
+// Whiten applies the repeating mask to a complete ciphertext or a TCP
+// fragment. dst and src may be identical or disjoint. XOR is reversible.
+func Whiten(dst, src []byte, key [32]byte, offset uint64) {
+	dst = dst[:len(src)]
+	// Finish a partial key cycle first, then process whole cycles without
+	// indexing the key for every byte. UDP always starts at offset zero.
+	phase := int(offset & 31)
+	if phase != 0 {
+		n := min(len(src), len(key)-phase)
+		for i, v := range src[:n] {
+			dst[i] = v ^ key[phase+i]
+		}
+		dst, src = dst[n:], src[n:]
+	}
+	le := binary.LittleEndian
+	k0, k1 := le.Uint64(key[:]), le.Uint64(key[8:])
+	k2, k3 := le.Uint64(key[16:]), le.Uint64(key[24:])
+	for len(src) >= 32 {
+		_ = dst[31]
+		le.PutUint64(dst, le.Uint64(src)^k0)
+		le.PutUint64(dst[8:], le.Uint64(src[8:])^k1)
+		le.PutUint64(dst[16:], le.Uint64(src[16:])^k2)
+		le.PutUint64(dst[24:], le.Uint64(src[24:])^k3)
+		dst, src = dst[32:], src[32:]
+	}
+	for i, v := range src {
+		dst[i] = v ^ key[i]
 	}
 }
+
+func apply(b []byte, key [32]byte, offset uint64) { Whiten(b, b, key, offset) }
 func (c *Conn) Read(b []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if c.retired {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Conn.Read(b)
 	if n < 0 || n > len(b) {
 		return 0, errors.New("native whitening read violated the socket contract")
@@ -172,10 +204,13 @@ func (c *Conn) Read(b []byte) (int, error) {
 func (c *Conn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.retired {
+		return 0, net.ErrClosed
+	}
 	if c.datagram && len(b) > 65535 {
 		return 0, io.ErrShortBuffer
 	}
-	// Bound each TCP scratch allocation; do not split a UDP datagram.
+	// Reuse one bounded buffer per writer. Never split a UDP datagram.
 	const chunkSize = 32 * 1024
 	total := 0
 	for total < len(b) || (c.datagram && total == 0) {
@@ -183,8 +218,12 @@ func (c *Conn) Write(b []byte) (int, error) {
 		if !c.datagram && end-total > chunkSize {
 			end = total + chunkSize
 		}
-		out := append([]byte(nil), b[total:end]...)
-		apply(out, c.key, c.writeOffset)
+		if cap(c.writeScratch) < end-total {
+			clear(c.writeScratch)
+			c.writeScratch = make([]byte, end-total)
+		}
+		out := c.writeScratch[:end-total]
+		Whiten(out, b[total:end], c.key, c.writeOffset)
 		n, err := c.Conn.Write(out)
 		if n < 0 || n > len(out) {
 			return total, errors.New("native whitening write violated the socket contract")
@@ -229,7 +268,10 @@ func (c *Conn) Close() error {
 		}
 		c.readMu.Lock()
 		c.writeMu.Lock()
+		c.retired = true
 		clear(c.key[:])
+		clear(c.writeScratch)
+		c.writeScratch = nil
 		c.writeMu.Unlock()
 		c.readMu.Unlock()
 		if c.owner != nil {

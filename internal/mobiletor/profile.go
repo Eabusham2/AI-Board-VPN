@@ -504,6 +504,10 @@ func torNaiveDNSPath(first, blocked string, resolvers, nodes map[string]map[stri
 			}
 		} else {
 			switch value["type"] {
+			case common.DirectAESOutbound:
+				if tag != mobilemultihop.NativeStartLayerTag || value["method"] != common.DirectAESMethod || !common.ValidDirectAESSeed(value["password"]) {
+					return false
+				}
 			case "direct", "shadowsocks", "routervpn-aes-xor", "hysteria2", "wireguard", "routervpn-amneziawg", "routervpn-pq", "routervpn-xray", "openvpn-client":
 			case "routervpn-composite":
 				if !visit(profileString(value, "tcp"), false) || !visit(profileString(value, "udp"), false) {

@@ -23,6 +23,7 @@ final class AndroidExternalEntry implements AutoCloseable {
     static AndroidExternalEntry prepare(Context context, File sourceFile, JSONObject bundle, String mode) throws Exception {
         if(!NativeSingBoxController.nativeMultihopEntry(mode))throw new IllegalArgumentException("Choose the exact native AI-Board-VPN entry mode.");
         AndroidNodeStore.validateBundle(bundle);
+        AndroidStartLayer.selectedHopMode(bundle);
         if(bundle.optString("selectedRouterID",bundle.optString("selected_id","")).trim().isEmpty())throw new IllegalArgumentException("Select the exact AI-Board-VPN entry profile.");
         JSONObject profile=new JSONObject(AndroidProfileSelection.selectedRouterProfile(bundle).toString());
         String node=AndroidNodeStore.stableNodeIdentity(bundle);

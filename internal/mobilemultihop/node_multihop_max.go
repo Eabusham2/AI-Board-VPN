@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"router-vpn/internal/common"
 	"router-vpn/internal/multihoprelay"
 )
 
@@ -70,7 +71,7 @@ func nodeMAXExit(exit *externalPredecessor, node *NodeProfile) (map[string]any, 
 		}
 	}
 	outer := names.Outer
-	if layer != "" && layer != "off" {
+	if layer != "" && layer != "off" && layer != common.StartLayerDirectAES256GCM {
 		outer = names.Start
 	}
 	return exit.nodes[outer], nil
@@ -172,7 +173,7 @@ func nodeMAXQUICMinimum(exit *externalPredecessor, names multihoprelay.MAXTags, 
 		return 0, bad
 	}
 	minimum, transport := 1200, host
-	if layer != "" && layer != "off" {
+	if layer != "" && layer != "off" && layer != common.StartLayerDirectAES256GCM {
 		start := exit.nodes[names.Start]
 		if start == nil || (start["type"] != "shadowsocks" && start["type"] != "routervpn-aes-xor") || start["method"] != NativeStartLayerMethod {
 			return 0, bad

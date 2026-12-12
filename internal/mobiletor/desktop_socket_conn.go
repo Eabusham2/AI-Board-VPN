@@ -173,11 +173,19 @@ type desktopSocketPacket struct {
 }
 
 func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
+	n, remote, err := p.readFrom(data)
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(remote), nil
+}
+
+func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error) {
 	p.readMu.Lock()
 	defer p.readMu.Unlock()
 	s := p.socket
 	if err := s.beginIO(); err != nil {
-		return 0, nil, err
+		return 0, netip.AddrPort{}, err
 	}
 	defer s.io.Done()
 	// Never put an ungranted peer's datagram in application-owned memory.
@@ -186,24 +194,47 @@ func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
 		p.readBuffer = make([]byte, 65535)
 	}
 	buffer := p.readBuffer
-	defer clear(buffer)
+	// Only the concrete UDP socket guarantees a known written prefix. Include
+	// rejected packets in the high-water mark, even before a shorter reply.
+	// On any uncertain read or opaque adapter, erase the whole quarantine.
+	udp, direct := s.packet.(*net.UDPConn)
+	dirty := 0
+	defer func() { clear(buffer[:dirty]) }()
 	for discarded := 0; discarded < DesktopSocketPeerLimit; discarded++ {
-		n, address, err := s.packet.ReadFrom(buffer)
-		if err != nil {
-			return 0, nil, err
-		}
-		remote, parseErr := netip.ParseAddrPort(address.String())
-		if parseErr == nil && s.allowed(remote) && (!p.connected || remote == s.remote) {
-			if !s.live() {
-				return 0, nil, net.ErrClosed
+		var n int
+		var remote netip.AddrPort
+		var err error
+		if direct {
+			n, remote, err = udp.ReadFromUDPAddrPort(buffer)
+			remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+			dirty = max(dirty, n)
+		} else {
+			dirty = len(buffer)
+			var address net.Addr
+			n, address, err = s.packet.ReadFrom(buffer)
+			if err == nil && address != nil {
+				remote, _ = netip.ParseAddrPort(address.String())
 			}
-			return copy(data, buffer[:n]), net.UDPAddrFromAddrPort(remote), nil
+		}
+		if n < 0 || n > len(buffer) {
+			dirty = len(buffer)
+			return 0, netip.AddrPort{}, errors.New("invalid desktop UDP receive length")
+		}
+		if err != nil {
+			dirty = len(buffer)
+			return 0, netip.AddrPort{}, err
+		}
+		if remote.IsValid() && s.allowed(remote) && (!p.connected || remote == s.remote) {
+			if !s.live() {
+				return 0, netip.AddrPort{}, net.ErrClosed
+			}
+			return copy(data, buffer[:n]), remote, nil
 		}
 		if !s.live() {
-			return 0, nil, net.ErrClosed
+			return 0, netip.AddrPort{}, net.ErrClosed
 		}
 	}
-	return 0, nil, errors.New("desktop physical socket rejected ungranted UDP peers")
+	return 0, netip.AddrPort{}, errors.New("desktop physical socket rejected ungranted UDP peers")
 }
 
 func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error) {
@@ -228,7 +259,12 @@ func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error
 		s.stop()
 		return 0, net.ErrClosed
 	}
-	n, err := s.packet.WriteTo(data, net.UDPAddrFromAddrPort(remote))
+	var n int
+	if udp, ok := s.packet.(*net.UDPConn); ok {
+		n, err = udp.WriteToUDPAddrPort(data, remote)
+	} else {
+		n, err = s.packet.WriteTo(data, net.UDPAddrFromAddrPort(remote))
+	}
 	if !s.allowed(remote) {
 		s.stop()
 		return n, errors.Join(err, net.ErrClosed)
@@ -260,7 +296,7 @@ type desktopConnectedPacket struct {
 }
 
 func (c *desktopConnectedPacket) Read(p []byte) (int, error) {
-	n, _, err := c.packet.ReadFrom(p)
+	n, _, err := c.packet.readFrom(p)
 	return n, err
 }
 func (c *desktopConnectedPacket) Write(p []byte) (int, error)   { return c.packet.WriteTo(p, c.remote) }

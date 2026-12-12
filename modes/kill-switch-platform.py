@@ -1125,7 +1125,7 @@ def darwin_node_chain(action, value):
 _NODE_CAPTURE_FIELDS = ('schema', 'family', 'profile_id', 'node_id', 'mode', 'start_layer',
                         'session_id', 'source_sha256', 'config_sha256', 'home_lan_access', 'policy')
 _NODE_MODES = ('wg', 'awg2-fast', 'awg2-strong', 'shadowsocks', 'hysteria2', 'ss-v2ray', 'naive-h2', 'reality-vision', 'reality-pq-vision', 'reality-xhttp')
-_NODE_LAYERS = ('off', 'aes-256-gcm', 'aes-256-gcm+xor-whitening')
+_NODE_LAYERS = ('off', 'direct-aes-256-gcm', 'aes-256-gcm', 'aes-256-gcm+xor-whitening')
 
 
 def _darwin_node_capture(value):

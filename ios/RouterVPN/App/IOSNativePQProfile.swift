@@ -144,7 +144,7 @@ enum IOSNativeMAXProfile {
         guard nodeID.utf8.count == 64, nodeID.allSatisfy({ "0123456789abcdef".contains($0) }),
               profile["node_kind"] as? String == "router-vpn", profile["node_proof_id"] as? String == nodeID,
               let endpoint = profile["endpoint"] as? String, let api = profile["router_api"] as? String,
-              ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening"].contains(startLayer) else {
+              ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening", "direct-aes-256-gcm"].contains(startLayer) else {
             throw issue("Complete MAX requires the exact selected node and Start Layer policy.")
         }
         var policy: [String: Any] = ["node_id": nodeID, "node_kind": "router-vpn", "router_api": api, "endpoint": endpoint, "start_layer": startLayer]
@@ -162,7 +162,8 @@ enum IOSNativeMAXProfile {
         let captured = try input(mode: mode, encoded: encoded, nodeID: nodeID, profile: profile, startLayer: startLayer)
         let assets = captured.assets
         let result = try compiler(mode, captured.filesJSON, captured.metadataJSON)
-        let extra = startLayer != "off"
+        // Complete MAX already has one mandatory AES-256-GCM middle for both lanes.
+        let extra = startLayer != "off" && startLayer != "direct-aes-256-gcm"
         guard !result.isEmpty, result.utf8.count <= maxGraphBytes,
               let graph = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
               let endpoints = graph["endpoints"] as? [[String: Any]], endpoints.count == 1,
@@ -289,9 +290,11 @@ enum IOSMAXSourceSelection {
             guard top.isEmpty || nested.isEmpty || top == nested else { throw issue() }
             let proof = top.isEmpty ? nested : top
             selected["node_proof_id"] = proof
+            let layer = try engine == "libbox" && selected["start_layer"] as? String == "direct-aes-256-gcm"
+                ? "direct-aes-256-gcm" : IOSMultihopStartLayer.selected(selected)
             return Source(slot: slot, bundle: bytes, selectedID: id,
                 input: try IOSNativeMAXProfile.input(mode: mode, encoded: assets, nodeID: proof,
-                    profile: selected, startLayer: IOSMultihopStartLayer.selected(selected)))
+                    profile: selected, startLayer: layer))
         }
     }
 
@@ -342,7 +345,7 @@ enum IOSNativeCompositeMultihop {
         do {
             guard profile["node_kind"] as? String == "router-vpn", profile["node_proof_id"] as? String == nodeID,
                   nodeID.count == 64, nodeID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening"].contains(layer),
+                  ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening", "direct-aes-256-gcm"].contains(layer),
                   let profiles = root["profiles"] as? [String: [String: String]], let assets = profiles[mode],
                   let api = profile["router_api"] as? String else { throw issue() }
             let input = try text(assets)

@@ -329,7 +329,7 @@ func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
 		MTUPolicy: p.MTUPolicy, ManualMTU: p.ManualMTU,
 		EffectiveMTU: p.EffectiveMTU, EffectiveMTUSource: p.EffectiveMTUSource,
 		DAITAEnabled: p.DAITAEnabled, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled,
-		Note: "Settings are stored only on the selected AI-Board-VPN profile. Disconnect and wait for any AUTO/SMART/CUSTOM transition to finish before editing. SMART AUTO, IPv6 On, Auto MTU and Start layer Off are the normalized defaults for new profiles. AES start layer means authenticated Shadowsocks 2022 AES-256-GCM. AES+XOR adds reversible whitening only after authenticated encryption; XOR never counts as encryption. Unsupported runtime graphs fail closed instead of silently dropping the requested layer.",
+		Note: "Settings apply only to the selected AI-Board-VPN profile. Disconnect and wait for any AUTO, SMART or CUSTOM transition to finish before editing. New profiles default to SMART AUTO, IPv6 On, Auto MTU and Start Layer Off. Direct AES uses authenticated TLS or DTLS and reuses native SS2022 AES-256-GCM where it already protects a lane. The original AES option uses Shadowsocks 2022. AES+XOR adds whitening after authentication. Unsupported configurations fail closed.",
 	}
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")

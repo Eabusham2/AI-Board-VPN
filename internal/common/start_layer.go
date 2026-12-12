@@ -21,10 +21,8 @@ var StartLayerSupportedRawModes = []string{
 
 // NormalizeStartLayerMode canonicalizes the optional pre-tunnel start layer.
 //
-// Security comes from the vetted Shadowsocks 2022 AES-256-GCM AEAD transport.
-// XOR is deliberately modeled only as optional whitening/obfuscation layered
-// with that authenticated transport. XOR by itself is rejected and must never
-// be counted as encryption or used as a replacement for AEAD authentication.
+// Existing aliases retain their SS2022 meaning. Direct AES has its own saved
+// identifier. Only the original authenticated SS2022 layer supports whitening.
 func NormalizeStartLayerMode(value string) (string, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	value = strings.ReplaceAll(value, "_", "-")
@@ -32,6 +30,8 @@ func NormalizeStartLayerMode(value string) (string, error) {
 	switch value {
 	case "", "off", "none", "disabled":
 		return StartLayerOff, nil
+	case StartLayerDirectAES256GCM:
+		return StartLayerDirectAES256GCM, nil
 	case "aes", "aes256", "aes-256", "aes-gcm", "aes256-gcm", "aes-256-gcm", "ss2022-aes-256-gcm", "shadowsocks-2022-aes-256-gcm":
 		return StartLayerAES256GCM, nil
 	case "aes+xor", "xor+aes", "aes-256-gcm+xor", "xor+aes-256-gcm", "aes-256-gcm+xor-whitening", "xor-whitening+aes-256-gcm":
@@ -55,7 +55,7 @@ func StartLayerSupportsRawMode(modeID string) bool {
 
 func StartLayerHasAuthenticatedEncryption(mode string) bool {
 	mode, err := NormalizeStartLayerMode(mode)
-	return err == nil && (mode == StartLayerAES256GCM || mode == StartLayerAES256GCMXOR)
+	return err == nil && (mode == StartLayerAES256GCM || mode == StartLayerAES256GCMXOR || mode == StartLayerDirectAES256GCM)
 }
 
 func StartLayerHasXORWhitening(mode string) bool {

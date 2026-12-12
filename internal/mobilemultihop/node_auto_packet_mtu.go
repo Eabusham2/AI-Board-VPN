@@ -3,10 +3,13 @@ package mobilemultihop
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/netip"
 	"reflect"
 
 	"router-vpn/internal/awgpolicy"
+	"router-vpn/internal/common"
+	"router-vpn/internal/mobilemtu"
 )
 
 // This is a configuration bound relative to the same captured bare path, not
@@ -46,7 +49,7 @@ func nodeConservativeAutoPacketMTU(profile map[string]any, bare, wrapped string)
 			return nil, false
 		}
 		e, ok := rows[0].(map[string]any)
-		return e, ok && e["tag"] == "proxy" && (e["type"] == "wireguard" || e["type"] == AmneziaType)
+		return e, ok && e["tag"] == "proxy" && (e["type"] == "wireguard" || e["type"] == AmneziaType || e["type"] == PQType && profile["start_layer"] == common.StartLayerDirectAES256GCM)
 	}
 	before, ok := endpoint(original)
 	if !ok {
@@ -59,6 +62,30 @@ func nodeConservativeAutoPacketMTU(profile map[string]any, bare, wrapped string)
 	requested, err := mtuNumber(before["mtu"])
 	if err != nil || after["mtu"] != before["mtu"] {
 		return "", nil, bad
+	}
+	// PQ keeps both its negotiating endpoint and the underlying packet
+	// owner. Compare the keys and unchanged port separately, then project
+	// temporary base copies only for the existing envelope arithmetic.
+	target := after
+	if before["type"] == PQType {
+		mode := predecessorText(before, "mode")
+		originalPQ, _ := before["pq"].(map[string]any)
+		wrappedPQ, _ := after["pq"].(map[string]any)
+		_, port, err := net.SplitHostPort(predecessorText(originalPQ, "endpoint"))
+		_, wrappedPort, wrappedErr := net.SplitHostPort(predecessorText(wrappedPQ, "endpoint"))
+		if err != nil || wrappedErr != nil || port != wrappedPort || before["node_id"] != after["node_id"] {
+			return "", nil, bad
+		}
+		comparison := predecessorCopy(wrappedPQ)
+		comparison["endpoint"] = originalPQ["endpoint"]
+		if !reflect.DeepEqual(originalPQ, comparison) {
+			return "", nil, bad
+		}
+		before, err = nodePQBase(before, mode)
+		after, wrappedErr = nodePQBase(after, mode)
+		if err != nil || wrappedErr != nil {
+			return "", nil, bad
+		}
 	}
 	peers, ok := before["peers"].([]any)
 	if !ok || len(peers) != 1 {
@@ -134,19 +161,25 @@ func nodeConservativeAutoPacketMTU(profile map[string]any, bare, wrapped string)
 		result.Reason = "unchanged-reference-outside-supported-bound"
 		return wrapped, result, nil
 	}
-	if wrappedEnvelope.ControlMax > result.BareMaxBytes {
+	bound := result.BareMaxBytes
+	if layer["type"] == common.DirectAESOutbound {
+		// AWG padding can push even the bare reference above the ordered
+		// graph's Auto ceiling. Bound this physical unit before composing.
+		bound = min(bound, mobilemtu.AutoPacketCeiling)
+	}
+	if wrappedEnvelope.ControlMax > bound {
 		result.Reason = "unchanged-control-envelope-exceeds-original"
 		return wrapped, result, nil
 	}
-	if result.BareMaxBytes-wrappedEnvelope.DataOverhead < 1280 {
+	if bound-wrappedEnvelope.DataOverhead < 1280 {
 		result.Reason = "unchanged-ipv6-minimum-prevents-new-bound"
 		return wrapped, result, nil
 	}
-	capacity, err := wrappedEnvelope.Capacity(result.BareMaxBytes, requested, false)
+	capacity, err := wrappedEnvelope.Capacity(bound, requested, false)
 	if err != nil {
 		return "", nil, bad
 	}
-	after["mtu"] = float64(capacity)
+	target["mtu"] = float64(capacity)
 	inbounds, ok := graph["inbounds"].([]any)
 	if !ok {
 		return "", nil, bad

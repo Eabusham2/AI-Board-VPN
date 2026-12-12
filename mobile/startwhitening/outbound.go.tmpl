@@ -35,6 +35,7 @@ type Options struct {
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[Options](registry, startwhitening.Type, NewOutbound)
+	outbound.Register[Options](registry, directType, newDirectOutbound)
 }
 
 var _ adapter.Outbound = (*Outbound)(nil)

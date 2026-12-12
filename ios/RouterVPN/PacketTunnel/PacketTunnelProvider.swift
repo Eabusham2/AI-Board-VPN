@@ -1635,6 +1635,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let rawProfileID = (provider["rawProfileID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard rawProfileID.range(of: "^[A-Za-z0-9._-]{1,96}$", options: .regularExpression) != nil, !rawProfileID.contains("..") else { throw tunnelError(13, "iOS Libbox raw profile id is invalid.") }
         var expectedNodeID = try suppliedNodeProof(root: root, selectedProfile: selectedProfile)
+        if try IOSStartLayer.selectedMode(profile: selectedProfile) == IOSStartLayer.directAES && expectedNodeID.isEmpty {
+            throw tunnelError(58, "Direct AES requires a paired Router identity.")
+        }
         try validateCapturedSSSource(root, nodeID: expectedNodeID)
         var rawFiles: [String: Data]
         if rawProfileID == "custom" {

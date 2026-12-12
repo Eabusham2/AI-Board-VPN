@@ -28,8 +28,9 @@ import threading
 import time
 from typing import Any
 
-# This shared policy module is also imported by portable validators on Windows.
-if sys.platform.startswith("linux"):
+# The shared policy can use its file lock from any POSIX host, including
+# macOS when validating Linux profiles. Windows validators lack fcntl.
+if os.name == "posix":
     import fcntl
 
 from profile_id import validate_profile_id as _shared_validate_profile_id
@@ -812,7 +813,7 @@ def _darwin_isolated_native_state(value: dict[str, Any]) -> bool:
         if (set(capture) != {'schema', 'family', 'profile_id', 'node_id', 'mode', 'start_layer',
                              'session_id', 'source_sha256', 'config_sha256', 'home_lan_access', 'policy'}
                 or capture.get('mode') not in ('wg', 'awg2-fast', 'awg2-strong', 'shadowsocks', 'hysteria2', 'ss-v2ray', 'naive-h2', 'reality-vision', 'reality-pq-vision', 'reality-xhttp')
-                or capture.get('start_layer') not in ('off', 'aes-256-gcm', 'aes-256-gcm+xor-whitening')
+                or capture.get('start_layer') not in ('off', 'direct-aes-256-gcm', 'aes-256-gcm', 'aes-256-gcm+xor-whitening')
                 or type(capture.get('node_id')) is not str or not re.fullmatch('[0-9a-f]{64}', capture['node_id'])):
             return False
     if family == 'external-v1' and capture['schema'] == 2:

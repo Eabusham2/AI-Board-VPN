@@ -17,6 +17,9 @@ import (
 
 const MinMTU = 1280
 const MaxMTU = 9000
+// AutoPacketCeiling is the existing upper bound for an unmeasured packet
+// carrier. Fixed or measured paths have their own admission checks.
+const AutoPacketCeiling = 1500
 const MaxCandidates = 5
 const ProbePort = 45999
 
@@ -239,10 +242,10 @@ func planForParsedGraphWithHostnameFamilies(object map[string]any, config string
 	if exit == nil {
 		return nil, errors.New("selected MTU exit does not exist")
 	}
-	if exit["type"] == "direct" || exit["type"] == "block" || exit["type"] == "dns" {
+	if exit["type"] == "direct" || exit["type"] == "block" || exit["type"] == "dns" || exit["type"] == "routervpn-direct-aes" {
 		return nil, errors.New("MTU cannot tune an unencrypted direct exit")
 	}
-	ceiling := 1500
+	ceiling := AutoPacketCeiling
 	if fixed {
 		// A packet transport, selector or unknown auxiliary route may own a
 		// distinct datagram envelope. Only a completely recognized stream
@@ -491,7 +494,7 @@ func orderedCustomPacketCeiling(nodes map[string]map[string]any, ceiling int) (i
 			// The route root receives only packets up to the owned system
 			// TUN's selected MTU. Its derived capacity bounds that TUN; every
 			// intermediate packet keeps its full original endpoint contract.
-			capacity, err := awgpolicy.CapturedPacketCapacity(packets[tag], packets, 1500, mtu, tag != "proxy")
+			capacity, err := awgpolicy.CapturedPacketCapacity(packets[tag], packets, AutoPacketCeiling, mtu, tag != "proxy")
 			if err != nil {
 				return err
 			}
@@ -499,6 +502,16 @@ func orderedCustomPacketCeiling(nodes map[string]map[string]any, ceiling int) (i
 				ceiling = min(ceiling, (capacity-overhead)/16*16)
 			}
 			segmented, overhead = true, 0
+		case "routervpn-direct-aes":
+			// The lower is the terminal physical carrier. A preceding
+			// packet endpoint already accounted for it in CapturedPacketCapacity.
+			if !segmented {
+				n, err := awgpolicy.CapturedDirectAESDatagramOverhead(packets[tag])
+				if err != nil {
+					return err
+				}
+				overhead += n
+			}
 		case "shadowsocks", "routervpn-aes-xor":
 			uot, _ := row["udp_over_tcp"].(map[string]any)
 			if row["plugin"] != nil || uot["enabled"] == true && uot["version"] == float64(2) {

@@ -58,9 +58,11 @@ final class AndroidProfileSettingsDialog {
             AppRoutingControls apps=new AppRoutingControls(activity,body,profile);
             TextView filterNote=label(activity,"These requirements are off by default. AUTO and SMART only try modes that meet your requirements."); body.addView(filterNote);
 
-            String[] startLayerValues={AndroidStartLayer.OFF,AndroidStartLayer.AES,AndroidStartLayer.AES_XOR};
-            Spinner startLayer=spinner(activity,new String[]{"Off — default","AES-256-GCM — authenticated Android Libbox modes","AES-256-GCM + XOR whitening — authenticated AES plus protected obfuscation relay"},index(startLayerValues,profile.optString("start_layer",AndroidStartLayer.OFF))); body.addView(label(activity,"Start encryption / obfuscation layer")); body.addView(startLayer);
-            TextView startLayerNote=label(activity,"Start Layer uses Shadowsocks 2022 BLAKE3 AES-256-GCM on supported native paths. AES+XOR adds reversible whitening through the VPN service’s protected relay. The selected node and transport must support the layer."); body.addView(startLayerNote);
+            String[] startLayerValues={AndroidStartLayer.OFF,AndroidStartLayer.AES,AndroidStartLayer.AES_XOR,AndroidStartLayer.DIRECT_AES};
+            Spinner startLayer=spinner(activity,new String[]{"Off — default","Shadowsocks 2022 AES-256-GCM","Shadowsocks 2022 AES-256-GCM + XOR whitening","Direct AES-256-GCM"},
+                    index(startLayerValues,profile.optString("start_layer",AndroidStartLayer.OFF)));
+            body.addView(label(activity,"Start encryption / obfuscation layer")); body.addView(startLayer);
+            body.addView(label(activity,"Direct AES requires one paired Router with Multihop off. It protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening is available with the Shadowsocks option."));
 
             Spinner mtu=spinner(activity,new String[]{"Auto measured — default","Fixed / manual","Runtime default"},index(new String[]{"auto","manual","default"},profile.optString("mtu_policy","auto"))); body.addView(label(activity,"MTU policy")); body.addView(mtu);
             EditText manual=new EditText(activity); manual.setHint("Fixed MTU 576–9000"); manual.setInputType(InputType.TYPE_CLASS_NUMBER); int m=profile.optInt("manual_mtu",0); if(m>0)manual.setText(String.valueOf(m)); body.addView(manual);
@@ -101,6 +103,7 @@ final class AndroidProfileSettingsDialog {
                     apps.apply(profile,kill.getSelectedItemPosition()!=0);
                     applyDNSResolvers(profile,parallel.isChecked());
                     profile.put("start_layer",startLayerValue);
+                    AndroidStartLayer.selectedMode(bundle);
                     profile.put("mtu_policy",mtuPolicy); profile.put("manual_mtu",manualValue);
                     profile.put("daita_enabled",daita.isChecked()); profile.put("jumbo_tun",jumbo.isChecked()); profile.put("socks_enabled",socks.isChecked());
                     String startupValue=startupValues[startup.getSelectedItemPosition()];

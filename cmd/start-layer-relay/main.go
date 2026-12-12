@@ -25,6 +25,8 @@ const (
 )
 
 type singBoxConfig struct {
+	DirectTCP []int             `json:"direct_aes_tcp_ports,omitempty"`
+	DirectUDP []int             `json:"direct_aes_udp_ports,omitempty"`
 	Inbounds  []singBoxEndpoint `json:"inbounds"`
 	Outbounds []singBoxEndpoint `json:"outbounds"`
 }
@@ -36,10 +38,11 @@ type singBoxEndpoint struct {
 }
 
 type relayConfig struct {
-	mode      string
-	listen    string
-	target    string
-	keyConfig string
+	mode                 string
+	listen               string
+	target               string
+	keyConfig            string
+	directTCP, directUDP string
 }
 
 type xorReader struct {
@@ -50,9 +53,7 @@ type xorReader struct {
 
 func (x *xorReader) Read(p []byte) (int, error) {
 	n, err := x.r.Read(p)
-	for i := 0; i < n; i++ {
-		p[i] ^= x.key[(x.off+uint64(i))%uint64(len(x.key))]
-	}
+	startwhitening.Whiten(p[:n], p[:n], x.key, x.off)
 	x.off += uint64(n)
 	return n, err
 }
@@ -69,12 +70,20 @@ func (x *xorWriter) Write(p []byte) (int, error) {
 		x.buf = make([]byte, len(p))
 	}
 	buf := x.buf[:len(p)]
-	for i := range p {
-		buf[i] = p[i] ^ x.key[(x.off+uint64(i))%uint64(len(x.key))]
-	}
+	startwhitening.Whiten(buf, p, x.key, x.off)
 	n, err := x.w.Write(buf)
 	x.off += uint64(n)
 	return n, err
+}
+
+type idleReader struct {
+	io.Reader
+	conn net.Conn
+}
+
+func (r *idleReader) Read(b []byte) (int, error) {
+	_ = r.conn.SetReadDeadline(time.Now().Add(idleTimeout))
+	return r.Reader.Read(b)
 }
 
 type idleConn struct{ net.Conn }
@@ -90,7 +99,7 @@ func (c *idleConn) Write(p []byte) (int, error) {
 }
 
 func (c *idleConn) CloseWrite() error {
-	if tcp, ok := c.Conn.(*net.TCPConn); ok {
+	if tcp, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return tcp.CloseWrite()
 	}
 	return c.Conn.SetDeadline(time.Now())
@@ -156,12 +165,8 @@ func readPrivateKeyConfig(path string) (singBoxConfig, error) {
 	return cfg, nil
 }
 
-func deriveKey(path string) ([32]byte, error) {
+func deriveKey(cfg singBoxConfig) ([32]byte, error) {
 	var zero [32]byte
-	cfg, err := readPrivateKeyConfig(path)
-	if err != nil {
-		return zero, err
-	}
 	var candidates []singBoxEndpoint
 	for _, endpoint := range append(cfg.Inbounds, cfg.Outbounds...) {
 		if strings.EqualFold(strings.TrimSpace(endpoint.Type), "shadowsocks") {
@@ -195,7 +200,7 @@ func closeWrite(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now())
 }
 
-func relayTCP(listen, target string, key [32]byte) error {
+func relayTCP(listen, target string, key [32]byte, direct *directServer) error {
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		return err
@@ -217,6 +222,15 @@ func relayTCP(listen, target string, key [32]byte) error {
 			defer func() { <-slots }()
 			in := &idleConn{Conn: rawIn}
 			defer in.Close()
+			reader, handled := direct.classify(rawIn)
+			if handled {
+				return
+			}
+			if reader == rawIn {
+				reader = in
+			} else {
+				reader = &idleReader{Reader: reader, conn: in}
+			}
 			rawOut, err := net.DialTimeout("tcp", target, 10*time.Second)
 			if err != nil {
 				return
@@ -227,7 +241,7 @@ func relayTCP(listen, target string, key [32]byte) error {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				if _, err := io.Copy(out, &xorReader{r: in, key: key}); err != nil {
+				if _, err := io.Copy(out, &xorReader{r: reader, key: key}); err != nil {
 					abortPair(in, out)
 					return
 				}
@@ -251,7 +265,7 @@ type udpSession struct {
 	peer *net.UDPAddr
 }
 
-func relayUDP(listen, target string, key [32]byte) error {
+func relayUDP(listen, target string, key [32]byte, direct *directServer) error {
 	listenAddr, err := net.ResolveUDPAddr("udp", listen)
 	if err != nil {
 		return err
@@ -323,9 +337,7 @@ func relayUDP(listen, target string, key [32]byte) error {
 					closeSession(id, session)
 					return
 				}
-				for i := 0; i < n; i++ {
-					buf[i] ^= key[i%len(key)]
-				}
+				startwhitening.Whiten(buf[:n], buf[:n], key, 0)
 				if _, err := ln.WriteToUDP(buf[:n], session.peer); err != nil {
 					closeSession(id, session)
 					return
@@ -335,22 +347,26 @@ func relayUDP(listen, target string, key [32]byte) error {
 		return session, nil
 	}
 
+	legacy := func(packet []byte, peer *net.UDPAddr) {
+		session, err := getSession(peer)
+		if err != nil {
+			return
+		}
+		startwhitening.Whiten(packet, packet, key, 0)
+		if _, err := session.conn.Write(packet); err != nil {
+			closeSession(peer.String(), session)
+		}
+	}
+	if direct != nil && len(direct.udp) != 0 {
+		return direct.acceptUDP(&sharedUDP{UDPConn: ln, legacy: legacy})
+	}
 	buf := make([]byte, 65535)
 	for {
 		n, peer, err := ln.ReadFromUDP(buf)
 		if err != nil {
 			return err
 		}
-		session, err := getSession(peer)
-		if err != nil {
-			continue
-		}
-		for i := 0; i < n; i++ {
-			buf[i] ^= key[i%len(key)]
-		}
-		if _, err := session.conn.Write(buf[:n]); err != nil {
-			closeSession(peer.String(), session)
-		}
+		legacy(buf[:n], peer)
 	}
 }
 
@@ -361,7 +377,15 @@ func run(cfg relayConfig) error {
 	if strings.TrimSpace(cfg.listen) == "" || strings.TrimSpace(cfg.target) == "" {
 		return errors.New("listen and target are required")
 	}
-	key, err := deriveKey(cfg.keyConfig)
+	source, err := readPrivateKeyConfig(cfg.keyConfig)
+	if err != nil {
+		return err
+	}
+	direct, err := directConfig(cfg, source)
+	if err != nil {
+		return err
+	}
+	key, err := deriveKey(source)
 	if err != nil {
 		return err
 	}
@@ -371,8 +395,8 @@ func run(cfg relayConfig) error {
 		}
 	}()
 	errCh := make(chan error, 2)
-	go func() { errCh <- relayTCP(cfg.listen, cfg.target, key) }()
-	go func() { errCh <- relayUDP(cfg.listen, cfg.target, key) }()
+	go func() { errCh <- relayTCP(cfg.listen, cfg.target, key, direct) }()
+	go func() { errCh <- relayUDP(cfg.listen, cfg.target, key, direct) }()
 	return <-errCh
 }
 
@@ -382,6 +406,8 @@ func main() {
 	flag.StringVar(&cfg.listen, "listen", "", "TCP+UDP listen address")
 	flag.StringVar(&cfg.target, "target", "", "TCP+UDP upstream target")
 	flag.StringVar(&cfg.keyConfig, "key-config", "", "private sing-box config containing one AES-256-GCM Shadowsocks endpoint")
+	flag.StringVar(&cfg.directTCP, "direct-tcp-ports", "", "paired loopback TCP services")
+	flag.StringVar(&cfg.directUDP, "direct-udp-ports", "", "paired loopback UDP services")
 	flag.Parse()
 	if err := run(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "start-layer relay:", err)

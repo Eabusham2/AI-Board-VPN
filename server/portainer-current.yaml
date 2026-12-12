@@ -252,6 +252,9 @@ services:
       ROUTER_VPN_START_LAYER_KEY_CONFIG: /etc/router-vpn-transports-server.json
       ROUTER_VPN_START_LAYER_PORT: ${START_LAYER_XOR_PORT:-8389}
       ROUTER_VPN_START_LAYER_TARGET_PORT: ${SS_PORT:-8388}
+      # The direct carrier shares the existing listener. Only these home services are reachable.
+      ROUTER_VPN_DIRECT_AES_UDP_PORTS: "${WG_PORT:-51820},${AWG_PORT:-585},${HY2_PORT:-8443},${NAIVE_PORT:-13443},${ROSENPASS_PORT:-51822}"
+      ROUTER_VPN_DIRECT_AES_TCP_PORTS: "${REALITY_PORT_MIGRATE_TO:-${REALITY_PORT:-24443}},${XRAY_PQ_PORT:-10443},${XHTTP_PORT:-11443},${NAIVE_PORT:-13443},${SS_V2RAY_PORT:-12443}"
 
   update-controller:
     image: ghcr.io/eabusham2/router-vpn-updater:e2a616278142ff4579a11728f05b081bd7e4d665

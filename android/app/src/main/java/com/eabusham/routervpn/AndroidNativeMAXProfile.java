@@ -71,7 +71,7 @@ final class AndroidNativeMAXProfile {
         String layer = AndroidStartLayer.selectedMode(bundle);
         if (!node.matches("[0-9a-f]{64}") || !"router-vpn".equals(text(profile, "node_kind"))
                 || !node.equals(text(profile, "node_proof_id"))
-                || !Arrays.asList(AndroidStartLayer.OFF, AndroidStartLayer.AES, AndroidStartLayer.AES_XOR).contains(layer)) {
+                || !Arrays.asList(AndroidStartLayer.OFF, AndroidStartLayer.AES, AndroidStartLayer.AES_XOR, AndroidStartLayer.DIRECT_AES).contains(layer)) {
             throw invalid("Complete MAX requires the captured node and authenticated Start Layer policy.");
         }
         JSONObject metadata = new JSONObject().put("node_id", node).put("node_kind", "router-vpn")
@@ -133,7 +133,8 @@ final class AndroidNativeMAXProfile {
     static void validateGraph(JSONObject bundle, JSONObject assets, JSONObject graph, String mode) throws Exception {
         if (!isMode(mode)) throw invalid("Unknown complete MAX graph.");
         String node = AndroidNodeStore.stableNodeIdentity(bundle), layer = AndroidStartLayer.selectedMode(bundle);
-        boolean extra = !AndroidStartLayer.OFF.equals(layer);
+        // Complete MAX already owns a mandatory SS2022 AES-256 middle on both lanes.
+        boolean extra = AndroidStartLayer.AES.equals(layer) || AndroidStartLayer.AES_XOR.equals(layer);
         JSONArray endpoints = graph.getJSONArray("endpoints"), inbounds = graph.getJSONArray("inbounds"), outs = graph.getJSONArray("outbounds");
         if (endpoints.length() != 1 || inbounds.length() != 1 || outs.length() != (extra ? 3 : 2)) throw invalid("Complete MAX lost its single VPN interface.");
         JSONObject ep = endpoints.getJSONObject(0), tun = inbounds.getJSONObject(0), middle = outs.getJSONObject(0), outer = outs.getJSONObject(1);

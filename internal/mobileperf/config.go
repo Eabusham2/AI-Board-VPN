@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"router-vpn/internal/common"
 	"router-vpn/internal/multihoprelay"
 	"router-vpn/internal/nativecomposite"
 )
@@ -270,6 +271,9 @@ func Apply(config, profiles string) (string, error) {
 				}
 				if tcp := text(byTag[owner], "tcp"); strings.HasPrefix(tcp, "routervpn-custom-") {
 					via = text(byTag[tcp], "detour")
+					if tagsStart := byTag[strings.TrimSuffix(tcp, "tcp")+"start"]; tagsStart != nil {
+						via = text(tagsStart, "detour")
+					}
 				}
 				return via, encryptedComposite(root, byTag, owner, text(profile, "node_proof_id"), entryTag)
 			})
@@ -360,10 +364,14 @@ func encryptedComposite(root map[string]any, tags map[string]map[string]any, tag
 	if tcp := text(tags[tag], "tcp"); strings.HasPrefix(tcp, "routervpn-custom-") {
 		prefix = strings.TrimSuffix(tcp, "tcp")
 		left, right := tags[tcp], tags[text(tags[tag], "udp")]
-		if left == nil || right == nil || text(left, "detour") != text(right, "detour") {
+		if left == nil || right == nil {
 			return false
 		}
-		via = text(left, "detour")
+		if start := tags[prefix+"start"]; start != nil {
+			via = text(start, "detour")
+		} else {
+			via = text(left, "detour")
+		}
 	}
 	layer := ""
 	if start := tags[prefix+"start"]; start != nil {
@@ -372,6 +380,8 @@ func encryptedComposite(root map[string]any, tags map[string]map[string]any, tag
 			layer = "aes-256-gcm"
 		case "routervpn-aes-xor":
 			layer = "aes-256-gcm+xor-whitening"
+		case common.DirectAESOutbound:
+			layer = common.StartLayerDirectAES256GCM
 		default:
 			return false
 		}
@@ -398,6 +408,10 @@ func encrypted(root map[string]any, tags map[string]map[string]any, tag string, 
 		}
 	}
 	switch text(value, "type") {
+	case common.DirectAESOutbound:
+		// A service-bound connector can only be below the original owner.
+		return len(seen) > 1 && tag == "start-layer-aes" && detour == "" && len(value) == 6 &&
+			value["method"] == common.DirectAESMethod && common.ValidDirectAESSeed(value["password"])
 	case "wireguard", "routervpn-amneziawg", "shadowsocks", "hysteria2", "routervpn-aes-xor", "routervpn-xray":
 		return true
 	case "routervpn-pq":

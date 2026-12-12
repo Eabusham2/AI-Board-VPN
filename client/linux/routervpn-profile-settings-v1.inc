@@ -720,8 +720,8 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     static const char *const ipv6_ids[] = {"auto", "on", "off"};
     static const char *const base_labels[] = {"Auto", "WireGuard", "AmneziaWG"};
     static const char *const base_ids[] = {"auto", "wg", "awg"};
-    static const char *const start_layer_labels[] = {"Off — default", "AES-256-GCM — authenticated", "AES-256-GCM + XOR whitening"};
-    static const char *const start_layer_ids[] = {"off", "aes-256-gcm", "aes-256-gcm+xor-whitening"};
+    static const char *const start_layer_labels[] = {"Off — default", "Direct AES-256-GCM", "Shadowsocks AES-256-GCM", "Shadowsocks AES + XOR"};
+    static const char *const start_layer_ids[] = {"off", "direct-aes-256-gcm", "aes-256-gcm", "aes-256-gcm+xor-whitening"};
     static const char *const mtu_labels[] = {"Default", "Auto measured", "Manual"};
     static const char *const mtu_ids[] = {"default", "auto", "manual"};
     static const char *const startup_labels[] = {"Manual", "AUTO", "SMART AUTO", "Last mode"};
@@ -740,7 +740,7 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
 
     GtkWidget *start_layer = profile_settings_combo_v7(start_layer_labels, start_layer_ids, G_N_ELEMENTS(start_layer_ids), obj_string(settings, "start_layer"));
     profile_settings_grid_row_v7(grid, 3, "Start Layer", start_layer);
-    GtkWidget *start_layer_note = gtk_label_new("AES uses vetted Shadowsocks 2022 BLAKE3 AES-256-GCM. AES+XOR keeps AES as the authenticated security boundary and only whitens the already-encrypted stream; XOR is never counted as encryption. Unsupported direct/multihop graphs fail closed rather than dropping the saved layer.");
+    GtkWidget *start_layer_note = gtk_label_new("Direct AES adds AES-256-GCM between this app and a compatible board. Modes already using AES-256-GCM keep that encryption. Choose Shadowsocks for the original wrapper. XOR adds obfuscation only.");
     gtk_label_set_xalign(GTK_LABEL(start_layer_note), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(start_layer_note), TRUE);
     gtk_box_pack_start(GTK_BOX(box), start_layer_note, FALSE, FALSE, 0);

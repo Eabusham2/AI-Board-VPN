@@ -59,8 +59,8 @@ func customTransportOrder(profile map[string]any) ([]string, error) {
 }
 
 func customUnitTag(position int, tag string) string {
-	if position == 0 && tag == "proxy" {
-		return "proxy"
+	if position == 0 && tag == "proxy" || tag == NativeStartLayerTag {
+		return tag
 	}
 	return fmt.Sprintf("routervpn-custom-%d-%s", position, tag)
 }
@@ -84,7 +84,16 @@ func customUnitProfile(profile map[string]any) map[string]any {
 // loopback endpoint rather than depending on the router's WAN hairpin NAT.
 func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, profile map[string]any) bool {
 	if unit.Mode != "shadowsocks" || node == nil || carrier == nil || carrier.mode != "hysteria2" ||
-		node.inputs.ProfileJSON != carrier.inputs.ProfileJSON || profile["node_kind"] != "router-vpn" {
+		profile["node_kind"] != "router-vpn" {
+		return false
+	}
+	direct := carrier.profile["start_layer"] == common.StartLayerDirectAES256GCM
+	if direct {
+		normalized, _ := json.Marshal(customUnitProfile(carrier.profile))
+		if node.inputs.ProfileJSON != string(normalized) {
+			return false
+		}
+	} else if node.inputs.ProfileJSON != carrier.inputs.ProfileJSON {
 		return false
 	}
 	endpoint := predecessorText(profile, "endpoint")
@@ -116,6 +125,9 @@ func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, pro
 	for _, raw := range next["outbounds"].([]any) {
 		row := raw.(map[string]any)
 		if row["tag"] == "proxy" {
+			if direct {
+				return row["type"] == "hysteria2" && row["server"] == "127.0.0.1" && row["detour"] == NativeStartLayerTag
+			}
 			return row["type"] == "hysteria2" && row["server"] == endpoint && row["detour"] == nil
 		}
 	}
@@ -152,12 +164,24 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 	if layer == "off" {
 		layer = ""
 	}
-	if !multihoprelay.ValidLayerMode(layer) && layer != "" || (layer == "") != (start == "") {
+	direct := layer == common.StartLayerDirectAES256GCM
+	if !direct && !multihoprelay.ValidLayerMode(layer) && layer != "" || (layer == "") != (start == "") {
 		return "", errors.New("ordered CUSTOM requires its exact optional outer Start Layer source")
 	}
 	compiledUnits := make([]*NodeProfile, len(source.Units))
 	for position, unit := range source.Units {
-		compiled, err := NewNodeProfile(unit.Mode, unit.Files, string(profileJSON), "", bootstrap)
+		// Only the final unit owns a physical socket. Let its ordinary
+		// compiler bind the service and reuse any existing AES lane.
+		selected, seed := profileJSON, ""
+		if direct && position == len(source.Units)-1 {
+			outer := customUnitProfile(profile)
+			outer["start_layer"] = layer
+			selected, _ = json.Marshal(outer)
+			if unit.Mode != "shadowsocks" && !MAXMode(unit.Mode) {
+				seed = start
+			}
+		}
+		compiled, err := NewNodeProfile(unit.Mode, unit.Files, string(selected), seed, bootstrap)
 		if err != nil {
 			return "", fmt.Errorf("CUSTOM transport %d (%s) source: %w", position+1, unit.Mode, err)
 		}
@@ -181,7 +205,7 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 		next := ""
 		if position+1 < len(source.Units) {
 			next = customUnitTag(position+1, "proxy")
-		} else if layer != "" {
+		} else if layer != "" && !direct {
 			next = NativeStartLayerTag
 		}
 		for _, family := range []string{"outbounds", "endpoints"} {
@@ -228,7 +252,7 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 			}
 		}
 	}
-	if layer != "" {
+	if layer != "" && !direct {
 		encoded, err := CompileProxyEntry(start, "shadowsocks")
 		var outer map[string]any
 		if err != nil || exactJSON([]byte(encoded), &outer, 4<<20) != nil || outer["method"] != NativeStartLayerMethod {
@@ -278,19 +302,24 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 		layer = ""
 	}
 	neutral := customUnitProfile(profile)
+	direct := layer == common.StartLayerDirectAES256GCM
 	owned := map[string]bool{}
 	packetPeers := map[string]bool{}
 	pqClients := map[string]bool{}
 	quantum := false
 	for position, mode := range order {
+		directOwner := direct && position == len(order)-1
+		if directOwner {
+			neutral["start_layer"] = layer
+		}
 		unit := &externalPredecessor{nodes: map[string]map[string]any{}, resolvers: map[string]map[string]any{}, finalTag: "proxy"}
 		prefix := fmt.Sprintf("routervpn-custom-%d-", position)
 		for tag, row := range p.nodes {
-			if !(position == 0 && tag == "proxy") && !strings.HasPrefix(tag, prefix) {
+			if !(position == 0 && tag == "proxy") && !(directOwner && tag == NativeStartLayerTag) && !strings.HasPrefix(tag, prefix) {
 				continue
 			}
 			name := strings.TrimPrefix(tag, prefix)
-			if name == "" || !exactID.MatchString(name) || owned[tag] {
+			if name == "" || !exactID.MatchString(name) || owned[tag] || unit.nodes[name] != nil || name == NativeStartLayerTag && tag != name {
 				return customTransportError
 			}
 			owned[tag] = true
@@ -314,7 +343,7 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 		next := ""
 		if position+1 < len(order) {
 			next = customUnitTag(position+1, "proxy")
-		} else if layer != "" {
+		} else if layer != "" && !direct {
 			next = NativeStartLayerTag
 		}
 		boundary := map[string]bool{}
@@ -330,8 +359,9 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 						if row["server"] == "127.0.0.1" && mode == "shadowsocks" && name == "proxy" {
 							carrier := p.nodes[next]
 							endpoint := predecessorText(profile, "endpoint")
+							directHost := direct && position+2 == len(order) && carrier["server"] == "127.0.0.1" && carrier["detour"] == NativeStartLayerTag
 							if position+1 >= len(order) || order[position+1] != "hysteria2" || !wireGuardServerIP(endpoint) ||
-								carrier == nil || carrier["type"] != "hysteria2" || carrier["server"] != endpoint {
+								carrier == nil || carrier["type"] != "hysteria2" || carrier["server"] != endpoint && !directHost {
 								return customTransportError
 							}
 							// Validate the original public peer in this disposable
@@ -342,8 +372,8 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 						continue
 					}
 					original := strings.TrimPrefix(text, prefix)
-					if position == 0 && text == "proxy" {
-						original = "proxy"
+					if position == 0 && text == "proxy" || directOwner && text == NativeStartLayerTag {
+						original = text
 					} else if original == text {
 						return customTransportError
 					}
@@ -408,7 +438,7 @@ func (p *externalPredecessor) validateCustomFamily(profile map[string]any) error
 		}
 		quantum = quantum || common.ModeHasQuantumResistance(mode)
 	}
-	if layer != "" {
+	if layer != "" && !direct {
 		start := p.nodes[NativeStartLayerTag]
 		if start == nil || start["detour"] != nil || start["method"] != NativeStartLayerMethod {
 			return customTransportError

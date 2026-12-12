@@ -577,7 +577,7 @@ public final class StandardExitActivity extends Activity {
         final ExternalStartupControls startup=new ExternalStartupControls(form,captured);
         final ExternalProtectionControls protection=new ExternalProtectionControls(form,policy);
         final AndroidProfileSettingsDialog.AppRoutingControls apps=new AndroidProfileSettingsDialog.AppRoutingControls(this,form,policy);
-        Spinner exitLayer=choice(new String[]{"Off","AES-256-GCM","AES-256-GCM + XOR whitening"});
+        Spinner exitLayer=choice(new String[]{"Off","Shadowsocks 2022 AES-256-GCM","Shadowsocks 2022 AES-256-GCM + XOR whitening"});
         String layerMode=policy.optString("start_layer","off");exitLayer.setSelection("aes-256-gcm".equals(layerMode)?1:"aes-256-gcm+xor-whitening".equals(layerMode)?2:0);
         EditText layerAPI=field("Provisioned private service API URL",false),layerPort=field("Provisioned AES port",false),layerKey=field("Provisioned AES-256-GCM key",true);layerPort.setInputType(InputType.TYPE_CLASS_NUMBER);
         if(AndroidStandardExitStore.serverExecutionProtocol(captured.protocol)){

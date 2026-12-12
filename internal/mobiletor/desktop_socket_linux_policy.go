@@ -34,6 +34,8 @@ type DesktopLinuxSocketDestination struct {
 }
 
 type DesktopLinuxSocketOptions struct {
+	// Local tuning only. This must never change a guardian request or grant.
+	BufferTunnelUDP bool `json:"-"`
 	// Only a Node-scoped original owner may select a nonblocking host baseline.
 	HostProtectionOff   bool   `json:",omitempty"`
 	AppGrantKey         string `json:",omitempty"`
@@ -296,6 +298,15 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 		if st.Mode&syscall.S_IFMT != syscall.S_IFSOCK || st.Uid != p.uid {
 			failed = errors.New("Linux physical descriptor has another kernel creator")
 			return
+		}
+		if p.options.BufferTunnelUDP && (network == "udp4" || network == "udp6") {
+			// Protected sockets bypass the normal dialer's receive-buffer setup.
+			// This is a best-effort request on this socket, before any I/O.
+			// Leave larger buffers, transmit queues and system limits alone.
+			const wanted = 256 * 1024
+			if n, err := syscall.GetsockoptInt(int(handle), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && n < wanted {
+				_ = syscall.SetsockoptInt(int(handle), syscall.SOL_SOCKET, syscall.SO_RCVBUF, wanted)
+			}
 		}
 		fd, e := syscall.Dup(int(handle))
 		if e != nil {

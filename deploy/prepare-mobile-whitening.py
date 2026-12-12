@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import importlib.util
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,7 +13,10 @@ STREAM=importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(STREAM)
 
 def inputs():
-    return STREAM.inputs() + [Path(__file__).resolve(), ROOT/"deploy/prepare-mobile-buffers.py", ROOT/"deploy/prepare-sing-packet-concurrency.py", ROOT/"deploy/mobile_udp_socket_policy.py"] + sorted((ROOT/'internal/startwhitening').glob('*.go')) + sorted((ROOT/'mobile/startwhitening').glob('*.tmpl'))
+    return (STREAM.inputs() + [Path(__file__).resolve(), ROOT/'go.mod', ROOT/'go.sum',
+            ROOT/"deploy/prepare-mobile-buffers.py", ROOT/"deploy/prepare-sing-packet-concurrency.py",
+            ROOT/"deploy/mobile_udp_socket_policy.py"] + sorted((ROOT/'internal/startwhitening').glob('*.go'))
+            + sorted((ROOT/'internal/directaes').glob('*.go')) + sorted((ROOT/'mobile/startwhitening').glob('*.tmpl')))
 
 def digest():
     h=hashlib.sha256()
@@ -36,6 +40,50 @@ def replace_once(text,old,new):
     if extra in text: raise ValueError('native whitening registration moved or differs')
     return text.replace(old,new,1)
 
+def direct_aes(vendor):
+    """Add only missing DTLS module pins. Retain the core's own x/crypto version."""
+    module, sums = vendor/'go.mod', vendor/'go.sum'
+    text, hashes = module.read_text(), sums.read_text()
+    root_sums = (ROOT/'go.sum').read_text().splitlines()
+    # DTLS v4 raises the core's existing test dependency through Go module
+    # selection. Record that change here so read-only native builds agree.
+    old = 'github.com/stretchr/testify v1.12.0'
+    new = 'github.com/stretchr/testify v1.12.1'
+    if text.count(old) == 1 and new not in text:
+        text = text.replace(old, new, 1)
+    if old in text or text.count(new) != 1:
+        raise ValueError('Unexpected native testify dependency')
+    root_sums += [new + ' h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=',
+                  new + '/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=']
+    required = {'github.com/pion/dtls/v4': 'v4.0.3', 'github.com/pion/transport/v5': 'v5.1.6',
+                'github.com/pion/logging': 'v0.2.4', 'github.com/stretchr/testify': 'v1.12.1'}
+    for name, version in required.items():
+        present = re.findall(r'(?m)^[ \t]*(?:require[ \t]+)?' + re.escape(name) + r'[ \t]+(v\S+)', text)
+        if present and present != [version]:
+            raise ValueError('Conflicting direct AES dependency: ' + name)
+        if re.search(r'(?m)^[ \t]*(?:replace[ \t]+)?' + re.escape(name) + r'[ \t]+[^\n]*=>', text):
+            raise ValueError('Unexpected direct AES module replacement: ' + name)
+        if not present:
+            text = text.rstrip() + '\n\nrequire ' + name + ' ' + version + '\n'
+        for suffix in ('', '/go.mod'):
+            prefix = name + ' ' + version + suffix + ' '
+            locked = [line for line in root_sums if line.startswith(prefix)]
+            found = [line for line in hashes.splitlines() if line.startswith(prefix)]
+            if len(locked) != 1 or found and found != locked:
+                raise ValueError('Direct AES dependency checksum mismatch: ' + name)
+            if not found:
+                hashes = hashes.rstrip() + '\n' + locked[0] + '\n'
+    if text != module.read_text():
+        module.write_text(text)
+    if hashes != sums.read_text():
+        sums.write_text(hashes)
+    target = vendor/'experimental/libbox/routervpn/directaes'
+    target.mkdir(parents=True, exist_ok=True)
+    for p in (ROOT/'internal/directaes').glob('*.go'):
+        if not p.name.endswith('_test.go'):
+            (target/p.name).write_bytes(p.read_bytes())
+
+
 def prepare(vendor):
     vendor=vendor.resolve()
     checkout(vendor)
@@ -46,6 +94,7 @@ def prepare(vendor):
     old='\tshadowsocks.RegisterOutbound(registry)'
     text=replace_once(text,old,old+'\n\troutervpnwhitening.RegisterOutbound(registry)')
     STREAM.prepare(vendor)
+    direct_aes(vendor)
     policy=vendor/'experimental/libbox/routervpn/startwhitening';policy.mkdir(parents=True,exist_ok=True)
     for p in (ROOT/'internal/startwhitening').glob('*.go'): (policy/p.name).write_bytes(p.read_bytes())
     adapter=vendor/'protocol/routervpnwhitening';adapter.mkdir(parents=True,exist_ok=True)

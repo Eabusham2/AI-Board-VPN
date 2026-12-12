@@ -10,13 +10,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"router-vpn/internal/common"
 )
 
 const NativeStartLayerTag = "start-layer-aes"
 const NativeStartLayerMethod = "2022-blake3-aes-256-gcm"
 
 // ComposeNativeBaseStartLayer encloses a single native WG/AWG endpoint in the
-// node's authenticated SS2022 transport. It returns a new graph, never mutates
+// node's authenticated start transport. It returns a new graph, never mutates
 // the imported peer/profile, and never starts a second OS VPN or a local relay.
 // The inner UDP service is reached at the paired node's private Router API IP:
 // that address is resolved by the remote AES node, not on the phone's LAN.
@@ -34,7 +36,7 @@ func ComposeNativeBaseStartLayer(config, shadowsocks, metadata string) (string, 
 	if policy.NodeKind != "router-vpn" || (policy.RawMode != "wg" && policy.RawMode != "awg2-fast" && policy.RawMode != "awg2-strong" && !IsPQMode(policy.RawMode)) {
 		return "", errors.New("native Start Layer requires an exact AI-Board-VPN WG/AWG mode")
 	}
-	if policy.Mode != "aes-256-gcm" && policy.Mode != "aes-256-gcm+xor-whitening" {
+	if policy.Mode != "aes-256-gcm" && policy.Mode != "aes-256-gcm+xor-whitening" && policy.Mode != common.StartLayerDirectAES256GCM {
 		return "", errors.New("native Start Layer requires authenticated AES; XOR alone is not encryption")
 	}
 	if policy.StartLayerPort != 0 && (policy.StartLayerPort < 1024 || policy.StartLayerPort > 65535) {
@@ -238,6 +240,14 @@ func ComposeNativeBaseStartLayer(config, shadowsocks, metadata string) (string, 
 	}
 	if ip, e := netip.ParseAddr(host); e == nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsMulticast()) {
 		return "", errors.New("AES transport cannot point to a local bypass")
+	}
+	if policy.Mode == common.StartLayerDirectAES256GCM {
+		if !wireGuardServerIP(host) || peer["address"] != host || outer["tag"] != "proxy" {
+			return "", errors.New("direct AES and the packet peer must belong to the same captured node")
+		}
+		if err := selectDirectAES(outer, float64(common.RouterStartLayerPort(policy.StartLayerPort))); err != nil {
+			return "", err
+		}
 	}
 	if policy.Mode == "aes-256-gcm+xor-whitening" {
 		outer["type"] = "routervpn-aes-xor"

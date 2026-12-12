@@ -25,6 +25,7 @@ const TCPTag = "routervpn-composite-tcp"
 const UDPTag = "routervpn-composite-udp"
 const StartTag = "routervpn-composite-start"
 const SourcePrefix = "routervpn-composite-"
+const DirectAESLayer = "direct-aes-256-gcm"
 
 var id = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,96}$`)
 var nodeID = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -32,7 +33,13 @@ var invalid = errors.New("composite transport lost its exact TCP/UDP authenticat
 
 func Mode(mode string) bool { return mode == "ss-v2ray" || mode == "split" || mode == "max" }
 func Layer(mode string) bool {
-	return mode == "" || mode == "aes-256-gcm" || mode == "aes-256-gcm+xor-whitening"
+	return mode == "" || mode == "aes-256-gcm" || mode == "aes-256-gcm+xor-whitening" || mode == DirectAESLayer
+}
+
+// ss-v2ray's checked SS2022 TCP lane already has AES. Only its independent
+// HY2 datagram lane needs the direct service, so never change the TCP peer.
+func wrapsLane(mode, layer, lane string) bool {
+	return layer != "" && lane != "start" && !(layer == DirectAESLayer && mode == "ss-v2ray" && lane == "tcp")
 }
 func text(value any) string { result, _ := value.(string); return result }
 func fields(value map[string]any, allowed ...string) bool {
@@ -200,12 +207,9 @@ func ValidatePlan(plan map[string]any, mode, node, layer string) error {
 	if !okTCP || !okUDP || tcp["tag"] != TCPTag || udp["tag"] != UDPTag {
 		return invalid
 	}
-	via := ""
-	if layer != "" {
-		via = StartTag
-	}
-	for _, out := range []map[string]any{tcp, udp} {
-		if via == "" && out["detour"] != nil || via != "" && out["detour"] != via {
+	for lane, out := range map[string]map[string]any{"tcp": tcp, "udp": udp} {
+		wrapped := wrapsLane(mode, layer, lane)
+		if !wrapped && out["detour"] != nil || wrapped && out["detour"] != StartTag {
 			return invalid
 		}
 	}
@@ -230,7 +234,8 @@ func ValidatePlan(plan map[string]any, mode, node, layer string) error {
 		}
 		host = prepared.ServerHost
 	}
-	if !literal(host) || host != udp["server"] || !fields(udp, "type", "tag", "server", "server_port", "password", "tls", "up_mbps", "down_mbps", "obfs", "detour") || udp["type"] != "hysteria2" || !port(udp["server_port"]) {
+	reuseTCP := layer == DirectAESLayer && mode == "ss-v2ray"
+	if !literal(host) || (!reuseTCP && host != udp["server"]) || !fields(udp, "type", "tag", "server", "server_port", "password", "tls", "up_mbps", "down_mbps", "obfs", "detour") || udp["type"] != "hysteria2" || !port(udp["server_port"]) {
 		return invalid
 	}
 	password, ok := udp["password"].(string)
@@ -273,11 +278,21 @@ func ValidatePlan(plan map[string]any, mode, node, layer string) error {
 		return nil
 	}
 	start, ok := plan["start"].(map[string]any)
-	if !ok || len(start) != 6 || !fields(start, "type", "tag", "server", "server_port", "method", "password") || start["tag"] != StartTag || !literal(text(start["server"])) || !port(start["server_port"]) || start["method"] != "2022-blake3-aes-256-gcm" || !key(start["password"], true) {
+	if !ok || len(start) != 6 || !fields(start, "type", "tag", "server", "server_port", "method", "password") || start["tag"] != StartTag || !literal(text(start["server"])) || !port(start["server_port"]) {
 		return invalid
 	}
-	private, _ := netip.ParseAddr(host)
-	if !private.IsPrivate() || layer == "aes-256-gcm" && start["type"] != "shadowsocks" || layer == "aes-256-gcm+xor-whitening" && (start["type"] != "routervpn-aes-xor" || !port(start["server_port"]) || start["server_port"].(float64) < 1024) {
+	private, _ := netip.ParseAddr(text(udp["server"]))
+	if !private.IsPrivate() || !literal(text(udp["server"])) {
+		return invalid
+	}
+	if layer == DirectAESLayer {
+		if start["type"] != "routervpn-direct-aes" || start["method"] != "aes-256-gcm" || !key(start["password"], false) ||
+			start["server_port"].(float64) < 1024 || reuseTCP && host != start["server"] {
+			return invalid
+		}
+		return nil
+	}
+	if start["method"] != "2022-blake3-aes-256-gcm" || !key(start["password"], true) || layer == "aes-256-gcm" && start["type"] != "shadowsocks" || layer == "aes-256-gcm+xor-whitening" && (start["type"] != "routervpn-aes-xor" || start["server_port"].(float64) < 1024) {
 		return invalid
 	}
 	return nil
@@ -306,7 +321,7 @@ func Relabel(plan map[string]any, mode, node, layer, root, prefix, via string) (
 		}
 		out["tag"] = prefix + name
 		detour := via
-		if name != "start" && layer != "" {
+		if wrapsLane(mode, layer, name) {
 			detour = startTag
 		}
 		if detour == "" {
@@ -354,7 +369,7 @@ func Extract(graph map[string]any, mode, node, layer, root, prefix, via string) 
 			return nil, invalid
 		}
 		expectedVia := via
-		if name != "start" && layer != "" {
+		if wrapsLane(mode, layer, name) {
 			expectedVia = prefix + "start"
 		}
 		if expectedVia == "" && out["detour"] != nil || expectedVia != "" && out["detour"] != expectedVia {
@@ -365,7 +380,7 @@ func Extract(graph map[string]any, mode, node, layer, root, prefix, via string) 
 			return nil, err
 		}
 		copied["tag"] = SourcePrefix + name
-		if name != "start" && layer != "" {
+		if wrapsLane(mode, layer, name) {
 			copied["detour"] = StartTag
 		} else {
 			delete(copied, "detour")

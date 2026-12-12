@@ -197,14 +197,14 @@ static void on_linux_auto_requirements_v11(GtkButton *button, gpointer data) {
     gtk_box_pack_start(GTK_BOX(box), start_label, FALSE, FALSE, 2);
     GtkWidget *start_layer = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "off", "Off — default");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "aes-256-gcm", "AES-256-GCM — authenticated");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "aes-256-gcm+xor-whitening", "AES-256-GCM + XOR whitening");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "direct-aes-256-gcm", "Direct AES-256-GCM");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "aes-256-gcm", "Shadowsocks AES-256-GCM");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(start_layer), "aes-256-gcm+xor-whitening", "Shadowsocks AES + XOR");
     if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(start_layer), current_start_layer))
         gtk_combo_box_set_active_id(GTK_COMBO_BOX(start_layer), "off");
     gtk_box_pack_start(GTK_BOX(box), start_layer, FALSE, FALSE, 0);
     GtkWidget *start_note = gtk_label_new(
-        "AES uses vetted Shadowsocks 2022 BLAKE3 AES-256-GCM. XOR is reversible whitening of already-authenticated ciphertext only; "
-        "it never counts as encryption. Unsupported runtime graphs fail closed instead of silently downgrading.");
+        "Direct AES adds AES-256-GCM between this app and a compatible board. Modes already using AES-256-GCM keep that encryption. Choose Shadowsocks for the original wrapper. XOR adds obfuscation only.");
     gtk_label_set_xalign(GTK_LABEL(start_note), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(start_note), TRUE);
     gtk_box_pack_start(GTK_BOX(box), start_note, FALSE, FALSE, 0);

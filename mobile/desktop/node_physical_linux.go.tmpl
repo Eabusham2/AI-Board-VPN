@@ -61,6 +61,14 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		return errors.New("Linux Router node physical sockets belong to another native target")
 	}
 	options := mobiletor.DesktopLinuxSocketOptions{HostProtectionOff: meta.KillSwitchPolicy == "off", AppGrantKey: mobiletor.DesktopLinuxAppGrantKey(n.ctx)}
+	// Apply only to the paired packet tunnels. Leave whitening, imported
+	// nodes and other protocols on their existing socket policy.
+	if meta.Kind == "node" && (meta.StartLayer == "" || meta.StartLayer == "off" || meta.StartLayer == "aes-256-gcm" || meta.StartLayer == "direct-aes-256-gcm") {
+		switch meta.Mode {
+		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq":
+			options.BufferTunnelUDP = true
+		}
+	}
 	for _, destination := range captured.PrivateDestinations {
 		address, err := netip.ParseAddr(destination.Host)
 		if err != nil || address.String() != destination.Host || !(address.IsPrivate() || address.IsLinkLocalUnicast()) || destination.Port < 1 || destination.Port > 65535 ||

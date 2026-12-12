@@ -47,7 +47,7 @@ func EndpointEnvelope(endpoint, layer map[string]any) (PacketEnvelope, error) {
 	}
 	layerBytes := 0
 	if layer != nil {
-		if layer["type"] != "shadowsocks" && layer["type"] != "routervpn-aes-xor" || layer["method"] != "2022-blake3-aes-256-gcm" || endpoint["detour"] != layer["tag"] {
+		if endpoint["detour"] != layer["tag"] {
 			return PacketEnvelope{}, bad
 		}
 		server, ok := layer["server"].(string)
@@ -56,6 +56,16 @@ func EndpointEnvelope(endpoint, layer map[string]any) (PacketEnvelope, error) {
 		}
 		carrier, err := netip.ParseAddr(server)
 		if err != nil || carrier.Zone() != "" || carrier.Is4In6() {
+			return PacketEnvelope{}, bad
+		}
+		if layer["type"] == "routervpn-direct-aes" {
+			n, err := CapturedDirectAESDatagramOverhead(layer)
+			if err != nil {
+				return PacketEnvelope{}, err
+			}
+			return Envelope(params, carrier.Is6(), n)
+		}
+		if layer["type"] != "shadowsocks" && layer["type"] != "routervpn-aes-xor" || layer["method"] != "2022-blake3-aes-256-gcm" {
 			return PacketEnvelope{}, bad
 		}
 		password, ok := layer["password"].(string)
@@ -82,4 +92,27 @@ func EndpointEnvelope(endpoint, layer map[string]any) (PacketEnvelope, error) {
 		ip = carrier
 	}
 	return Envelope(params, ip.Is6(), layerBytes)
+}
+
+// CapturedDirectAESDatagramOverhead bounds both directions. The pinned
+// DTLS 1.3 writer uses a five-byte unified header (no CID), an inner type
+// byte, zero extra padding and a 16-byte GCM tag. Only requests include the
+// two-byte selector. Envelope adds the physical IPv4/IPv6 and UDP headers.
+func CapturedDirectAESDatagramOverhead(layer map[string]any) (int, error) {
+	bad := errors.New("invalid direct AES datagram carrier")
+	seed, _ := layer["password"].(string)
+	port, err := packetCarrierPort(layer["server_port"])
+	host, _ := layer["server"].(string)
+	peer, parseErr := netip.ParseAddr(host)
+	if parseErr != nil || peer.Zone() != "" || peer.Is4In6() || !peer.IsGlobalUnicast() ||
+		layer["type"] != "routervpn-direct-aes" || layer["method"] != "aes-256-gcm" ||
+		err != nil || port < 1024 || len(seed) != 44 || len(layer) != 6 || layer["tag"] != "start-layer-aes" {
+		return 0, bad
+	}
+	key, err := base64.StdEncoding.Strict().DecodeString(seed)
+	defer clear(key)
+	if err != nil || len(key) != 32 || [32]byte(key) == [32]byte{} || base64.StdEncoding.EncodeToString(key) != seed {
+		return 0, bad
+	}
+	return 12 + 5 + 1 + 16 + 2, nil
 }

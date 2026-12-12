@@ -32,7 +32,12 @@ struct IOSProfileSettingsView: View {
     private let killValues = [("Off","off"),("On connect","on-connect"),("Always / strict","always")]
     private let ipv6Values = [("On — default","on"),("Auto","auto"),("Off","off")]
     private let baseValues = [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg")]
-    private let startLayerValues = [("Off — default","off"),("AES-256-GCM — authenticated Libbox modes","aes-256-gcm"),("AES-256-GCM + XOR whitening — native","aes-256-gcm+xor-whitening")]
+    private let startLayerValues = [
+        ("Off — default", "off"),
+        ("Shadowsocks 2022 AES-256-GCM", "aes-256-gcm"),
+        ("Shadowsocks 2022 AES-256-GCM + XOR whitening", "aes-256-gcm+xor-whitening"),
+        ("Direct AES-256-GCM", "direct-aes-256-gcm")
+    ]
     private let mtuValues = [("Auto — default","auto"),("Fixed / manual","manual"),("Runtime default","default")]
     private let startupValues = [("SMART AUTO — recommended","smart-auto"),("AUTO","auto"),("Last proven mode","last"),("Manual / stay disconnected","manual")]
     private var externalNode: Bool { selectedProfile()?.normalizedNodeKind == "external" }
@@ -100,7 +105,7 @@ struct IOSProfileSettingsView: View {
                             Text(item.0).tag(item.1)
                         }
                     }
-                    Text("AES uses Shadowsocks 2022 BLAKE3 AES-256-GCM. Compatible native WG/AWG, PQ, proxy, Xray and complete MAX paths preserve the selected Start Layer, including entry and exit layers in multihop. AES+XOR uses an owned native outbound in the same VPN interface. XOR adds obfuscation and always accompanies authenticated AES.")
+                    Text("Direct AES requires one paired Router with Multihop off. It protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening is available with the Shadowsocks option.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Transport requirements") {
@@ -294,6 +299,10 @@ struct IOSProfileSettingsView: View {
             return
         }
         guard selected.normalizedNodeKind == "router-vpn" else { status = "This node has no supported settings."; return }
+        if startLayer == "direct-aes-256-gcm" && (selected.external != nil || selected.multihopEnabled == true || bundle.nodeProofID.isEmpty) {
+            status = "Direct AES requires one paired Router with Multihop off."
+            return
+        }
         let manual = Int(manualMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         if mtuPolicy == "manual" && !(1280...9000).contains(manual) { status = "Fixed MTU must be 1280–9000."; return }
 

@@ -1,6 +1,7 @@
 FROM golang:1.26.3-alpine AS start-layer-build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+COPY internal/directaes ./internal/directaes
 COPY cmd/start-layer-relay ./cmd/start-layer-relay
 COPY internal/startwhitening ./internal/startwhitening
 COPY cmd/enrollment-supervisor ./cmd/enrollment-supervisor
@@ -11,16 +12,23 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/router-vpn-start-l
 FROM rust:1.97.1-bookworm AS overtls-upstream-build
 ARG OVERTLS_VERSION=0.3.18
 ENV CARGO_TARGET_DIR=/build-target
-RUN cargo install overtls --version "${OVERTLS_VERSION}" --locked --root /out \
- && /out/bin/overtls-bin --version >/dev/null
+# Verify the published source before compiling it. Its original lock pins
+# Tokio 1.54.0, which was yanked for a race in multithreaded Interval timers.
+COPY server/aux-proxies/patches/overtls-tokio-runtime.patch /patches/overtls-tokio-runtime.patch
+WORKDIR /src/overtls-production
+RUN curl -fsSL --retry 4 "https://static.crates.io/crates/overtls/overtls-${OVERTLS_VERSION}.crate" -o /tmp/overtls.crate \
+ && echo "eff87b0b843290b3dfbc436277a22d34359c5e66a857f907c8167bc86e102283  /tmp/overtls.crate" | sha256sum --check - \
+ && tar -xzf /tmp/overtls.crate --strip-components=1 \
+ && echo "9246126120f30dd6d26d5a551ff552cf97e9f114ed6f84e3d042251cdb1166f4  /patches/overtls-tokio-runtime.patch" | sha256sum --check - \
+ && git apply --check /patches/overtls-tokio-runtime.patch \
+ && git apply /patches/overtls-tokio-runtime.patch \
+ && echo "d890d1940d29d6b8650257324c508f682ca6cd0c54f753051eaa807090e87257  Cargo.lock" | sha256sum --check - \
+ && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 
 FROM overtls-upstream-build AS overtls-build
 COPY server/aux-proxies/overtls_udp_flows.rs /src/routervpn_udp.rs
 COPY server/aux-proxies/patches/overtls-preserve-selected-dns.patch /patches/overtls-preserve-selected-dns.patch
 RUN echo "95c0114f8bf45996d3e53c0f66ae623c46057d201d8f308f5f4c7ed15c4b3f58  /patches/overtls-preserve-selected-dns.patch" | sha256sum --check - \
- && printf 'eff87b0b843290b3dfbc436277a22d34359c5e66a857f907c8167bc86e102283  %s\n' "${CARGO_HOME}/registry/cache/"*/"overtls-${OVERTLS_VERSION}.crate" | sha256sum --check - \
- && mkdir -p /src \
- && cp -a "${CARGO_HOME}/registry/src/"*/"overtls-${OVERTLS_VERSION}" /src/overtls-production \
  && git -C /src/overtls-production apply --check /patches/overtls-preserve-selected-dns.patch \
  && git -C /src/overtls-production apply /patches/overtls-preserve-selected-dns.patch \
  && cp /src/routervpn_udp.rs /src/overtls-production/src/routervpn_udp.rs \

@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"router-vpn/internal/applexray"
+	"router-vpn/internal/common"
 	"router-vpn/internal/hopmeasure"
 	"router-vpn/internal/multihoprelay"
 	"router-vpn/internal/nativecomposite"
@@ -397,7 +398,7 @@ func (p *nodeEgressProjection) node(tag, payload string) error {
 			return nodePhysicalEgressError
 		}
 		sockets = append(sockets, PhysicalEgress{plan.ServerHost, int(plan.ServerPort), "tcp"})
-	case "shadowsocks", "routervpn-aes-xor", "hysteria2", "naive":
+	case "shadowsocks", "routervpn-aes-xor", common.DirectAESOutbound, "hysteria2", "naive":
 		network := payload
 		switch value["type"] {
 		case "hysteria2":

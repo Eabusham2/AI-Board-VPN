@@ -67,7 +67,8 @@ final class AndroidConnectionProfilePolicy {
         if(external)AndroidExternalProtection.validate(source);
         else choice(source,"kill_switch_policy","","off","on-connect","always");
         choice(source,"base_tunnel","","auto","wg","awg");
-        choice(source,"start_layer","","off","aes-256-gcm","aes-256-gcm+xor-whitening");
+        if (external) choice(source,"start_layer","","off","aes-256-gcm","aes-256-gcm+xor-whitening");
+        else choice(source,"start_layer","","off","aes-256-gcm","aes-256-gcm+xor-whitening","direct-aes-256-gcm");
         if(external&&!tor)choice(source,"mtu_policy","auto","fixed","manual");
         else choice(source,"mtu_policy","","auto","fixed","manual","default");
         String mtu=source.optString("mtu_policy","auto");

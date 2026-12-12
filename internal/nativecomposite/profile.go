@@ -179,7 +179,7 @@ func Compile(mode, profile, metadata, start string) (string, error) {
 				return "", invalid
 			}
 			udp = out
-		case out["type"] == "shadowsocks" || out["type"] == "routervpn-aes-xor":
+		case out["type"] == "shadowsocks" || out["type"] == "routervpn-aes-xor" || out["type"] == "routervpn-direct-aes":
 			if layer == "" || outer != nil {
 				return "", invalid
 			}
@@ -223,7 +223,7 @@ func Compile(mode, profile, metadata, start string) (string, error) {
 			return "", err
 		}
 		copied["tag"] = SourcePrefix + name
-		if name != "start" && layer != "" {
+		if wrapsLane(mode, layer, name) {
 			if copied["detour"] != outer["tag"] {
 				return "", invalid
 			}

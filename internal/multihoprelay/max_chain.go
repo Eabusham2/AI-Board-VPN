@@ -104,7 +104,9 @@ func ValidateMAXChain(base map[string]any, outputs []any, mode, node, layer stri
 	if layer == "off" {
 		layer = ""
 	}
-	extra := layer != ""
+	// Direct mode reuses the authenticated SS2022 AES-256-GCM middle
+	// required below for every complete MAX packet and PQ exchange.
+	extra := layer != "" && layer != "direct-aes-256-gcm"
 	if extra && !ValidLayerMode(layer) {
 		return bad
 	}

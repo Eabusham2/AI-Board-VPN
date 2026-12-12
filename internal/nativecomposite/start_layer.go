@@ -13,7 +13,8 @@ import (
 // authenticated legs, changing only same-node service addresses and owned
 // detours. The unwrapped transport and AES source remain caller-owned.
 func WithStartLayer(plan map[string]any, mode, node, layer, api string, outer map[string]any) (map[string]any, error) {
-	if ValidatePlan(plan, mode, node, "") != nil || layer == "" || !Layer(layer) {
+	// Operator-provisioned relays do not carry a device's direct listener.
+	if ValidatePlan(plan, mode, node, "") != nil || layer == "" || layer == DirectAESLayer || !Layer(layer) {
 		return nil, invalid
 	}
 	address, err := url.Parse(api)

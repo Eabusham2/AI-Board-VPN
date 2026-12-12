@@ -17,6 +17,32 @@ actual runtime/base/fallback after connection
 
 The estimate ranges are catalog guidance, not measured promises. **Readiness and exact reason are live runtime facts.** Setup Center separately labels server/source generation readiness so it never pretends a generated home-node profile proves that Windows, macOS, Linux, Android, or iOS has a compatible local dataplane. Unsupported platform graphs stay unavailable.
 
+## Choosing an AES layer
+
+For a paired board, choose **Direct AES-256-GCM** in Start Layer to protect the
+connection without adding a Shadowsocks proxy. Both the app and the board must
+support it. Older saved profiles keep their original settings.
+
+* **Off** leaves the selected transport's encryption in place.
+* **Direct AES-256-GCM** carries streams over mutually authenticated TLS and
+  packets over DTLS. WireGuard and AmneziaWG keep their normal inner encryption.
+  This adds a handshake and packet overhead, so compare speeds with the same
+  mode on the same route.
+* **Shadowsocks AES-256-GCM** and **Shadowsocks AES + XOR** retain the original
+  Shadowsocks 2022 transport. XOR adds obfuscation only.
+
+Direct AES reuses an existing authenticated AES-256-GCM path, including
+standalone Shadowsocks and the required Shadowsocks middle in complete MAX.
+For split transports the app checks TCP and UDP separately. In an ordered
+CUSTOM profile, the outermost unit determines which connection needs wrapping.
+External profiles and multihop do not accept this option.
+
+The board and app derive separate protocol keys from the paired device's
+existing 256-bit credential. Direct traffic uses the existing Start Layer
+port. The board authenticates the session before forwarding to a permitted
+local service. A failed handshake does not retry in plaintext or switch to
+Shadowsocks. The official WireGuard app cannot use this additional layer.
+
 ## Raw runtime catalog
 
 | # | Runtime profile | Main stack | Added ping | Traffic increase | Speed loss |

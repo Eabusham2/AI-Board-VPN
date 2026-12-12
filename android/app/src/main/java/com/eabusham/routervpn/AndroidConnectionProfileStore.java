@@ -51,7 +51,12 @@ final class AndroidConnectionProfileStore {
         private final String requirements;
         Record(String id,String name,String nodeKind,String nodeId,String mode,String startLayer,List<String>layers,String requirements){this.id=id;this.name=name;this.nodeKind=nodeKind;this.nodeId=nodeId;this.mode=mode;this.startLayer=startLayer;this.customLayers=layers;this.requirements=requirements;}
         String autoRequirementsSummary(){return "external".equals(nodeKind)?"AUTO n/a":"AUTO "+requirements;}
-        String startLayerSummary(){if("aes-256-gcm+xor-whitening".equals(startLayer))return "Start AES+XOR";if("aes-256-gcm".equals(startLayer))return "Start AES";return "Start Off";}
+        String startLayerSummary(){
+            if ("direct-aes-256-gcm".equals(startLayer)) return "Direct AES-256-GCM";
+            if ("aes-256-gcm+xor-whitening".equals(startLayer)) return "Shadowsocks AES + XOR";
+            if ("aes-256-gcm".equals(startLayer)) return "Shadowsocks AES-256-GCM";
+            return "Start Off";
+        }
         @Override public String toString(){return name+" • "+mode+" • "+("external".equals(nodeKind)?"Custom":"Router")+" • "+startLayerSummary()+" • "+autoRequirementsSummary();}
     }
 
@@ -847,6 +852,8 @@ final class AndroidConnectionProfileStore {
                     }
                 }
                 if (policy.has("start_layer")) normalizeStartLayer(policy.optString("start_layer", "off"));
+                if ("direct-aes-256-gcm".equals(policy.opt("start_layer")) && row.optBoolean("multihop_enabled", false))
+                    throw new IllegalArgumentException("Direct AES requires one paired Router with Multihop off.");
                 AndroidConnectionProfilePolicy.router(policy,POLICY_KEYS);
             }
             if(row.has("external_policy")){
@@ -929,7 +936,13 @@ final class AndroidConnectionProfileStore {
     private static String normalizeOrdinaryMode(String value){if(!java.util.Arrays.asList("wireguard","amneziawg","socks5","http-connect","https-connect","shadowsocks","hysteria2","openvpn").contains(value))throw new IllegalArgumentException("Unknown saved ordinary entry transport.");return value;}
     private static String normalizeExecution(String value){if(!java.util.Arrays.asList("local","server","auto").contains(value))throw new IllegalArgumentException("Invalid saved multihop execution.");return value;}
     private static String normalizeMultiMode(String value){value=value==null?"":value.trim().toLowerCase(Locale.ROOT);if(value.isEmpty())value="shadowsocks";if(!"wg".equals(value)&&!"awg2-fast".equals(value)&&!"awg2-strong".equals(value)&&!"wg-pq".equals(value)&&!"awg2-pq".equals(value)&&!"shadowsocks".equals(value)&&!"hysteria2".equals(value)&&!"naive-h2".equals(value)&&!"naive-h3".equals(value)&&!"ss-v2ray".equals(value)&&!"split".equals(value)&&!"max".equals(value)&&!"reality-vision".equals(value)&&!"reality-pq-vision".equals(value)&&!"reality-xhttp".equals(value)&&!java.util.Arrays.asList("max-tls-wg","max-tls-awg","max-quic-wg","max-quic-awg").contains(value))throw new IllegalArgumentException("Multihop exit transport must be a supported native packet, proxy or Xray mode.");return value;}
-    private static String normalizeStartLayer(String value){value=value==null?"":value.trim().toLowerCase(Locale.ROOT);if(value.isEmpty())value="off";if(!"off".equals(value)&&!"aes-256-gcm".equals(value)&&!"aes-256-gcm+xor-whitening".equals(value))throw new IllegalArgumentException("Start Layer must be Off, AES-256-GCM, or AES-256-GCM + XOR whitening.");return value;}
+    private static String normalizeStartLayer(String value){
+        value=value==null?"":value.trim().toLowerCase(Locale.ROOT);
+        if(value.isEmpty())value="off";
+        if(!java.util.Arrays.asList("off","aes-256-gcm","aes-256-gcm+xor-whitening","direct-aes-256-gcm").contains(value))
+            throw new IllegalArgumentException("Select Off, Direct AES-256-GCM or Shadowsocks AES with optional XOR whitening.");
+        return value;
+    }
     private static boolean allowedPolicyKey(String key){for(String allowed:POLICY_KEYS)if(allowed.equals(key))return true;return false;}
     private static String cleanName(String value){value=value==null?"":value.trim();if(value.isEmpty()||value.length()>64)throw new IllegalArgumentException("Connection profile name must be 1–64 characters.");for(int i=0;i<value.length();i++)if(Character.isISOControl(value.charAt(i)))throw new IllegalArgumentException("Connection profile name contains a control character.");return value;}
     private static String normalizeMode(String value){

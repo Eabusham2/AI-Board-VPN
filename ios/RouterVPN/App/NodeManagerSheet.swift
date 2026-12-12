@@ -316,8 +316,8 @@ private struct RouterVPNNodeMetadataEditor: View {
                     Section("Exit Start Layer") {
                         Picker("Encryption and whitening", selection: $exitStartLayer) {
                             Text("Off").tag("off")
-                            Text("AES-256-GCM").tag("aes-256-gcm")
-                            Text("AES-256-GCM + XOR whitening").tag("aes-256-gcm+xor-whitening")
+                            Text("Shadowsocks 2022 AES-256-GCM").tag("aes-256-gcm")
+                            Text("Shadowsocks 2022 AES-256-GCM + XOR whitening").tag("aes-256-gcm+xor-whitening")
                         }
                         if exitStartLayer != "off" {
                             TextField("Provisioned private service API URL", text: $exitLayerAPI).textInputAutocapitalization(.never).autocorrectionDisabled()

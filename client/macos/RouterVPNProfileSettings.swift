@@ -523,8 +523,8 @@ extension ProductWindowController {
                 }
                 let autoNote = NSTextField(wrappingLabelWithString: "These requirements are Off by default. When enabled, candidates are filtered before connection attempts; SMART simplification cannot drop below the requirement.")
                 autoNote.textColor = .secondaryLabelColor; autoNote.font = .systemFont(ofSize: 11); form.addArrangedSubview(autoNote)
-                let startLayer = popup("Start layer", values: [("Off — default","off"),("AES-256-GCM — authenticated","aes-256-gcm"),("AES-256-GCM + XOR whitening","aes-256-gcm+xor-whitening")], selected: settings.startLayer)
-                let startLayerNote = NSTextField(wrappingLabelWithString: "AES uses vetted Shadowsocks 2022 AES-256-GCM. XOR only whitens already-authenticated ciphertext and is never counted as encryption. Unsupported graphs fail closed.")
+                let startLayer = popup("Start layer", values: [("Off — default","off"),("Direct AES-256-GCM","direct-aes-256-gcm"),("Shadowsocks AES-256-GCM","aes-256-gcm"),("Shadowsocks AES + XOR","aes-256-gcm+xor-whitening")], selected: settings.startLayer)
+                let startLayerNote = NSTextField(wrappingLabelWithString: "Direct AES adds AES-256-GCM between this app and a compatible board. Modes already using AES-256-GCM keep that encryption. Choose Shadowsocks for the original wrapper. XOR adds obfuscation only.")
                 startLayerNote.textColor = .secondaryLabelColor; startLayerNote.font = .systemFont(ofSize: 11); form.addArrangedSubview(startLayerNote)
                 let mtu = popup("MTU", values: [("Auto — default","auto"),("Fixed / manual","manual"),("Runtime default","default")], selected: settings.mtuPolicy)
                 let mtuRow = NSStackView(); mtuRow.orientation = .horizontal; mtuRow.spacing = 8; mtuRow.addArrangedSubview(NSTextField(labelWithString: capturedDevice != nil ? "Fixed MTU 1280–9000" : "Fixed MTU 576–9000"))

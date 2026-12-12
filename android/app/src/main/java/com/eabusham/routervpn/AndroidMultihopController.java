@@ -265,7 +265,7 @@ final class AndroidMultihopController {
         boolean maxStaged = false;
         try {
         boolean compositeEntry = AndroidNativeCompositeProfile.isMode(entryMode), compositeExit = AndroidNativeCompositeProfile.isMode(exitMode);
-        String entryLayerMode = AndroidStartLayer.selectedMode(entry), exitLayerMode = AndroidStartLayer.selectedMode(exit);
+        String entryLayerMode = AndroidStartLayer.selectedHopMode(entry), exitLayerMode = AndroidStartLayer.selectedHopMode(exit);
         // MAX's complete compiler already owns its optional outermost AES leg.
         // Ordinary hops retain their independently captured layer assets.
         String entryStartLayer = maxEntry || compositeEntry ? "" : AndroidMultihopStartLayer.capture(entry);

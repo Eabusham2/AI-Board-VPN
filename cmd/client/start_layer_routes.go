@@ -13,6 +13,7 @@ type startLayerModeCapability struct {
 	ID                      string `json:"id"`
 	Name                    string `json:"name"`
 	AuthenticatedEncryption bool   `json:"authenticated_encryption"`
+	Transport               string `json:"transport,omitempty"`
 	XORWhitening            bool   `json:"xor_whitening"`
 	XORRole                 string `json:"xor_role,omitempty"`
 	Description             string `json:"description"`
@@ -185,6 +186,14 @@ func (a *app) startLayerCapabilities(w http.ResponseWriter, r *http.Request) {
 			AuthenticatedEncryption: true, XORWhitening: true, XORRole: "obfuscation-only",
 			Description: "The authenticated AES-256-GCM layer remains the security boundary; XOR only whitens the already-encrypted byte stream and is never counted as encryption.",
 		},
+	}
+	if selectedNodeSupported && selected.NodeKind != "external" {
+		modes = append(modes, startLayerModeCapability{
+			ID: common.StartLayerDirectAES256GCM, Name: "Direct AES-256-GCM",
+			Transport:               common.DirectAESOutbound,
+			AuthenticatedEncryption: true,
+			Description:             "Use authenticated TLS or DTLS to reach the paired node. Lanes already protected by SS2022 AES-256-GCM keep that protection without an additional wrapper.",
+		})
 	}
 
 	w.Header().Set("content-type", "application/json")

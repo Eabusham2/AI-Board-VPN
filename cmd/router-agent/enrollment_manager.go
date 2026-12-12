@@ -46,22 +46,23 @@ type enrollmentCompiled struct {
 }
 
 type enrollmentRecord struct {
-	Access              enrollment.AccessDevice `json:"access"`
-	Name                string                  `json:"name"`
-	State               string                  `json:"state"`
-	CreatedAt           string                  `json:"created_at"`
-	BundleSHA256        string                  `json:"bundle_sha256"`
-	CompiledSHA256      string                  `json:"compiled_sha256"`
-	Retired             bool                    `json:"retired,omitempty"`
-	RetirementSHA256    string                  `json:"retirement_sha256,omitempty"`
-	NativeRevisions     map[string]uint64       `json:"native_revisions,omitempty"`
-	TLSRefreshSHA256    string                  `json:"tls_refresh_sha256,omitempty"`
-	TLSRefreshRevisions map[string]uint64       `json:"tls_refresh_revisions,omitempty"`
-	NativeRefreshKind   string                  `json:"native_refresh_kind,omitempty"`
-	NaiveWrappedPort    int                     `json:"naive_wrapped_port,omitempty"`
-	WrappedQUICApplied  bool                    `json:"wrapped_quic_applied,omitempty"`
-	TLSError            string                  `json:"tls_error,omitempty"`
-	Error               string                  `json:"error,omitempty"`
+	Access               enrollment.AccessDevice `json:"access"`
+	Name                 string                  `json:"name"`
+	State                string                  `json:"state"`
+	CreatedAt            string                  `json:"created_at"`
+	BundleSHA256         string                  `json:"bundle_sha256"`
+	CompiledSHA256       string                  `json:"compiled_sha256"`
+	Retired              bool                    `json:"retired,omitempty"`
+	RetirementSHA256     string                  `json:"retirement_sha256,omitempty"`
+	NativeRevisions      map[string]uint64       `json:"native_revisions,omitempty"`
+	DirectAESGrantSHA256 string                  `json:"direct_aes_grant_sha256,omitempty"`
+	TLSRefreshSHA256     string                  `json:"tls_refresh_sha256,omitempty"`
+	TLSRefreshRevisions  map[string]uint64       `json:"tls_refresh_revisions,omitempty"`
+	NativeRefreshKind    string                  `json:"native_refresh_kind,omitempty"`
+	NaiveWrappedPort     int                     `json:"naive_wrapped_port,omitempty"`
+	WrappedQUICApplied   bool                    `json:"wrapped_quic_applied,omitempty"`
+	TLSError             string                  `json:"tls_error,omitempty"`
+	Error                string                  `json:"error,omitempty"`
 }
 
 type enrollmentRegistry struct {
@@ -540,6 +541,7 @@ func (m *enrollmentManager) persist() error {
 		}
 		return a.Bind < b.Bind
 	})
+	granted := make(map[[32]byte]bool)
 	for index := range m.registry.Devices {
 		if m.registry.Devices[index].Retired {
 			m.registry.Devices[index].Access.SourceSHA256 = enrollment.DigestAccessDevice(m.registry.Devices[index].Access)
@@ -548,6 +550,9 @@ func (m *enrollmentManager) persist() error {
 		}
 		compiled, err := m.compiled(m.registry.Devices[index].Access.ID)
 		if err != nil {
+			return err
+		}
+		if err := m.recordDirectAESGrant(&m.registry.Devices[index], &compiled, granted); err != nil {
 			return err
 		}
 		for peerIndex, peer := range compiled.Peers {
@@ -579,14 +584,14 @@ func (m *enrollmentManager) persist() error {
 
 func (m *enrollmentManager) projectDesired() error {
 	type identity struct {
-		ID, Name, CompiledSHA string
-		Revision              uint64
-		Enabled               bool
+		ID, Name, CompiledSHA, DirectAESGrant string
+		Revision                              uint64
+		Enabled                               bool
 	}
 	identities := []identity{}
 	for _, record := range m.registry.Devices {
 		gate, _ := m.gated.Load(record.Access.ID)
-		identities = append(identities, identity{record.Access.ID, record.Name, record.CompiledSHA256, record.Access.Revision, record.Access.Enabled && gate == record.Access.SourceSHA256})
+		identities = append(identities, identity{record.Access.ID, record.Name, record.CompiledSHA256, record.DirectAESGrantSHA256, record.Access.Revision, record.Access.Enabled && gate == record.Access.SourceSHA256})
 	}
 	body, _ := json.Marshal(identities)
 	sum := sha256.Sum256(body)
@@ -603,6 +608,9 @@ func (m *enrollmentManager) projectDesired() error {
 		enabled := record.Access.Enabled && gate == record.Access.SourceSHA256
 		compiled, err := m.compiled(record.Access.ID)
 		if err != nil {
+			return err
+		}
+		if err := m.projectDirectAESGrant(record, &compiled); err != nil {
 			return err
 		}
 		for _, family := range enrollmentFamilies {
@@ -761,6 +769,9 @@ func (m *enrollmentManager) reconcileFamilies(ctx context.Context, record *enrol
 		compiled, err = m.compiledFor(*record)
 	}
 	if err != nil {
+		return err
+	}
+	if err := m.projectDirectAESGrant(*record, &compiled); err != nil {
 		return err
 	}
 	var failures []error

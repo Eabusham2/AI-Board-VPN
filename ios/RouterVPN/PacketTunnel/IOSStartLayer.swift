@@ -8,6 +8,8 @@ enum IOSStartLayer {
     static let off = "off"
     static let aes = "aes-256-gcm"
     static let aesXOR = "aes-256-gcm+xor-whitening"
+    static let directAES = "direct-aes-256-gcm"
+    static let directType = "routervpn-direct-aes"
     static let aesMethod = "2022-blake3-aes-256-gcm"
     static let aesTag = "start-layer-aes"
     static let nativeWhiteningType = "routervpn-aes-xor"
@@ -19,7 +21,15 @@ enum IOSStartLayer {
     static func selectedMode(profile: [String: Any]) throws -> String {
         if let raw = profile["start_layer"] {
             guard let text = raw as? String else { throw error("Start Layer policy must be a string.") }
-            return try normalize(text)
+            let mode = try normalize(text)
+            if mode == directAES {
+                guard (profile["node_kind"] as? String ?? "router-vpn") == "router-vpn",
+                      profile["external"] == nil, profile["multihop_enabled"] as? Bool != true else {
+                    throw error("Direct AES requires one paired Router with Multihop off.")
+                }
+                _ = try IOSRouterStartLayerPort.captured(profile)
+            }
+            return mode
         }
         return off
     }
@@ -98,7 +108,8 @@ enum IOSStartLayer {
         guard supportedRawModes.contains(rawMode) else {
             throw error("\(rawMode) has no proved iOS Start Layer composition path.")
         }
-        guard start == aes || start == aesXOR else { throw error("Unsupported iOS Start Layer \(start).") }
+        let direct = start == directAES
+        guard start == aes || start == aesXOR || direct else { throw error("Unsupported iOS Start Layer \(start).") }
         // XOR is obfuscation only; the native outbound always uses authenticated
         // Shadowsocks 2022 AES. No local listener, second VPN, or helper process.
         let whitening = start == aesXOR
@@ -179,6 +190,15 @@ enum IOSStartLayer {
                   (!["wg", "awg2-fast", "awg2-strong", "wg-pq", "awg2-pq"].contains(rawMode) || graph["endpoints"] is [[String: Any]]), graph["outbounds"] is [[String: Any]] else {
                 throw error("The native Start Layer compiler returned an invalid or oversized graph.")
             }
+            if direct {
+                let port = try IOSRouterStartLayerPort.captured(selectedProfile) ?? whiteningPort
+                let layers = (graph["outbounds"] as? [[String: Any]] ?? []).filter { $0["tag"] as? String == aesTag }
+                guard layers.count == 1, let layer = layers.first, layer.count == 6,
+                      layer["type"] as? String == directType, layer["method"] as? String == aes,
+                      layer["server_port"] as? Int == port else {
+                    throw error("The native compiler lost the selected Direct AES layer.")
+                }
+            }
             var result = files
             result["sing-box.json"] = Data(composed.utf8)
             return result
@@ -191,9 +211,19 @@ enum IOSStartLayer {
         }
 
         try requireUniqueTags(outbounds)
+        if direct {
+            guard (target["route"] as? [String: Any])?["final"] as? String == "proxy",
+                  !outbounds.contains(where: { $0["tag"] as? String == aesTag }) else {
+                throw error("Direct AES requires a single captured proxy route.")
+            }
+        }
         if rawMode == "shadowsocks" {
             let index = try exactlyOneIndex(type: "shadowsocks", in: outbounds, label: "selected Shadowsocks mode")
             try requireAESOutbound(outbounds[index])
+            if direct {
+                try requirePairedAES(outbounds[index], profile: selectedProfile, reuse: true)
+                return files
+            }
             guard whitening else { return files }
             outbounds[index] = try nativeWhitening(outbounds[index], port: try IOSRouterStartLayerPort.captured(selectedProfile) ?? whiteningPort)
             target["outbounds"] = outbounds
@@ -217,7 +247,15 @@ enum IOSStartLayer {
         let aesIndex = try exactlyOneIndex(type: "shadowsocks", in: sourceOutbounds, label: "generated Shadowsocks profile")
         var aesOutbound = sourceOutbounds[aesIndex]
         try requireAESOutbound(aesOutbound)
-        if whitening { aesOutbound = try nativeWhitening(aesOutbound, port: try IOSRouterStartLayerPort.captured(selectedProfile) ?? whiteningPort) }
+        if direct {
+            guard sourceData.base64EncodedString() == encoded else { throw error("Noncanonical Direct AES source.") }
+            try requirePairedAES(aesOutbound, profile: selectedProfile, reuse: false)
+            aesOutbound["type"] = directType
+            aesOutbound["method"] = aes
+            aesOutbound["server_port"] = try IOSRouterStartLayerPort.captured(selectedProfile) ?? whiteningPort
+        } else if whitening {
+            aesOutbound = try nativeWhitening(aesOutbound, port: try IOSRouterStartLayerPort.captured(selectedProfile) ?? whiteningPort)
+        }
         aesOutbound["tag"] = aesTag
 
         let proxyIndexes = outbounds.indices.filter { (outbounds[$0]["tag"] as? String ?? "") == "proxy" }
@@ -229,9 +267,20 @@ enum IOSStartLayer {
             throw error("\(rawMode) proxy outbound already owns a detour; Start Layer will not overwrite it.")
         }
 
-        // The inner service is on the same AI-Board-VPN node. The authenticated
-        // Shadowsocks-2022 outbound reaches that node first, then the node dials
-        // this loopback destination after decrypting the outer Start Layer.
+        if direct {
+            let inner = outbounds[proxyIndex]
+            guard let server = aesOutbound["server"] as? String, inner["server"] as? String == server,
+                  inner["type"] as? String == (rawMode == "hysteria2" ? "hysteria2" : "naive"),
+                  inner["detour"] == nil, var tls = inner["tls"] as? [String: Any],
+                  let enabled = tls["enabled"] as? NSNumber, CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled.boolValue,
+                  tls["server_name"] == nil || tls["server_name"] is String else {
+                throw error("Direct AES must retain the paired endpoint and its TLS identity.")
+            }
+            if (tls["server_name"] as? String ?? "").isEmpty { tls["server_name"] = server }
+            outbounds[proxyIndex]["tls"] = tls
+        }
+        // Only the inner dial address changes. The paired node reaches the
+        // original service port after authenticating the outer layer.
         outbounds[proxyIndex]["server"] = "127.0.0.1"
         outbounds[proxyIndex]["detour"] = aesTag
         outbounds.append(aesOutbound)
@@ -303,10 +352,28 @@ enum IOSStartLayer {
         }
     }
 
+    private static func requirePairedAES(_ source: [String: Any], profile: [String: Any], reuse: Bool) throws {
+        guard source["type"] as? String == "shadowsocks", source["method"] as? String == aesMethod,
+              source["tag"] as? String == "proxy", source["detour"] == nil, source["plugin"] == nil,
+              let endpoint = profile["endpoint"] as? String, source["server"] as? String == endpoint,
+              let secret = source["password"] as? String,
+              reuse || Set(source.keys) == ["type", "tag", "server", "server_port", "method", "password"] else {
+            throw error("Direct AES requires the original paired AES-256-GCM source.")
+        }
+        let keys = secret.components(separatedBy: ":")
+        guard reuse || keys.count == 1 else { throw error("Direct AES requires one device seed.") }
+        for key in keys {
+            guard key.utf8.count == 44, var bytes = Data(base64Encoded: key), bytes.count == 32,
+                  bytes.base64EncodedString() == key else { throw error("Invalid paired AES key encoding.") }
+            bytes.resetBytes(in: 0..<bytes.count)
+        }
+    }
+
     private static func normalize(_ value: String) throws -> String {
         let raw = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-").replacingOccurrences(of: " ", with: "")
         switch raw {
         case "", "off", "none", "disabled": return off
+        case directAES: return directAES
         case "aes", "aes256", "aes-256", "aes-gcm", "aes256-gcm", aes: return aes
         case "aes+xor", "xor+aes", "aes-256-gcm+xor", "xor+aes-256-gcm", aesXOR: return aesXOR
         case "xor", "xor-only", "xor-whitening":

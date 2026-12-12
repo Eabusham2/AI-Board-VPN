@@ -99,6 +99,7 @@ enum IOSRuntimeSelector {
     private static let startLayerRawModes: Set<String> = ["wg", "awg2-fast", "awg2-strong", "wg-pq", "awg2-pq", "shadowsocks", "ss-v2ray", "hysteria2", "naive-h2", "naive-h3", "reality-vision", "reality-pq-vision", "reality-xhttp", "split", "max", "max-tls-wg", "max-tls-awg", "max-quic-wg", "max-quic-awg"]
     private static let startLayerAES = "aes-256-gcm"
     private static let startLayerAESXOR = "aes-256-gcm+xor-whitening"
+    private static let startLayerDirectAES = "direct-aes-256-gcm"
 
     static func runnableModes(in bundle: ClientBundle) -> [LogicalMode] {
         bundle.logicalModes.filter { mode in (try? select(bundle: bundle, logicalModeID: mode.id)) != nil }
@@ -300,9 +301,7 @@ enum IOSRuntimeSelector {
     private static func validateStartLayer(bundle: ClientBundle, rawProfileID: String) throws {
         let start = try normalizedStartLayer(in: bundle)
         if start == "off" { return }
-        // Both choices are compiled by PacketTunnel; AES+XOR uses the pinned
-        // routervpn-aes-xor outbound, never an unowned local helper.
-        guard start == startLayerAES || start == startLayerAESXOR else {
+        guard start == startLayerAES || start == startLayerAESXOR || start == startLayerDirectAES else {
             throw IOSRuntimeSelectionError.unsupportedMode("Unsupported iOS Start Layer \(start).")
         }
         let raw = rawProfileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -318,6 +317,12 @@ enum IOSRuntimeSelector {
         let raw = (profile.startLayer ?? "off").trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-").replacingOccurrences(of: " ", with: "")
         switch raw {
         case "", "off", "none", "disabled": return "off"
+        case startLayerDirectAES:
+            guard profile.normalizedNodeKind == "router-vpn", profile.external == nil,
+                  profile.multihopEnabled != true, !bundle.nodeProofID.isEmpty else {
+                throw IOSRuntimeSelectionError.unsupportedMode("Direct AES requires one paired Router with Multihop off.")
+            }
+            return startLayerDirectAES
         case "aes", "aes256", "aes-256", "aes-gcm", "aes256-gcm", startLayerAES: return startLayerAES
         case "aes+xor", "xor+aes", "aes-256-gcm+xor", "xor+aes-256-gcm", startLayerAESXOR: return startLayerAESXOR
         case "xor", "xor-only", "xor-whitening":

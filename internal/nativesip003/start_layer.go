@@ -11,8 +11,8 @@ import (
 
 const StartLayerTag = "start-layer-aes"
 
-// ComposeStartLayer encloses BOTH authenticated SIP003 legs in the selected
-// home node's AES transport. It preserves the TCP plugin's TLS/SNI/path, the
+// ComposeStartLayer protects both SIP003 legs. Direct mode reuses the TCP
+// lane's native SS2022 AES. It preserves the TCP plugin's TLS/SNI/path, the
 // Hysteria2 authentication/obfuscation, and DNS's existing protocol-aware leg.
 // There is one TUN and no helper listener or independent VPN. Unknown input
 // policy is rejected rather than removed to make a graph appear supported.
@@ -21,16 +21,17 @@ func ComposeStartLayer(wrapper, helper, aes, metadata []byte) ([]byte, error) {
 	if err != nil || !keys(policy, "mode", "raw_mode", "node_kind", "router_api", "start_layer_port") || (len(policy) != 4 && len(policy) != 5) || policy["raw_mode"] != Mode || policy["node_kind"] != "router-vpn" {
 		return nil, invalid
 	}
-	xorPort := 8389
+	startPort := 8389
 	if value, exists := policy["start_layer_port"]; exists {
 		var err error
-		xorPort, err = port(value)
-		if err != nil || xorPort < 1024 {
+		startPort, err = port(value)
+		if err != nil || startPort < 1024 {
 			return nil, invalid
 		}
 	}
 	mode := text(policy["mode"])
-	if mode != "aes-256-gcm" && mode != "aes-256-gcm+xor-whitening" {
+	direct := mode == "direct-aes-256-gcm"
+	if mode != "aes-256-gcm" && mode != "aes-256-gcm+xor-whitening" && !direct {
 		return nil, errors.New("SIP003 Start Layer requires authenticated AES; standalone XOR is not encryption")
 	}
 	api, err := url.Parse(text(policy["router_api"]))
@@ -85,12 +86,18 @@ func ComposeStartLayer(wrapper, helper, aes, metadata []byte) ([]byte, error) {
 		return nil, err
 	}
 	password := text(outer["password"])
+	if direct && (outer["tag"] != "proxy" || strings.Contains(password, ":")) {
+		return nil, invalid
+	}
 	if len(password) == 0 || len(password) > 4096 {
 		return nil, invalid
 	}
 	for _, part := range strings.Split(password, ":") {
 		key, e := base64.StdEncoding.Strict().DecodeString(part)
-		if e != nil || len(key) != 32 || base64.StdEncoding.EncodeToString(key) != part {
+		valid := e == nil && len(key) == 32 && base64.StdEncoding.EncodeToString(key) == part &&
+			(!direct || [32]byte(key) != [32]byte{})
+		clear(key)
+		if !valid {
 			return nil, invalid
 		}
 	}
@@ -111,8 +118,12 @@ func ComposeStartLayer(wrapper, helper, aes, metadata []byte) ([]byte, error) {
 			if _, exists := out["detour"]; exists {
 				return nil, errors.New("Start Layer cannot overwrite an existing transport owner")
 			}
-			out["server"] = service.String()
-			out["detour"] = StartLayerTag
+			// Compile already bound the TCP lane to SS2022 AES-256-GCM
+			// over its original TLS/WebSocket service. Only HY2 needs DTLS.
+			if !direct || out["type"] != "shadowsocks" {
+				out["server"] = service.String()
+				out["detour"] = StartLayerTag
+			}
 			protected++
 		}
 	}
@@ -122,7 +133,9 @@ func ComposeStartLayer(wrapper, helper, aes, metadata []byte) ([]byte, error) {
 	outer["tag"] = StartLayerTag
 	if mode == "aes-256-gcm+xor-whitening" {
 		outer["type"] = "routervpn-aes-xor"
-		outer["server_port"] = xorPort
+		outer["server_port"] = startPort
+	} else if direct {
+		outer["type"], outer["method"], outer["server_port"] = "routervpn-direct-aes", "aes-256-gcm", startPort
 	}
 	graph["outbounds"] = append(outbounds, outer)
 	result, err := json.Marshal(graph)

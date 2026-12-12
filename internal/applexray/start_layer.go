@@ -23,16 +23,16 @@ func ComposeStartLayer(mode string, wrapper, xray, aes, metadata []byte) ([]byte
 	if e != nil || keys(policy, "mode", "raw_mode", "node_kind", "router_api", "start_layer_port") != nil || (len(policy) != 4 && len(policy) != 5) || policy["raw_mode"] != mode || policy["node_kind"] != "router-vpn" {
 		return nil, bad
 	}
-	xorPort := 8389
+	startPort := 8389
 	if value, exists := policy["start_layer_port"]; exists {
 		var err error
-		xorPort, err = port(value)
-		if err != nil || xorPort < 1024 {
+		startPort, err = port(value)
+		if err != nil || startPort < 1024 {
 			return nil, bad
 		}
 	}
 	layer := text(policy["mode"])
-	if layer != "aes-256-gcm" && layer != "aes-256-gcm+xor-whitening" {
+	if layer != "aes-256-gcm" && layer != "aes-256-gcm+xor-whitening" && layer != "direct-aes-256-gcm" {
 		return nil, bad
 	}
 	api, e := url.Parse(text(policy["router_api"]))
@@ -91,12 +91,18 @@ func ComposeStartLayer(mode string, wrapper, xray, aes, metadata []byte) ([]byte
 		return nil, bad
 	}
 	password := text(outer["password"])
+	if layer == "direct-aes-256-gcm" && (outer["tag"] != "proxy" || strings.Contains(password, ":")) {
+		return nil, bad
+	}
 	if password == "" || len(password) > 4096 {
 		return nil, bad
 	}
 	for _, part := range strings.Split(password, ":") {
 		raw, err := base64.StdEncoding.Strict().DecodeString(part)
-		if err != nil || len(raw) != 32 || base64.StdEncoding.EncodeToString(raw) != part {
+		valid := err == nil && len(raw) == 32 && base64.StdEncoding.EncodeToString(raw) == part &&
+			(layer != "direct-aes-256-gcm" || [32]byte(raw) != [32]byte{})
+		clear(raw)
+		if !valid {
 			return nil, bad
 		}
 	}
@@ -150,7 +156,9 @@ func ComposeStartLayer(mode string, wrapper, xray, aes, metadata []byte) ([]byte
 	outer["tag"] = StartLayerTag
 	if layer == "aes-256-gcm+xor-whitening" {
 		outer["type"] = "routervpn-aes-xor"
-		outer["server_port"] = xorPort
+		outer["server_port"] = startPort
+	} else if layer == "direct-aes-256-gcm" {
+		outer["type"], outer["method"], outer["server_port"] = "routervpn-direct-aes", "aes-256-gcm", startPort
 	}
 	graph["outbounds"] = append(outbounds, outer)
 	result, e := json.Marshal(graph)

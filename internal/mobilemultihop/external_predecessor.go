@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"router-vpn/internal/applexray"
+	"router-vpn/internal/common"
 	"router-vpn/internal/mobileperf"
 	"router-vpn/internal/multihoprelay"
 	"router-vpn/internal/nativecomposite"
@@ -220,6 +221,12 @@ func (p *externalPredecessor) validateNode(node map[string]any, family string, p
 		return validateProxyEntry(copy, kind)
 	case "hysteria2":
 		return validateProxyEntry(copy, kind)
+	case common.DirectAESOutbound:
+		// This transport is only the lower of a paired service. It may
+		// never itself become a user-selected exit or another node's proxy.
+		if !validDirectLower(node, profile) {
+			return bad
+		}
 	case "routervpn-aes-xor":
 		copy["type"] = "shadowsocks"
 		if copy["method"] != NativeStartLayerMethod {
@@ -264,6 +271,14 @@ func (p *externalPredecessor) validateFamily(profile map[string]any) error {
 	}
 	if layer == "off" {
 		layer = ""
+	}
+	if layer == common.StartLayerDirectAES256GCM {
+		if err := p.validateDirectFamily(profile); err != nil {
+			return err
+		}
+		if p.nodes[MAXOuterTag] == nil && p.nodes[MAXShadowsocksTag] == nil {
+			return nil
+		}
 	}
 	if !nativecomposite.Layer(layer) {
 		return externalPredecessorError

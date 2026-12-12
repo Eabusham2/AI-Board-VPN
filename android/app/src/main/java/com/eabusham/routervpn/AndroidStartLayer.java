@@ -15,14 +15,15 @@ import java.util.Set;
 
 /**
  * Composes the optional authenticated AI-Board-VPN Start Layer into Android's
- * native Libbox raw-mode graph. Security is real Shadowsocks 2022 AES-256-GCM.
- * Optional XOR only whitens the already-authenticated ciphertext through the
- * VpnService-owned protected local relay; it is never counted as encryption.
+ * native Libbox raw-mode graph. Direct AES uses the device credential as a seed.
+ * The two existing Shadowsocks modes retain their original wire formats.
  */
 final class AndroidStartLayer {
     static final String OFF = "off";
     static final String AES = "aes-256-gcm";
     static final String AES_XOR = "aes-256-gcm+xor-whitening";
+    static final String DIRECT_AES = "direct-aes-256-gcm";
+    private static final String DIRECT_TYPE = "routervpn-direct-aes";
     static final String AES_METHOD = "2022-blake3-aes-256-gcm";
     static final String AES_TAG = "start-layer-aes";
     private static final String WHITENING_LABEL = "router-vpn-xor-whitening-v1\u0000";
@@ -49,7 +50,21 @@ final class AndroidStartLayer {
         JSONObject profile = selectedRouterProfile(bundle);
         Object raw = profile.opt("start_layer");
         if (raw != null && !(raw instanceof String)) throw new IllegalStateException("Start Layer policy must be a string.");
-        return normalize(raw == null ? OFF : (String) raw);
+        String mode = normalize(raw == null ? OFF : (String) raw);
+        if (DIRECT_AES.equals(mode)) {
+            if (profile.has("external") || profile.optBoolean("multihop_enabled", false)
+                    || !AndroidNodeStore.stableNodeIdentity(bundle).matches("[0-9a-f]{64}")) {
+                throw new IllegalStateException("Direct AES requires one paired Router node with Multihop off.");
+            }
+            capturedPort(profile);
+        }
+        return mode;
+    }
+
+    static String selectedHopMode(JSONObject bundle) throws Exception {
+        String mode = selectedMode(bundle);
+        if (DIRECT_AES.equals(mode)) throw new IllegalArgumentException("Direct AES requires a single paired Router.");
+        return mode;
     }
 
     static int capturedPort(JSONObject profile) throws Exception {
@@ -110,7 +125,8 @@ final class AndroidStartLayer {
         if (!SUPPORTED.contains(mode)) {
             throw new IllegalStateException(mode + " does not have a proved Android Start Layer composition path.");
         }
-        if (!AES.equals(start) && !AES_XOR.equals(start)) throw new IllegalStateException("Unsupported Android Start Layer: " + start);
+        boolean direct = DIRECT_AES.equals(start);
+        if (!AES.equals(start) && !AES_XOR.equals(start) && !direct) throw new IllegalStateException("Unsupported Android Start Layer: " + start);
         boolean xor = AES_XOR.equals(start);
         if ("wg".equals(mode) || "awg2-fast".equals(mode) || "awg2-strong".equals(mode) || "wg-pq".equals(mode) || "awg2-pq".equals(mode) || "ss-v2ray".equals(mode) || nativeXray(mode)) {
             JSONObject profile = selectedRouterProfile(bundle);
@@ -151,6 +167,13 @@ final class AndroidStartLayer {
             JSONObject verified = new JSONObject(composed);
             JSONArray endpoints = ("ss-v2ray".equals(mode) || nativeXray(mode)) ? null : verified.getJSONArray("endpoints");
             JSONArray routes = verified.getJSONArray("outbounds");
+            if (direct) {
+                JSONObject lower = exactlyOneTag(routes, AES_TAG, mode);
+                if (!DIRECT_TYPE.equals(lower.opt("type")) || !AES.equals(lower.opt("method"))
+                        || lower.length() != 6 || lower.getInt("server_port") != capturedPort(profile)) {
+                    throw new IllegalStateException("Native compiler lost the selected Direct AES layer.");
+                }
+            }
             // Publish only after the shared compiler validates the complete graph.
             // DNS, routing, MTU, authentication and the original bundle stay owned.
             if (endpoints != null) targetConfig.put("endpoints", endpoints);
@@ -160,9 +183,26 @@ final class AndroidStartLayer {
 
         JSONArray outbounds = targetConfig.optJSONArray("outbounds");
         if (outbounds == null) throw new IllegalStateException(mode + " has no Libbox outbounds.");
+        JSONObject paired = selectedRouterProfile(bundle);
+        if (direct) {
+            if (!"proxy".equals(targetConfig.getJSONObject("route").opt("final"))) {
+                throw new IllegalStateException("Direct AES requires the captured proxy route.");
+            }
+            Set<String> tags = new HashSet<>();
+            for (int i = 0; i < outbounds.length(); i++) {
+                String tag = outbounds.getJSONObject(i).getString("tag");
+                if (tag.isEmpty() || AES_TAG.equals(tag) || !tags.add(tag)) {
+                    throw new IllegalStateException("Direct AES needs unique outbound ownership.");
+                }
+            }
+        }
         if ("shadowsocks".equals(mode)) {
             JSONObject ss = exactlyOneType(outbounds, "shadowsocks", "selected Shadowsocks mode");
             requireAESOutbound(ss);
+            if (direct) {
+                requirePairedAES(ss, paired, true);
+                return null; // This transport already authenticates both lanes.
+            }
             if (!xor) return null;
             RelayPlan plan = relayPlan(ss,capturedPort(selectedRouterProfile(bundle)));
             ss.put("server", "127.0.0.1");
@@ -173,19 +213,23 @@ final class AndroidStartLayer {
         JSONObject profiles = bundle.optJSONObject("profiles");
         JSONObject ssProfile = profiles == null ? null : profiles.optJSONObject("shadowsocks");
         if (ssProfile == null) throw new IllegalStateException("Generated Shadowsocks 2022 profile is missing for Android Start Layer.");
-        String encoded = ssProfile.optString("sing-box.json", "").trim();
-        if (encoded.isEmpty()) throw new IllegalStateException("Generated Shadowsocks 2022 config is missing for Android Start Layer.");
-        byte[] raw;
-        try { raw = Base64.decode(encoded, Base64.DEFAULT); }
-        catch (IllegalArgumentException invalid) { throw new IllegalStateException("Generated Shadowsocks 2022 config is not valid base64.", invalid); }
-        if (raw.length == 0 || raw.length > 4 * 1024 * 1024) throw new IllegalStateException("Generated Shadowsocks 2022 config size is invalid.");
-        JSONObject ssDoc = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+        JSONObject ssDoc;
+        if (direct) {
+            ssDoc = new JSONObject(exactNativeAsset(ssProfile, "sing-box.json"));
+        } else {
+            String encoded = ssProfile.optString("sing-box.json", "").trim();
+            if (encoded.isEmpty()) throw new IllegalStateException("Generated Shadowsocks 2022 config is missing for Android Start Layer.");
+            byte[] raw;
+            try { raw = Base64.decode(encoded, Base64.DEFAULT); }
+            catch (IllegalArgumentException invalid) { throw new IllegalStateException("Generated Shadowsocks 2022 config is not valid base64.", invalid); }
+            if (raw.length == 0 || raw.length > 4 * 1024 * 1024) throw new IllegalStateException("Generated Shadowsocks 2022 config size is invalid.");
+            ssDoc = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+        }
         JSONArray ssOutbounds = ssDoc.optJSONArray("outbounds");
         if (ssOutbounds == null) throw new IllegalStateException("Generated Shadowsocks 2022 config has no outbounds.");
         JSONObject aes = new JSONObject(exactlyOneType(ssOutbounds, "shadowsocks", "generated Shadowsocks profile").toString());
         requireAESOutbound(aes);
         RelayPlan relay = xor ? relayPlan(aes,capturedPort(selectedRouterProfile(bundle))) : null;
-        aes.put("tag", AES_TAG);
         if (xor) {
             aes.put("server", "127.0.0.1");
             aes.put("server_port", AndroidStartLayerRelay.LISTEN_PORT);
@@ -194,10 +238,48 @@ final class AndroidStartLayer {
         JSONObject inner = exactlyOneTag(outbounds, "proxy", mode);
         String detour = inner.optString("detour", "").trim();
         if (!detour.isEmpty()) throw new IllegalStateException(mode + " proxy outbound already owns a detour; Start Layer will not overwrite it.");
+        if (direct) {
+            requirePairedAES(aes, paired, false);
+            String server = aes.getString("server");
+            String expectedType = "hysteria2".equals(mode) ? "hysteria2" : "naive";
+            if (!expectedType.equals(inner.opt("type")) || !server.equals(inner.opt("server")) || inner.has("detour")) {
+                throw new IllegalStateException("Direct AES and its inner transport must use the same paired endpoint.");
+            }
+            JSONObject tls = inner.getJSONObject("tls");
+            if (!Boolean.TRUE.equals(tls.opt("enabled")) || tls.has("server_name") && !(tls.opt("server_name") instanceof String)) {
+                throw new IllegalStateException("Direct AES requires the captured TLS identity.");
+            }
+            if (tls.optString("server_name", "").isEmpty()) tls.put("server_name", server);
+            aes.put("type", DIRECT_TYPE).put("method", AES).put("server_port", capturedPort(paired));
+        }
+        aes.put("tag", AES_TAG);
         inner.put("server", "127.0.0.1");
         inner.put("detour", AES_TAG);
         outbounds.put(aes);
         return relay;
+    }
+
+    private static void requirePairedAES(JSONObject source, JSONObject profile, boolean reuse) throws Exception {
+        if (!"shadowsocks".equals(source.opt("type")) || !AES_METHOD.equals(source.opt("method"))
+                || !"proxy".equals(source.opt("tag"))
+                || !(source.opt("server") instanceof String) || !source.opt("server").equals(profile.opt("endpoint"))
+                || source.has("detour") || source.has("plugin") || !reuse && source.length() != 6
+                || !(source.opt("server_port") instanceof Number) || !(source.opt("password") instanceof String)) {
+            throw new IllegalStateException("Direct AES requires the original paired AES-256-GCM source.");
+        }
+        Number port = (Number) source.get("server_port");
+        if (port.doubleValue() != port.intValue()) throw new IllegalStateException("Invalid paired server port.");
+        String[] keys = source.getString("password").split(":", -1);
+        if (!reuse && keys.length != 1) throw new IllegalStateException("Direct AES requires one device seed.");
+        for (String key : keys) {
+            if (key.length() != 44) throw new IllegalStateException("Expected a 32-byte paired AES key.");
+            byte[] raw = Base64.decode(key, Base64.DEFAULT);
+            try {
+                if (raw.length != 32 || !Base64.encodeToString(raw, Base64.NO_WRAP).equals(key)) {
+                    throw new IllegalStateException("Invalid paired AES key encoding.");
+                }
+            } finally { Arrays.fill(raw, (byte) 0); }
+        }
     }
 
     static boolean nativeXray(String mode) {
@@ -281,6 +363,7 @@ final class AndroidStartLayer {
     private static String normalize(String value) {
         String raw = value == null ? "" : value.trim().toLowerCase(Locale.ROOT).replace('_', '-').replace(" ", "");
         if (raw.isEmpty() || "off".equals(raw) || "none".equals(raw) || "disabled".equals(raw)) return OFF;
+        if (DIRECT_AES.equals(raw)) return DIRECT_AES;
         if ("aes".equals(raw) || "aes256".equals(raw) || "aes-256".equals(raw) || "aes-gcm".equals(raw) || "aes256-gcm".equals(raw) || AES.equals(raw)) return AES;
         if ("aes+xor".equals(raw) || "xor+aes".equals(raw) || "aes-256-gcm+xor".equals(raw) || "xor+aes-256-gcm".equals(raw) || AES_XOR.equals(raw)) return AES_XOR;
         if ("xor".equals(raw) || "xor-only".equals(raw) || "xor-whitening".equals(raw)) throw new IllegalArgumentException("XOR whitening is obfuscation only and requires authenticated AES-256-GCM.");

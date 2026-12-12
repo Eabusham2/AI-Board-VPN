@@ -33,6 +33,8 @@ if [ -s "$START_LAYER_KEY_CONFIG" ]; then
     --mode server \
     --listen ":$START_LAYER_PORT" \
     --target "127.0.0.1:$START_LAYER_TARGET_PORT" \
+    --direct-udp-ports "${ROUTER_VPN_DIRECT_AES_UDP_PORTS:-}" \
+    --direct-tcp-ports "${ROUTER_VPN_DIRECT_AES_TCP_PORTS:-}" \
     --key-config "$START_LAYER_KEY_CONFIG" &
   PIDS="$PIDS $!"
 else

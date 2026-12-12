@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"router-vpn/internal/applexray"
+	"router-vpn/internal/common"
 	"router-vpn/internal/multihoprelay"
 )
 
@@ -71,7 +72,7 @@ func capturedMAXPolicyForSelection(raw string, allowHostname bool) (maxPolicy, s
 			return policy, "", bad
 		}
 	}
-	if policy.StartLayer != "" && policy.StartLayer != "off" && !multihoprelay.ValidLayerMode(policy.StartLayer) {
+	if policy.StartLayer != "" && policy.StartLayer != "off" && policy.StartLayer != common.StartLayerDirectAES256GCM && !multihoprelay.ValidLayerMode(policy.StartLayer) {
 		return policy, "", errors.New("MAX Start Layer must use authenticated AES; no unknown or XOR-only downgrade")
 	}
 	if policy.StartLayerPort != 0 && (policy.StartLayerPort < 1024 || policy.StartLayerPort > 65535) {
@@ -278,7 +279,9 @@ func compileMAXProfile(mode, encodedFiles, metadata string, allowHostname bool) 
 	endpoint := root["endpoints"].([]any)[0].(map[string]any)
 	endpoint["detour"] = MAXShadowsocksTag
 	root["outbounds"] = []any{ss, outer}
-	if policy.StartLayer != "" && policy.StartLayer != "off" {
+	// Direct AES reuses the mandatory checked AES-256-GCM middle. Both
+	// Rosenpass and data already cross that one authenticated UoT stream.
+	if policy.StartLayer != "" && policy.StartLayer != "off" && policy.StartLayer != common.StartLayerDirectAES256GCM {
 		// Add the requested outermost AES transport. The existing SS middle
 		// layer stays present and keeps its credentials and position in MAX.
 		// The generated middle and outer Start Layer share this paired node's

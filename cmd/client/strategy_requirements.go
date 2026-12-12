@@ -116,6 +116,10 @@ func modeMeetsAutoRequirementsWithProperties(mode common.Mode, profile common.Ro
 }
 
 func desktopRequiredTransport(profile common.RouterProfile, mode string) error {
+	if profile.StartLayer == common.StartLayerDirectAES256GCM &&
+		(profile.External != nil || profile.NodeKind == "external" || !mobilemultihop.NodeProfileMode(mode)) {
+		return fmt.Errorf("direct AES requires a complete paired AI-Board-VPN preset or an ordered CUSTOM graph")
+	}
 	ordered := mode == "custom" && len(profile.CustomTransports) != 0
 	if mode == "custom" {
 		if !ordered {

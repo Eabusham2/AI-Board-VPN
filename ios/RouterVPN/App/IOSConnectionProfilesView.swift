@@ -165,6 +165,16 @@ private struct IOSConnectionProfileRecord: Identifiable, Codable, Hashable {
     var entryPolicy: IOSConnectionEntryCapture? = nil
     var chainPolicies: [IOSConnectionEntryCapture]? = nil
 
+    var startLayerSummary: String {
+        switch preferences?.startLayer {
+        case "direct-aes-256-gcm": return "Direct AES-256-GCM"
+        case "aes-256-gcm": return "Shadowsocks AES-256-GCM"
+        case "aes-256-gcm+xor-whitening": return "Shadowsocks AES + XOR"
+        case "off": return "Start Off"
+        default: return "Node settings"
+        }
+    }
+
     var autoRequirementsSummary: String {
         guard let preferences else { return "AUTO n/a" }
         if preferences.autoRequirePQ == true {
@@ -769,7 +779,9 @@ private enum IOSConnectionProfileStore {
         p.baseTunnel = p.baseTunnel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ["auto", "wg", "awg"].contains(p.baseTunnel) else { throw issue("Connection profile contains an invalid WG/AWG base.") }
         p.startLayer = p.startLayer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening"].contains(p.startLayer) else { throw issue("Connection profile contains an invalid Start Layer preference.") }
+        guard ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening"].contains(p.startLayer)
+                || (p.startLayer == "direct-aes-256-gcm" && !external && !p.multihopEnabled && p.multihopNodes == nil)
+        else { throw issue("Connection profile contains an invalid Start Layer preference.") }
         p.mtuPolicy = p.mtuPolicy.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ["auto", "manual", "fixed", "default"].contains(p.mtuPolicy) else { throw issue("Connection profile contains an invalid MTU policy.") }
         if ["manual", "fixed"].contains(p.mtuPolicy) {
@@ -988,7 +1000,10 @@ struct IOSConnectionProfilesView: View {
                     TextField("Profile name", text: $name)
                     Picker("Saved profile", selection: $selectedID) {
                         Text("Select…").tag(String?.none)
-                        ForEach(profiles) { profile in Text("\(profile.name) • \(profile.mode) • \(profile.nodeKind == "external" ? "Custom" : "Router") • \(profile.autoRequirementsSummary)").tag(Optional(profile.id)) }
+                        ForEach(profiles) { profile in
+                            Text("\(profile.name) • \(profile.mode) • \(profile.nodeKind == "external" ? "Custom" : "Router") • \(profile.startLayerSummary) • \(profile.autoRequirementsSummary)")
+                                .tag(Optional(profile.id))
+                        }
                     }
                     Button("Add") { add() }.disabled(model.profileMutationBlocked)
                     Button("Load") { load() }.disabled(model.profileMutationBlocked || selectedID == nil)

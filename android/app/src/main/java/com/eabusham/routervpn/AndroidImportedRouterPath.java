@@ -192,7 +192,7 @@ final class AndroidImportedRouterPath {
         profile.put("multihop_execution", execution);
         // Non-SS finals take their outer Start Layer from this same paired
         // node's exact generated SS asset map, separately from the inner mode.
-        String layer = AndroidStartLayer.selectedMode(exit);
+        String layer = AndroidStartLayer.selectedHopMode(exit);
         boolean embedded = AndroidNativeMAXProfile.isMode(exitMode);
         String exitStart = !embedded && !"shadowsocks".equals(exitMode) && !"off".equals(layer)
                 ? exit.getJSONObject("profiles").getJSONObject("shadowsocks").toString() : "";
