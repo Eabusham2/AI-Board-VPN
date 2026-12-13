@@ -9,4 +9,4 @@ func requestWriter(c, up net.Conn, port uint16) func([]byte) error {
 }
 func boundRelayQueues(client, backend net.Conn) {}
 
-func relayPacketReplies(c, up net.Conn) bool { return false }
+func relayPacketReplies(c, up net.Conn, burstPort uint16) bool { return false }

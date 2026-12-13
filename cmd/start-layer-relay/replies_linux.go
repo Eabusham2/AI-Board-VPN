@@ -47,7 +47,7 @@ func boundRelayQueues(client, backend net.Conn) {
 
 // Only the per-session, connected loopback upstream is read in batches.
 // False leaves subsequent, unread replies to the original scalar loop.
-func relayPacketReplies(c, up net.Conn) bool {
+func relayPacketReplies(c, up net.Conn, burstPort uint16) bool {
 	udp, ok := up.(*net.UDPConn)
 	if !ok {
 		return false
@@ -60,6 +60,12 @@ func relayPacketReplies(c, up net.Conn) bool {
 	send := buffers.NewReplyWriter(c)
 	if send == nil {
 		return false
+	}
+	// Only the local, paired Hysteria2 service returns QUIC segments.
+	// Preserve the original connected reader for all other services.
+	if burstPort != 0 && peer.Port == int(burstPort) && enableReplyGRO(udp) {
+		defer clear(buffers[:])
+		return drainGROReplies(udp.SetReadDeadline, ipv4.NewPacketConn(udp).ReadBatch, send)
 	}
 	return drainReplies(buffers, udp.SetReadDeadline, connectedReplyReader(udp, buffers), send)
 }

@@ -46,9 +46,37 @@ func allowedServices(configured []int, extra string) (serviceMap, error) {
 	return result, nil
 }
 
+// Both the primary launcher and the enrollment projection emit the UDP
+// services in WG, AWG, Hysteria2, Naive, Rosenpass order. Select only a
+// member of the validated map. The hint can never authorize a destination.
+func quicBurstPort(ports []int, extra string, allowed serviceMap) uint16 {
+	if len(allowed) != 5 {
+		return 0
+	}
+	var port int
+	if len(ports) == 5 && extra == "" {
+		port = ports[2]
+	} else if len(ports) == 0 && extra != "" {
+		parts := strings.Split(extra, ",")
+		if len(parts) != 5 {
+			return 0
+		}
+		n, err := strconv.Atoi(parts[2])
+		if err != nil || strconv.Itoa(n) != parts[2] {
+			return 0
+		}
+		port = n
+	}
+	if port < 1 || port > 65535 || allowed[uint16(port)] == "" {
+		return 0
+	}
+	return uint16(port)
+}
+
 type directServer struct {
-	key      [32]byte
-	tcp, udp serviceMap
+	burstPort uint16
+	key       [32]byte
+	tcp, udp  serviceMap
 }
 
 func directConfig(cfg relayConfig, source singBoxConfig) (*directServer, error) {
@@ -81,7 +109,7 @@ func directConfig(cfg relayConfig, source singBoxConfig) (*directServer, error) 
 			if err != nil {
 				return nil, err
 			}
-			return &directServer{key: key, tcp: tcp, udp: udp}, nil
+			return &directServer{key: key, tcp: tcp, udp: udp, burstPort: quicBurstPort(source.DirectUDP, cfg.directUDP, udp)}, nil
 		}
 	}
 	return nil, errors.New("missing direct AES key source")
@@ -282,7 +310,7 @@ func (d *directServer) serveUDP(c net.Conn) {
 	go func() {
 		defer close(done)
 		defer c.Close()
-		if relayPacketReplies(c, up) {
+		if relayPacketReplies(c, up, d.burstPort) {
 			return
 		}
 		reply := make([]byte, directaes.MaxDatagram+1)
