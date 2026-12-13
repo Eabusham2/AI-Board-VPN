@@ -573,8 +573,9 @@ def enforce_kill_switch() -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 3 or sys.argv[1] != "apply":
-        print("usage: mtu-policy.py apply <runtime-profile-dir>", file=sys.stderr)
+    report_wg_source = len(sys.argv) == 4 and sys.argv[3] == "--wg-source"
+    if (len(sys.argv) != 3 and not report_wg_source) or sys.argv[1] != "apply":
+        print("usage: mtu-policy.py apply <runtime-profile-dir> [--wg-source]", file=sys.stderr)
         return 2
     conf = Path(sys.argv[2]).resolve()
     if not conf.is_dir():
@@ -602,7 +603,13 @@ def main() -> int:
         fallback = 1380
     default_mtu = catalog_default(root, mode, fallback)
     device = captured_device_mtu()
-    reuse = cached_auto(profile, key, root) if not device and os.environ.get("HOMEVPN_JUMBO", "false").lower() != "true" else None
+    wg_client = report_wg_source and mode == "wg"
+    policy = str(profile.get("mtu_policy") or "default").strip().lower()
+    # The path key survives an Auto -> Manual/Default change. A measured
+    # value must not mask the current choice when launching wg-quick.
+    use_cache = (not device and os.environ.get("HOMEVPN_JUMBO", "false").lower() != "true"
+                 and (not wg_client or policy == "auto"))
+    reuse = cached_auto(profile, key, root) if use_cache else None
     if reuse is not None:
         effective, source, outer = reuse
     else:
@@ -624,6 +631,8 @@ def main() -> int:
         details += f", underlay PMTU {outer}"
     details += f", path {key}, network {network}, profile {generated}, patched {changed} config file(s))"
     print(details, file=sys.stderr)
+    if wg_client:
+        print(source if policy in ("default", "manual", "auto") else "unknown")
     return 0
 
 

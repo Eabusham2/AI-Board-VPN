@@ -19,7 +19,12 @@ python3 "$SCRIPT_DIR/runtime-pids.py" init "$ROOT" "$MODE"
 
 export HOMEVPN_MODE="$MODE"
 export HOMEVPN_MTU=${HOMEVPN_MTU:-1380}
-python3 "$SCRIPT_DIR/mtu-policy.py" apply "$CONF"
+mtu_source=''
+if [[ $MODE == wg && $(uname -s) == Linux ]]; then
+  mtu_source=$(python3 "$SCRIPT_DIR/mtu-policy.py" apply "$CONF" --wg-source)
+else
+  python3 "$SCRIPT_DIR/mtu-policy.py" apply "$CONF"
+fi
 python3 "$SCRIPT_DIR/start-layer.py" prepare "$ROOT" "$PROFILE_ID" "$MODE" "$CONF" "$ENDPOINT" >/dev/null
 # shellcheck disable=SC2046
 eval "$(python3 "$SCRIPT_DIR/start-layer.py" env "$CONF/start-layer.json")"
@@ -51,7 +56,65 @@ start_start_layer_relay(){
 patch_kernel_dns(){ python3 "$SCRIPT_DIR/runtime-config.py" patch-kernel-dns "$ROOT" "$1"; }
 start_dns_proxy(){ local bin pid; bin=$(dns_binary); sudo env HOMEVPN_DNS_PROTOCOL="$HOMEVPN_DNS_PROTOCOL" HOMEVPN_DNS_HOST="$HOMEVPN_DNS_HOST" HOMEVPN_DNS_PORT="$HOMEVPN_DNS_PORT" HOMEVPN_DNS_SERVER_NAME="$HOMEVPN_DNS_SERVER_NAME" HOMEVPN_DNS_PATH="$HOMEVPN_DNS_PATH" "$bin" --listen 127.0.0.1:53 >>"$RUN/$MODE-dns.log" 2>&1 & pid=$!; python3 "$SCRIPT_DIR/runtime-pids.py" record "$ROOT" "$MODE" "$pid"; sleep 0.2; kill -0 "$pid" >/dev/null 2>&1 || { echo 'DNS proxy failed to start' >&2; return 1; }; }
 make_local_socks_chain(){ local out="$RUN/local-socks-chain.json"; python3 "$SCRIPT_DIR/runtime-config.py" local-socks "$ROOT" "$out" "${HOMEVPN_SOCKS_HOST:-10.77.0.1}" "${HOMEVPN_SOCKS_PORT:-1080}"; printf '%s' "$out"; }
-run_kernel_tunnel(){ local tool=$1 full=$2 split=$3; local cfg=$full; socks_only && cfg=$split; if ! socks_only; then patch_kernel_dns "$cfg"; fi; sudo "$tool" up "$cfg"; cleanup_kernel(){ sudo "$tool" down "$cfg" >/dev/null 2>&1 || true; }; trap cleanup_kernel EXIT INT TERM; if socks_only; then local proxy_cfg; proxy_cfg=$(make_local_socks_chain); sudo sing-box run -c "$proxy_cfg"; return; fi; start_dns_proxy; while sleep 3600; do :; done; }
+# wg-quick can fall back to a userspace TUN. Require a kernel WireGuard
+# link and retain its index so readback cannot accept a replacement device.
+kernel_wg_link() {
+  ip -j -d link show dev "$1" | python3 -c '
+import json, sys
+try:
+    rows = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+    sys.exit(1)
+row = rows[0]
+info = row.get("linkinfo")
+index, mtu = row.get("ifindex"), row.get("mtu")
+if (row.get("ifname") != sys.argv[1] or not isinstance(info, dict)
+        or info.get("info_kind") != "wireguard" or type(index) is not int
+        or index <= 0 or type(mtu) is not int or mtu <= 0):
+    sys.exit(1)
+print(f"{index}:{mtu}")
+' "$1"
+}
+
+apply_linux_wg_default() {
+  local iface before after
+  [[ $mtu_source == default ]] || return 0
+  case "$1" in
+    "$CONF/wg.conf") iface=wg ;;
+    "$CONF/wg-socks.conf") iface=wg-socks ;;
+    *) return 0 ;;
+  esac
+  before=$(kernel_wg_link "$iface") || return 0
+  (( ${before#*:} > 1320 )) || return 0
+  sudo ip link set dev "$iface" mtu 1320
+  if ! after=$(kernel_wg_link "$iface") || [[ $after != "${before%%:*}:1320" ]]; then
+    echo "WireGuard kernel client MTU readback failed for $iface" >&2
+    return 1
+  fi
+  echo 'WireGuard kernel client MTU 1320' >&2
+}
+
+run_kernel_tunnel() {
+  local tool=$1 cfg=$2 down proxy_cfg
+  socks_only && cfg=$3
+  if ! socks_only; then patch_kernel_dns "$cfg"; fi
+  sudo "$tool" up "$cfg"
+  # EXIT also runs after this function returns and its locals are gone.
+  printf -v down 'sudo %q down %q >/dev/null 2>&1 || true' "$tool" "$cfg"
+  trap "$down" EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  apply_linux_wg_default "$cfg"
+  if socks_only; then
+    proxy_cfg=$(make_local_socks_chain)
+    sudo sing-box run -c "$proxy_cfg"
+    return
+  fi
+  start_dns_proxy
+  while sleep 3600; do :; done
+}
 run_sing_box(){ local cfg="$CONF/sing-box.json"; local tmp="$RUN/$MODE-sing-box.json"; python3 "$SCRIPT_DIR/dns-policy.py" patch-sing "$cfg"; if [[ ${HOMEVPN_SOCKS:-false} == true || ${HOMEVPN_JUMBO:-false} == true ]]; then local variant=jumbo; [[ ${HOMEVPN_SOCKS:-false} == true ]] && variant=socks; python3 "$SCRIPT_DIR/runtime-config.py" sing-variant "$ROOT" "$cfg" "$tmp" "$variant"; cfg="$tmp"; fi; sing-box check -D "$CONF" -c "$cfg" >/dev/null; exec sudo sing-box run -D "$CONF" -c "$cfg"; }
 run_xray_tun(){ source "$SCRIPT_DIR/xray-runtime.sh"; start_bg sudo "$XRAY_BIN" run -c "$CONF/xray.json"; local pid=$LAST_BG_PID; sleep 1; kill -0 "$pid" >/dev/null 2>&1 || { echo 'Xray REALITY process failed to start' >&2; exit 1; }; run_sing_box; }
 
