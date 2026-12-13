@@ -40,9 +40,9 @@ _openvpn_remote_spec.loader.exec_module(OPENVPN_REMOTE)
 _pq_spec = importlib.util.spec_from_file_location('routervpn_pq', ROOT/'deploy/prepare-mobile-pq.py')
 PQ = importlib.util.module_from_spec(_pq_spec)
 _pq_spec.loader.exec_module(PQ)
-_hy2_spec = importlib.util.spec_from_file_location('routervpn_hy2_deadlines', ROOT/'deploy/prepare-hysteria2-deadlines.py')
-HY2_DEADLINES = importlib.util.module_from_spec(_hy2_spec)
-_hy2_spec.loader.exec_module(HY2_DEADLINES)
+_hy2_spec = importlib.util.spec_from_file_location('routervpn_native_hysteria2', ROOT/'deploy/native_hysteria2_flow_policy.py')
+HY2 = importlib.util.module_from_spec(_hy2_spec)
+_hy2_spec.loader.exec_module(HY2)
 _observation_spec = importlib.util.spec_from_file_location('routervpn_observation_policy', ROOT/'deploy/native_observation_policy.py')
 OBSERVATION = importlib.util.module_from_spec(_observation_spec)
 _observation_spec.loader.exec_module(OBSERVATION)
@@ -70,7 +70,7 @@ def inputs():
     paths.append(ROOT/'mobile/daemon/instance_context.go.tmpl')
     for package in PACKAGES:
         paths += sorted((ROOT/'internal'/package).glob('*.go'))
-    return paths + [path for module in _execution_modules for path in module.inputs()] + CONNECT.inputs() + NODE_CHAIN.inputs() + NAIVE.inputs() + OBSERVATION.inputs() + HY2_DEADLINES.inputs() + PQ.inputs() + WIREGUARD_BIND.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + WHITENING.inputs() + AMNEZIA.inputs() + PERFORMANCE.inputs() + MTU.inputs() + STRATEGY.inputs() + EXTERNAL_POLICY.inputs() + COMPOSITE.inputs() + [Path(__file__).resolve()]
+    return paths + [path for module in _execution_modules for path in module.inputs()] + CONNECT.inputs() + NODE_CHAIN.inputs() + NAIVE.inputs() + OBSERVATION.inputs() + HY2.inputs() + PQ.inputs() + WIREGUARD_BIND.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + WHITENING.inputs() + AMNEZIA.inputs() + PERFORMANCE.inputs() + MTU.inputs() + STRATEGY.inputs() + EXTERNAL_POLICY.inputs() + COMPOSITE.inputs() + [Path(__file__).resolve()]
 
 def digest():
     h=hashlib.sha256()
@@ -82,7 +82,7 @@ def prepare(vendor):
     vendor=vendor.resolve();module=vendor/'go.mod'
     if not module.is_file() or not module.read_text().startswith('module github.com/sagernet/sing-box\n'):
         raise ValueError('expected the verified disposable sing-box checkout')
-    HY2_DEADLINES.prepare(vendor)
+    HY2.prepare(vendor)
     WHITENING.prepare(vendor)
     NAIVE.prepare(vendor)
     OBSERVATION.prepare(vendor)

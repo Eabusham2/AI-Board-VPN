@@ -1,0 +1,171 @@
+package hysteria2
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// RouterVPNFlowPair balances overlapping TCP streams on one protected route.
+// Each client opens and authenticates its own QUIC session on first use,
+// retaining the configured mask and any lower-layer packet protection.
+type RouterVPNFlowPair struct {
+	clients [2]*Client
+	change  sync.Mutex // serialize network changes with terminal shutdown
+	mu      sync.Mutex
+	current *routerVPNFlowEpoch
+}
+
+type routerVPNFlowEpoch struct {
+	active [2]int // includes dials waiting for authentication
+	work   sync.WaitGroup
+	idle   *time.Timer
+}
+
+func NewRouterVPNFlowPair(primary *Client, opts ClientOptions) (*RouterVPNFlowPair, error) {
+	opts.TLSConfig = opts.TLSConfig.Clone()
+	companion, err := NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &RouterVPNFlowPair{clients: [2]*Client{primary, companion}, current: new(routerVPNFlowEpoch)}, nil
+}
+
+// Embed the actual stream wrapper, including NeedHandshake, stream deadlines,
+// context and cancellation. Counting a Close never rewrites application data.
+type routerVPNLeasedStream struct {
+	*clientConn
+	pair  *RouterVPNFlowPair
+	epoch *routerVPNFlowEpoch
+	index int
+	once  sync.Once
+	err   error
+}
+
+func (s *routerVPNLeasedStream) Close() error {
+	s.once.Do(func() {
+		s.err = s.clientConn.Close()
+		s.pair.release(s.epoch, s.index)
+	})
+	return s.err
+}
+
+func (p *RouterVPNFlowPair) DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	g := p.current
+	if g == nil {
+		p.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	index := 0
+	if g.active[0] > g.active[1] {
+		index = 1
+		g.cancelIdle()
+	}
+	g.active[index]++
+	g.work.Add(1)
+	p.mu.Unlock()
+	defer g.work.Done()
+
+	conn, err := p.clients[index].DialConn(ctx, destination)
+	if err == nil {
+		p.mu.Lock()
+		if p.current != g {
+			err = net.ErrClosed
+		} else {
+			err = ctx.Err()
+		}
+		p.mu.Unlock()
+	}
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		p.release(g, index)
+		return nil, err
+	}
+	return &routerVPNLeasedStream{clientConn: conn.(*clientConn), pair: p, epoch: g, index: index}, nil
+}
+
+// The extra session is never assigned a solitary stream. Give buffered FINs
+// their original QUIC idle period, then retire its otherwise persistent keepalive.
+func (p *RouterVPNFlowPair) release(g *routerVPNFlowEpoch, index int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current != g {
+		return
+	}
+	g.active[index]--
+	if index == 1 && g.active[1] == 0 {
+		g.work.Add(1)
+		companion := p.clients[1]
+		var timer *time.Timer
+		timer = time.AfterFunc(companion.quicConfig.MaxIdleTimeout, func() {
+			defer g.work.Done()
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.current != g || g.idle != timer {
+				return
+			}
+			g.idle = nil
+			// Admissions are locked out until a late, canceled offer has
+			// relinquished the protected socket, including its close watcher.
+			_ = companion.CloseWithError(net.ErrClosed)
+			companion.routerVPNWorkers.Wait()
+		})
+		g.idle = timer
+	}
+}
+
+// Called under p.mu. A fired timer owns its own work reference.
+func (g *routerVPNFlowEpoch) cancelIdle() {
+	if g.idle != nil && g.idle.Stop() {
+		g.work.Done()
+	}
+	g.idle = nil
+}
+
+// Retire closes both authenticated sessions and fences delayed stream dials.
+// Interface changes reopen the original clients only after all old offers,
+// watchers and admissions finish. A final Close cannot be reversed by a reset.
+func (p *RouterVPNFlowPair) Retire(cause error, final bool) error {
+	p.change.Lock()
+	defer p.change.Unlock()
+	p.mu.Lock()
+	g := p.current
+	if g == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	p.current = nil
+	g.cancelIdle()
+	p.mu.Unlock()
+	for _, c := range p.clients {
+		c.connAccess.Lock()
+		c.routerVPNRetiring = true
+		c.connAccess.Unlock()
+	}
+	err := errors.Join(p.clients[0].CloseWithError(cause), p.clients[1].CloseWithError(cause))
+	g.work.Wait()
+	for _, c := range p.clients {
+		c.routerVPNWorkers.Wait()
+	}
+	if !final {
+		p.mu.Lock()
+		for _, c := range p.clients {
+			c.connAccess.Lock()
+			c.routerVPNRetiring = false
+			c.connAccess.Unlock()
+		}
+		p.current = new(routerVPNFlowEpoch)
+		p.mu.Unlock()
+	}
+	return err
+}
