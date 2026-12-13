@@ -35,6 +35,7 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
+	PQWireGuardUDP     bool `json:"-"`
 	UnwrappedTunnelUDP bool `json:"-"`
 	BufferTunnelUDP    bool `json:"-"`
 	// Only a Node-scoped original owner may select a nonblocking host baseline.
@@ -311,6 +312,11 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 				// Without the extra relay, bursts arrive directly from the
 				// inner service. The socket needs to absorb a longer gap.
 				request = 2 << 20
+				if p.options.PQWireGuardUDP {
+					// Keep room on a PQ session when a reader falls behind in
+					// a burst. Allow another 1 MiB of Linux queue accounting.
+					request += 512 << 10
+				}
 			}
 			const fallback = 256 << 10
 			fd := int(handle)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
+	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing-box/routervpn/mobiletor"
 	"github.com/sagernet/sing/service"
 )
@@ -67,6 +68,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		switch meta.Mode {
 		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg":
 			options.BufferTunnelUDP = true
+			options.PQWireGuardUDP = meta.Mode == "wg-pq"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
 		}
 	}
@@ -99,12 +101,12 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		}
 		index, name := selected.Index, selected.Name
 		addresses := append([]netip.Prefix(nil), selected.Addresses...)
+		unwrapped := options.UnwrappedTunnelUDP
 		physicalCurrent := func() bool {
 			if !current() {
 				return false
 			}
-			actual := manager.DefaultNetworkInterface()
-			return actual != nil && actual.Index == index && actual.Name == name && actual.Flags&net.FlagUp != 0 && actual.Flags&net.FlagLoopback == 0 && slices.Equal(actual.Addresses, addresses)
+			return nodeLinuxPhysicalInterfaceCurrent(manager, unwrapped, index, name, addresses)
 		}
 		physicalCurrentContext := func(observeCtx context.Context) error {
 			if err := n.MatchesContext(observeCtx, capture.SessionID, capture.SourceSHA256); err != nil {
@@ -133,6 +135,39 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		broker, err := mobiletor.NewDesktopSocketBroker(ctx, capture, owned, physicalCurrent, physicalCurrentContext)
 		return broker, owned, err
 	})
+}
+
+// Only the pinned concrete manager exposes the exact monitor and interface
+// snapshot used by DefaultNetworkInterface. Read both afresh on every call,
+// in the same order, and keep the selected value local. Returning a pointer
+// to a range copy allocates in each per-packet ownership observation.
+func nodeLinuxPhysicalInterfaceCurrent(manager adapter.NetworkManager, unwrapped bool, index int, name string, addresses []netip.Prefix) bool {
+	var selected adapter.NetworkInterface
+	if native, ok := manager.(*route.NetworkManager); ok && unwrapped {
+		monitor := native.InterfaceMonitor()
+		if monitor == nil {
+			return false
+		}
+		current := monitor.DefaultInterface()
+		if current == nil {
+			return false
+		}
+		selected.Interface = *current
+		for _, item := range native.NetworkInterfaces() {
+			if item.Interface.Index == current.Index {
+				selected = item
+				break
+			}
+		}
+	} else {
+		// A wrapper may impose its own authority. Never unwrap it.
+		actual := manager.DefaultNetworkInterface()
+		if actual == nil {
+			return false
+		}
+		selected = *actual
+	}
+	return selected.Index == index && selected.Name == name && selected.Flags&net.FlagUp != 0 && selected.Flags&net.FlagLoopback == 0 && slices.Equal(selected.Addresses, addresses)
 }
 
 func init() { desktopAppOwner = linuxAppOwner }
