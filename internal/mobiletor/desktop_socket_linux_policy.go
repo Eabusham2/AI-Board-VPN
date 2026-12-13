@@ -35,7 +35,8 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
-	BufferTunnelUDP bool `json:"-"`
+	UnwrappedTunnelUDP bool `json:"-"`
+	BufferTunnelUDP    bool `json:"-"`
 	// Only a Node-scoped original owner may select a nonblocking host baseline.
 	HostProtectionOff   bool   `json:",omitempty"`
 	AppGrantKey         string `json:",omitempty"`
@@ -301,12 +302,22 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 			return
 		}
 		if p.options.BufferTunnelUDP && (network == "udp4" || network == "udp6") {
-			// Protected sockets bypass the normal dialer's receive-buffer setup.
-			// This is a best-effort request on this socket, before any I/O.
-			// Leave larger buffers, transmit queues and system limits alone.
-			const wanted = 256 * 1024
-			if n, err := syscall.GetsockoptInt(int(handle), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && n < wanted {
-				_ = syscall.SetsockoptInt(int(handle), syscall.SOL_SOCKET, syscall.SO_RCVBUF, wanted)
+			// Keep receive bursts on this protected tunnel socket. Linux reports
+			// twice the requested bytes, including the kernel packet metadata.
+			// Use existing privileges only on our tunnel. Other processes
+			// keep the previous best-effort request. Never shrink a bigger queue.
+			request := 1 << 20
+			if p.options.UnwrappedTunnelUDP {
+				// Without the extra relay, bursts arrive directly from the
+				// inner service. The socket needs to absorb a longer gap.
+				request = 2 << 20
+			}
+			const fallback = 256 << 10
+			fd := int(handle)
+			if n, e := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF); e == nil && n < 2*request {
+				if e = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request); e != nil && n < fallback {
+					_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, fallback)
+				}
 			}
 		}
 		fd, e := syscall.Dup(int(handle))

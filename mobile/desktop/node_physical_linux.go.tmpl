@@ -65,12 +65,9 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 	// nodes on their existing socket policy.
 	if meta.Kind == "node" && (meta.StartLayer == "" || meta.StartLayer == "off" || meta.StartLayer == "aes-256-gcm" || meta.StartLayer == "direct-aes-256-gcm") {
 		switch meta.Mode {
-		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq":
+		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg":
 			options.BufferTunnelUDP = true
-		case "hysteria2":
-			// Native QUIC benefits from room for a short receive burst.
-			// With an extra AES relay the larger queue reduced throughput.
-			options.BufferTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
+			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
 		}
 	}
 	for _, destination := range captured.PrivateDestinations {

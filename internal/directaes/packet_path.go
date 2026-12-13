@@ -17,7 +17,10 @@ import (
 	"github.com/pion/transport/v5/deadline"
 )
 
-const dataSlots = 64
+const (
+	dataSlots       = 64
+	clientDataSlots = 256
+)
 
 // DTLS 1.3 uses the low ranges of the first octet. Only the fixed RTP
 // header is a candidate for the authenticated packet path.
@@ -88,6 +91,7 @@ type dataPath struct {
 	send                        func([]byte) (int, error)
 	done                        chan struct{}
 	available, ready            chan *packetSlot
+	reserve                     []packetSlot
 	readMu, writeMu             sync.Mutex
 	readDeadline, writeDeadline *deadline.Deadline
 	pending                     *packetSlot
@@ -113,17 +117,24 @@ func (c *packetLink) activate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Keep the shared listener's per-peer budget. Only the client has
+	// a dedicated receive owner and can absorb a longer consumer stall.
+	limit := dataSlots
+	if c.client != nil {
+		limit = clientDataSlots
+	}
 	d := &dataPath{
 		codec: codec, done: make(chan struct{}), retire: func() { _ = c.Close() },
-		available: make(chan *packetSlot, dataSlots), ready: make(chan *packetSlot, dataSlots),
+		available: make(chan *packetSlot, limit), ready: make(chan *packetSlot, limit),
 		readDeadline: deadline.New(), writeDeadline: deadline.New(),
 		wire: make([]byte, 0, MaxDatagram+PacketOverhead),
 	}
-	slots := make([]packetSlot, dataSlots)
-	for i := range slots {
+	slots := make([]packetSlot, limit)
+	for i := range dataSlots {
 		d.available <- &slots[i]
 	}
 	if c.client != nil {
+		d.reserve = slots[dataSlots:]
 		d.send = c.client.Conn.Write
 		c.data = d
 		c.client.route.Store(d)
@@ -287,12 +298,23 @@ func (d *dataPath) deliver(wire []byte) {
 	select {
 	case slot = <-d.available:
 	default:
-		return
+		// Only this receive owner consumes the reserve. Once used, each
+		// slot joins the normal recycle queue. Both channels can hold
+		// every slot, including one returned after a failed Open.
+		if len(d.reserve) == 0 {
+			return
+		}
+		slot = &d.reserve[0]
+		d.reserve = d.reserve[1:]
 	}
 	if cap(slot.storage) < len(wire) {
 		width := 1536
 		if len(wire) > width {
 			width = MaxDatagram + PacketOverhead
+			if cap(d.available) == clientDataSlots {
+				// Grow a client jumbo slot only to its observed wire size.
+				width = len(wire)
+			}
 		}
 		slot.storage = make([]byte, 0, width)
 	}
