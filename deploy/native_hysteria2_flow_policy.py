@@ -97,8 +97,14 @@ def plan(vendor):
         raise ValueError('Invalid native Hysteria2 core')
     vendor = vendor.resolve()
     head = subprocess.check_output(['git', '-C', str(vendor), 'rev-parse', 'HEAD'], text=True).strip()
-    if head != OWNER.CORE or not owned(vendor, 'go.mod').read_bytes().startswith(b'module github.com/sagernet/sing-box\n'):
+    if head != OWNER.CORE:
         raise ValueError('Hysteria2 flows require the pinned native core')
+    # A prepared Windows module file can use CRLF. Accept only these two
+    # line endings for the exact declaration. Go sources stay byte-pinned.
+    declaration, newline, _ = owned(vendor, 'go.mod').read_bytes().partition(b'\n')
+    module = b'module github.com/sagernet/sing-box'
+    if not newline or declaration not in (module, module + b'\r'):
+        raise ValueError('Unexpected native Hysteria2 module declaration')
     template = owned(ROOT, 'mobile/hysteria2/' + TEMPLATE).read_bytes()
     if hashlib.sha256(template).hexdigest() != HELPER_SHA256:
         raise ValueError('Native Hysteria2 flow helper changed')
