@@ -241,9 +241,18 @@ func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error
 	if address == nil || address.Network() != "udp" || len(data) > 65507 {
 		return 0, errors.New("desktop physical UDP requires a bounded datagram and numeric peer")
 	}
-	_, remote, err := desktopSocketDestination("udp", address.String())
-	if err != nil || (p.connected && remote != p.socket.remote) {
-		return 0, errors.New("desktop physical UDP peer changed")
+	// A connected UDP socket already has a validated numeric peer. Skip
+	// formatting and parsing it again only on an exact match. All other
+	// destinations retain the normal validation and grant path below.
+	var remote netip.AddrPort
+	var err error
+	if a, ok := address.(*net.UDPAddr); ok && a != nil && p.connected && a.Port > 0 && a.Port <= 65535 && a.Zone == "" && a.AddrPort() == p.socket.remote {
+		remote = p.socket.remote
+	} else {
+		_, remote, err = desktopSocketDestination("udp", address.String())
+		if err != nil || p.connected && remote != p.socket.remote {
+			return 0, errors.New("desktop physical UDP peer changed")
+		}
 	}
 	s := p.socket
 	if err := s.beginIO(); err != nil {

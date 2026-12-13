@@ -282,6 +282,112 @@ CONNECT_FILES = {
 PATCHES.update(CONNECT_FILES)
 
 
+# Connected UoT uses a single framed write on the pinned buffered fallback.
+# Keep first-request, unconnected, and genuine vector writes on the original path.
+UOT_FILES = {
+    'common/uot/conn.go': ('c04a5d74e07147e4ee1d1f492e948353c3179066', (
+        ('''func (c *Conn) Read(p []byte) (n int, err error) {
+	n, _, err = c.ReadFrom(p)''',
+         '''func (c *Conn) Read(p []byte) (n int, err error) {
+	// A connected stream has no per-frame destination to decode. Avoid
+	// allocating a UDPAddr that net.Conn.Read immediately discards.
+	if c.isConnect {
+		return c.readPayload(p)
+	}
+	n, _, err = c.ReadFrom(p)'''),
+        ('''	var length uint16
+	err = binary.Read(c.Conn, binary.BigEndian, &length)
+	if err != nil {
+		return
+	}
+	if len(p) < int(length) {
+		err = E.Cause(io.ErrShortBuffer, "UoT read")
+		return
+	}
+	n, err = io.ReadFull(c.Conn, p[:length])
+	if err == nil {
+		addr = destination.UDPAddr()
+	}
+	return
+}''',
+         '''	n, err = c.readPayload(p)
+	if err == nil {
+		addr = destination.UDPAddr()
+	}
+	return
+}
+
+func (c *Conn) readPayload(p []byte) (int, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(c.Conn, header[:]); err != nil {
+		return 0, err
+	}
+	length := int(binary.BigEndian.Uint16(header[:]))
+	if len(p) < length {
+		return 0, E.Cause(io.ErrShortBuffer, "UoT read")
+	}
+	return io.ReadFull(c.Conn, p[:length])
+}
+
+// Only fold the exact lazy client's buffered fallback after its first
+// request. Preserve real vector writers, address framing and all wrappers.
+func (c *Conn) bufferedConnect() bool {
+	lazy, ok := c.Conn.(*LazyClientConn)
+	if !ok || !c.isConnect || c.writer != lazy || !lazy.requestWritten.Load() {
+		return false
+	}
+	_, buffered := lazy.writer.(*bufio.BufferedVectorisedWriter)
+	return buffered
+}
+
+// The existing write lock covers one complete frame. Use the same stream
+// Write as BufferedVectorisedWriter, including its authenticated owner.
+func (c *Conn) writeConnectedFrame(frame []byte) error {
+	binary.BigEndian.PutUint16(frame, uint16(len(frame)-2))
+	n, err := c.Conn.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}'''),
+        ('''	destination := M.SocksaddrFromNet(addr)
+	var bufferLen int''',
+         '''	// The UoT length is a uint16. Reject before emitting any frame.
+	if len(p) > 65535 {
+		return 0, io.ErrShortBuffer
+	}
+	if c.bufferedConnect() {
+		frame := buf.NewSize(2 + len(p))
+		defer frame.Release()
+		data := frame.Extend(2 + len(p))
+		copy(data[2:], p)
+		if err := c.writeConnectedFrame(data); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	destination := M.SocksaddrFromNet(addr)
+	var bufferLen int'''),
+        ('''	var headerLen int
+	if !c.isConnect {''',
+         '''	if buffer.Len() > 65535 {
+		buffer.Release()
+		return io.ErrShortBuffer
+	}
+	if buffer.Start() >= 2 && c.bufferedConnect() {
+		// WritePacket transfers ownership. Reuse the supplied headroom
+		// instead of copying the payload into a second plaintext buffer.
+		defer buffer.Release()
+		buffer.ExtendHeader(2)
+		return c.writeConnectedFrame(buffer.Bytes())
+	}
+	var headerLen int
+	if !c.isConnect {'''),
+    )),
+}
+PATCHES.update(UOT_FILES)
+
+
 def git_blob(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
 
@@ -342,7 +448,7 @@ def verify_tree(directory, allow_packet_only=False):
         if total > MAX_BYTES or len(rows) >= 5000:
             raise ValueError('Prepared sing exceeds source bounds')
         data = path.read_bytes()
-        if allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES) and git_blob(data) == PATCHES[relative][0]:
+        if allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES | UOT_FILES) and git_blob(data) == PATCHES[relative][0]:
             # A prior owned copy may predate either complete fix group. Only
             # exact pristine files may be upgraded, and only after every group
             # and the entire module reverse to the original pinned checksum.
@@ -370,7 +476,7 @@ def verify_tree(directory, allow_packet_only=False):
         rows.append((PREFIX + relative, hashlib.sha256(original).hexdigest()))
     if h1(rows) != SUM:
         raise ValueError('Prepared sing differs from its pinned module plus packet synchronization')
-    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES):
+    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES, UOT_FILES):
         changed = pristine_upgrades.intersection(group)
         if changed and changed != set(group):
             raise ValueError('Prepared sing has a partial UDP capacity, association or authentication policy')
