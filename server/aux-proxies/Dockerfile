@@ -47,6 +47,7 @@ COPY server/aux-proxies/patches/ssr-openssl-stack-hmac.patch /patches/ssr-openss
 COPY server/aux-proxies/patches/ssr-udp-shutdown.patch /patches/ssr-udp-shutdown.patch
 COPY server/aux-proxies/patches/ssr-ordered-download.patch /patches/ssr-ordered-download.patch
 COPY server/aux-proxies/patches/ssr-owned-ticket.patch /patches/ssr-owned-ticket.patch
+COPY server/aux-proxies/patches/ssr-board-cores.patch /patches/ssr-board-cores.patch
 COPY server/aux-proxies/test-ssr-obfs-abi.sh /tests/test-ssr-obfs-abi.sh
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential autoconf automake cmake git libtool pkg-config ca-certificates libssl-dev \
@@ -118,6 +119,10 @@ RUN apt-get update \
  && echo "7b72d60c7e65607f3e4542fe2f0e85e5e93ceec5b3af5089ef8c49c05fba5c09  /src/ssr/src/obfs/tls1.2_ticket.c" | sha256sum --check - \
  && echo "0142194e8cc5d0f7ade799ff14c2cd7aa32d7bdcf54a1fe9d14949cc4873d4a3  /src/ssr/src/obfs/tls1.2_ticket.h" | sha256sum --check - \
  && echo "1b58b5c99956f25b70faadead274754f469a8ce05d6871549a5efb11e1229212  /src/ssr/src/server/server.c" | sha256sum --check - \
+ && echo "5f68a1d4e0562ec9ff867e4923504c50f5fccea7a07035227e50f43704145e1c  /patches/ssr-board-cores.patch" | sha256sum --check - \
+ && git -C /src/ssr apply --check --whitespace=error-all /patches/ssr-board-cores.patch \
+ && git -C /src/ssr apply --whitespace=error-all /patches/ssr-board-cores.patch \
+ && echo "8ac6a358518ead87f3f1fcab1ae7ab5ad8aef5c40c28976442982615a103acf8  /src/ssr/src/server/server.c" | sha256sum --check - \
  && echo "0f26a13e27b2214ac5e9d3a5cb757e4dae06f9e5a6dd7c26369e9d6c753e2528  /src/ssr/src/ssr_executive.c" | sha256sum --check - \
  && echo "e833e773f9247c5768699b4b255f3053647f9d0452e67ab759920f2aab093039  /src/ssr/src/ssr_executive.h" | sha256sum --check - \
  && echo "e9fe80868fb6f501cf3a165cd61ff5fe049338c69e5ae0fe329cb5b001f3bbae  /src/ssr/src/tunnel.c" | sha256sum --check - \
