@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the full, exactly pinned server CLI with masked UDP batching.
 
-Only owned dependency copies are patched. The canonical image keeps the original
+Only owned copies and two pinned, temporary Go overlays are patched. The canonical image keeps the original
 checksum-verified libcronet.so and release license. No live runtime is started.
 """
 from pathlib import Path
@@ -55,6 +55,174 @@ HY2 = {
     'extra': {'hysteria2/routervpn_salamander_transform.go': 'salamander_packet_transform.go.tmpl'},
 }
 MODULES = (QUIC, HY2)
+
+# No SS records, UoT headers, socket readers or packet writers are replaced.
+# Overlay only the request classifier and the fresh outbound socket setup.
+MAX_RX = {
+    'guards': {
+        'common/uot/router.go': '98c6d608f330686aa1b70ece8e592dd6efc3ca03',
+        'route/conn.go': '66bdcf0a7a6a98cdf041233ceebb6494c39416d7',
+    },
+    'patches': {
+        'common/uot/router.go': (
+            ('	"github.com/sagernet/sing-box/adapter"',
+             '''	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-shadowsocks"'''),
+            ('type Router struct {', '''type maxReplyKey struct{}
+
+// Mark only the actual association created from a connected UoT-v2 request
+// on the local plugin's authenticated SS2022 service. The ordinary client
+// implements a method and a vector writer, but does not implement a service.
+func maxRequest(ctx context.Context, stream net.Conn, request uot.Request, metadata adapter.InboundContext) (context.Context, *uot.Conn) {
+	packet := uot.NewConn(stream, request)
+	dst := request.Destination
+	if request.IsConnect && dst.Addr.IsPrivate() && !dst.Addr.Is4In6() && dst.Addr.Zone() == "" &&
+		dst.Port != 0 && !dst.IsDomain() && metadata.InboundType == C.TypeShadowsocks && metadata.Source.Addr.IsLoopback() {
+		if server, ok := stream.(interface {
+			shadowsocks.Service
+			N.VectorisedWriter
+		}); ok && server.Name() == "2022-blake3-aes-256-gcm" {
+			ctx = context.WithValue(ctx, maxReplyKey{}, packet)
+		}
+	}
+	return ctx, packet
+}
+
+func IsMAXReply(ctx context.Context, conn N.PacketConn, destination M.Socksaddr) bool {
+	packet, ok := ctx.Value(maxReplyKey{}).(*uot.Conn)
+	if !ok || packet == nil || packet.RemoteAddr() != destination {
+		return false
+	}
+	// Enrolled services have Clash counters. Resolve their ordinary writer
+	// for identity only, as CopyPacket does. Never use it to transfer data.
+	writer, _ := N.UnwrapCountPacketWriter(conn, nil)
+	return writer == packet
+}
+
+type Router struct {'''),
+            ('		return r.router.RoutePacketConnection(ctx, uot.NewConn(conn, *request), metadata)',
+             '''		ctx, packet := maxRequest(ctx, conn, *request, metadata)
+		return r.router.RoutePacketConnection(ctx, packet, metadata)'''),
+            ('		r.router.RoutePacketConnectionEx(ctx, uot.NewConn(conn, *request), metadata, onClose)',
+             '''		ctx, packet := maxRequest(ctx, conn, *request, metadata)
+		r.router.RoutePacketConnectionEx(ctx, packet, metadata, onClose)'''),
+        ),
+        'route/conn.go': (
+            ('	"sync/atomic"', '''	"sync/atomic"
+	"syscall"'''),
+            ('	"github.com/sagernet/sing-box/common/dialer"',
+             '''	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/iponly"'''),
+            ('	"github.com/sagernet/sing-box/common/urltest"',
+             '''	"github.com/sagernet/sing-box/common/uot"
+	"github.com/sagernet/sing-box/common/urltest"'''),
+            ('	var udpTimeout time.Duration',
+             '''	// The direct outbound has just opened a per-association socket. Do
+	// this before either copy goroutine starts, after the normal handshake.
+	if !metadata.UDPConnect && !destinationAddress.IsValid() && !metadata.RouteOriginalDestination.IsValid() &&
+		!metadata.FakeIP && len(metadata.DestinationAddresses) == 0 && uot.IsMAXReply(ctx, conn, metadata.Destination) {
+		m.reserveMAXReplyBurst(this, remotePacketConn)
+	}
+	var udpTimeout time.Duration'''),
+            ('type trackedPacketConn struct {',
+             '''// The Linux server already bounds its other local UDP queues to this
+// request. Respect larger queues and skip the change if the current kernel
+// cap cannot be checked. Linux reports an effective size twice the request.
+func maxReadRequest(current, limit int) int {
+	const request = 256 << 10
+	if current <= 0 || current >= request || limit <= current/2 {
+		return 0
+	}
+	return min(request, limit)
+}
+
+func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.PacketConn) {
+	direct, ok := dialer.(interface {
+		Type() string
+		IsEmpty() bool
+	})
+	if !ok || direct.Type() != C.TypeDirect || !direct.IsEmpty() {
+		return
+	}
+	ip, ok := remote.(*iponly.PacketConn)
+	if !ok || ip == nil {
+		return
+	}
+	extended, ok := ip.NetPacketConn.(*bufio.ExtendedPacketConn)
+	if !ok || extended == nil {
+		return
+	}
+	tracked, ok := extended.PacketConn.(*trackedPacketConn)
+	if !ok || tracked == nil || tracked.manager != m || tracked.element == nil {
+		return
+	}
+	udp, ok := tracked.PacketConn.(*net.UDPConn)
+	if !ok || udp == nil || udp.RemoteAddr() != nil {
+		return
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return
+	}
+	var current int
+	var readErr error
+	if err := raw.Control(func(fd uintptr) {
+		current, readErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	}); err != nil || readErr != nil {
+		return
+	}
+	// A network namespace may hide rmem_max. Measure the size granted
+	// to a new unbound UDP socket in this namespace, without connecting,
+	// sending traffic or changing the current socket to a smaller value.
+	if current <= 0 || current >= 256<<10 {
+		return
+	}
+	probe, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(probe)
+	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 256<<10) != nil {
+		return
+	}
+	achieved, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if size := maxReadRequest(current, achieved/2); err == nil && size > 0 {
+		_ = udp.SetReadBuffer(size)
+	}
+}
+
+type trackedPacketConn struct {'''),
+        ),
+    },
+}
+
+
+def max_rx_overlay(source, owned, *, verify=False):
+    # Preserve the pinned source checkout. Both the full dependency listing
+    # and the compiler consume exactly the same generated, reversible overlay.
+    replacements = {}
+    for relative in MAX_RX['guards']:
+        original = source / relative
+        before = regular(original, 128 * 1024)
+        after = POLICY.transform(MAX_RX, relative, before)
+        backing = owned / relative
+        if not verify:
+            backing.parent.mkdir(parents=True, exist_ok=True)
+            with backing.open('xb') as output:
+                output.write(after)
+        if (regular(backing, 128 * 1024) != after or
+                POLICY.transform(MAX_RX, relative, after, True) != before):
+            raise ValueError('MAX receive overlay failed a source check: ' + relative)
+        replacements[str(original)] = str(backing)
+    path = owned / 'overlay.json'
+    payload = json.dumps({'Replace': replacements}, sort_keys=True).encode()
+    if not verify:
+        with path.open('xb') as output:
+            output.write(payload)
+    if regular(path, 64 * 1024) != payload:
+        raise ValueError('MAX receive overlay map changed')
+    return '-overlay=' + str(path)
 
 
 def run(arguments, *, cwd=None, env=None, timeout=1200):
@@ -243,17 +411,19 @@ def build(target, destination, source=None):
             source = temp/'source'
             fetch_source(source)
         source = prepare(source, env)
+        overlay = max_rx_overlay(source, temp/'max-rx')
         print('Prepared exact full-feature sing-box server source', flush=True)
         # Resolve only this target's compiled closure; do not download Cronet
         # libraries for every other architecture or modify cached dependencies.
-        run(['go', 'list', '-mod=readonly', '-tags='+TAGS, '-deps', './cmd/sing-box'], cwd=source, env=env)
+        run(['go', 'list', overlay, '-mod=readonly', '-tags='+TAGS, '-deps', './cmd/sing-box'], cwd=source, env=env)
         run(['go', 'mod', 'verify'], cwd=source, env=env)
         stage = temp/'bundle'
         stage.mkdir()
         ldflags = '-X github.com/sagernet/sing-box/constant.Version='+VERSION+' '+SHARED_LDFLAGS+' -s -w -buildid='
         print('Compiling exact full-feature sing-box server '+target, flush=True)
-        run(['go', 'build', '-mod=readonly', '-p', '2', '-trimpath', '-buildvcs=true', '-tags='+TAGS,
+        run(['go', 'build', overlay, '-mod=readonly', '-p', '2', '-trimpath', '-buildvcs=true', '-tags='+TAGS,
              '-ldflags='+ldflags, '-o', str(stage/'sing-box'), './cmd/sing-box'], cwd=source, env=env)
+        max_rx_overlay(source, temp/'max-rx', verify=True)
         verify_source(source, env)
         if digest() != policy:
             raise ValueError('Server build policy changed during compilation')
