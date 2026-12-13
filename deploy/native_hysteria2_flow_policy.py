@@ -17,7 +17,8 @@ _spec.loader.exec_module(OWNER)
 
 OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
-PREPARED = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
+PREPARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
+PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
 HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
@@ -79,6 +80,125 @@ func outboundTLSOptions('''),
 )
 CORE_PATCH = {'guards': {OUTBOUND: '6576bf9f13be247f0ffd9d4091c797a3c2a21d66'}, 'patches': {OUTBOUND: EDITS}}
 
+# Accept only the exact previous native projection, including all existing
+# ownership checks, when upgrading an already prepared core.
+ORDERED_EDITS = (
+    ('''type Outbound struct {
+	outbound.Adapter
+	logger logger.ContextLogger
+	client *hysteria2.Client
+	flows  *hysteria2.RouterVPNFlowPair
+}''',
+     '''type Outbound struct {
+	outbound.Adapter
+	logger      logger.ContextLogger
+	client      *hysteria2.Client
+	flows       *hysteria2.RouterVPNFlowPair
+	orderedPeer M.Socksaddr
+}'''),
+    ('\tif routerVPNParallelTCP(tag, options) && common.Contains(networkList, N.NetworkTCP) {',
+     '\torderedPeer := routerVPNOrderedPeer(ctx, tag, options)\n\tif (routerVPNParallelTCP(tag, options) || orderedPeer.IsValid()) && common.Contains(networkList, N.NetworkTCP) {'),
+    ('''	return &Outbound{
+		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		logger:  logger,
+		client:  client,
+		flows:   flows,
+	}, nil''',
+     '''	return &Outbound{
+		Adapter:     outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		logger:      logger,
+		client:      client,
+		flows:       flows,
+		orderedPeer: orderedPeer,
+	}, nil'''),
+    ('''// Only the standard protected native routes may share overlapping TCP flows.
+// Keep the existing client for specialized graphs and explicit bandwidth limits.
+func routerVPNParallelTCP(tag string, o option.Hysteria2OutboundOptions) bool {
+	return tag == "proxy" && (o.Detour ==''',
+     '''const routerVPNChildTag = "routervpn-custom-1-proxy"
+
+type routerVPNChildKey struct{}
+type routerVPNChild struct {
+	tls          *option.OutboundTLSOptions
+	target, peer M.Socksaddr
+	detour       string
+}
+
+// Only the native command passes its verified, parsed two-unit node here.
+// Bind admission to that parse's TLS object. A copied JSON tag grants nothing.
+func RouterVPNWithOrderedShadowsocks(ctx context.Context, graph option.Options, layer, root string) context.Context {
+	const physical = "routervpn-node-physical-egress"
+	rows := graph.Outbounds
+	if ctx == nil || ctx.Err() != nil || graph.Route == nil || graph.Route.Final != "proxy" ||
+		len(graph.Endpoints) != 0 || (len(rows) != 3 && len(rows) != 4) ||
+		rows[0].Tag != "proxy" || rows[0].Type != "shadowsocks" ||
+		rows[1].Tag != routerVPNChildTag || rows[1].Type != "hysteria2" ||
+		rows[len(rows)-1].Tag != physical || rows[len(rows)-1].Type != "routervpn-desktop-node-physical" {
+		return ctx
+	}
+	ss, ok := rows[0].Options.(*option.ShadowsocksOutboundOptions)
+	if !ok || ss == nil || ss.Detour != routerVPNChildTag || ss.Method != "2022-blake3-aes-256-gcm" ||
+		ss.Password == "" || ss.ServerPort == 0 || !ss.ServerOptions.Build().IsIP() ||
+		ss.Plugin != "" || ss.PluginOptions != "" || ss.Multiplex != nil || ss.UDPOverTCP != nil || ss.Network != "" {
+		return ctx
+	}
+	child, ok := rows[1].Options.(*option.Hysteria2OutboundOptions)
+	if !ok || child == nil || !routerVPNParallelOptions(*child) || child.ServerPort == 0 ||
+		!child.ServerOptions.Build().IsIP() || child.Network != "" || child.DomainResolver != nil {
+		return ctx
+	}
+	switch layer {
+	case "", "off":
+		if len(rows) != 3 || root != routerVPNChildTag || child.Detour != physical {
+			return ctx
+		}
+	case "direct-aes-256-gcm":
+		if len(rows) != 4 || root != "start-layer-aes" || child.Detour != root || child.Server != "127.0.0.1" ||
+			rows[2].Tag != root || rows[2].Type != "routervpn-direct-aes" {
+			return ctx
+		}
+	default:
+		return ctx
+	}
+	return context.WithValue(ctx, routerVPNChildKey{}, routerVPNChild{
+		tls: child.TLS, target: child.ServerOptions.Build(), peer: ss.ServerOptions.Build(), detour: child.Detour,
+	})
+}
+
+func routerVPNOrderedPeer(ctx context.Context, tag string, o option.Hysteria2OutboundOptions) M.Socksaddr {
+	if tag == routerVPNChildTag && routerVPNParallelOptions(o) {
+		c, ok := ctx.Value(routerVPNChildKey{}).(routerVPNChild)
+		if ok && c.tls == o.TLS && c.target == o.ServerOptions.Build() && c.detour == o.Detour {
+			return c.peer
+		}
+	}
+	return M.Socksaddr{}
+}
+
+// The carrier sees the Shadowsocks receiver as its destination. Its retained
+// parent metadata still identifies the application flow, including TCP DNS.
+func (h *Outbound) routerVPNParallelStream(ctx context.Context, destination M.Socksaddr) bool {
+	if !h.orderedPeer.IsValid() {
+		return true
+	}
+	meta := adapter.ContextFrom(ctx)
+	return destination == h.orderedPeer && meta != nil && meta.Outbound == "proxy" &&
+		meta.Destination.IsValid() && meta.Destination.Port != 0 &&
+		meta.Destination.Port != 53 && meta.Destination.Port != 853
+}
+
+// Keep the original primary selector independent of ordered-node admission.
+func routerVPNParallelTCP(tag string, o option.Hysteria2OutboundOptions) bool {
+	return tag == "proxy" && routerVPNParallelOptions(o)
+}
+
+func routerVPNParallelOptions(o option.Hysteria2OutboundOptions) bool {
+	return (o.Detour =='''),
+    ('\t\tif h.flows != nil && destination.Port != 53 && destination.Port != 853 {',
+     '\t\tif h.flows != nil && destination.Port != 53 && destination.Port != 853 && h.routerVPNParallelStream(ctx, destination) {'),
+)
+ORDERED_PATCH = {'guards': {OUTBOUND: 'f13e73810d3eeca55851fcb29fd76d3bdf704164'}, 'patches': {OUTBOUND: ORDERED_EDITS}}
+
 
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
@@ -111,38 +231,46 @@ def plan(vendor):
     path = owned(vendor, OUTBOUND)
     raw = path.read_bytes()
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
-    original = OWNER.transform(CORE_PATCH, OUTBOUND, raw, reverse=True) if prepared else raw
+    previous = OWNER.transform(ORDERED_PATCH, OUTBOUND, raw, reverse=True) if prepared else raw
+    upgrading = hashlib.sha256(previous).hexdigest() == PREVIOUS
+    original = OWNER.transform(CORE_PATCH, OUTBOUND, previous, reverse=True) if upgrading else previous
     if hashlib.sha256(original).hexdigest() != ORIGINAL:
         raise ValueError('Unexpected native Hysteria2 outbound source')
-    expected = OWNER.transform(CORE_PATCH, OUTBOUND, original)
+    standard = OWNER.transform(CORE_PATCH, OUTBOUND, original)
+    if hashlib.sha256(standard).hexdigest() != PREVIOUS:
+        raise ValueError('Native Hysteria2 primary policy changed')
+    expected = OWNER.transform(ORDERED_PATCH, OUTBOUND, standard)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != raw:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
-    return vendor, path, expected, template, prepared
+    return vendor, path, expected, template, prepared, upgrading
 
 
 def verify(vendor, go='go', env=None):
-    vendor, _, _, _, prepared = plan(vendor)
+    vendor, _, _, _, prepared, _ = plan(vendor)
     if not prepared:
         raise ValueError('Native Hysteria2 TCP routing is missing')
     OWNER.verify(vendor, go, env, modules=MODULES)
 
 
 def prepare(vendor):
-    vendor, path, expected, template, prepared = plan(vendor)
+    vendor, path, expected, template, prepared, upgrading = plan(vendor)
     if prepared:
         verify(vendor)
         return
     module = vendor/HY2['copy']
     helper = module/HELPER
-    if module.exists() and not helper.exists():
+    if not upgrading and module.exists() and not helper.exists():
         # Upgrade an already prepared Direct AES copy only after reconstructing
         # the exact previous module checksum and checking its Go replacement.
         OWNER.module_plan(vendor, modules=MODULES, allow_previous=True)
         OWNER.verify_tree(OWNER.HY2, module)
         with helper.open('xb') as output:
             output.write(template)
-    OWNER.prepare(vendor, modules=MODULES)
-    if hashlib.sha256(owned(vendor, OUTBOUND).read_bytes()).hexdigest() != ORIGINAL:
+    if upgrading:
+        OWNER.verify(vendor, modules=MODULES)
+    else:
+        OWNER.prepare(vendor, modules=MODULES)
+    if hashlib.sha256(owned(vendor, OUTBOUND).read_bytes()).hexdigest() != (PREVIOUS if upgrading else ORIGINAL):
         raise ValueError('Native Hysteria2 outbound changed during preparation')
     path.write_bytes(expected)
     verify(vendor)

@@ -15,6 +15,7 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/hysteria2"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/spf13/cobra"
@@ -359,6 +360,18 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 	parsed, err := SJ.UnmarshalExtendedContext[option.Options](graph, []byte(policy.Config()))
 	if err != nil {
 		return err
+	}
+	// The generated CUSTOM tag is insufficient on its own. Bind the child
+	// only to this authenticated parent's exact, freshly validated node.
+	if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok && len(parsed.Outbounds) >= 2 &&
+		parsed.Outbounds[1].Tag == "routervpn-custom-1-proxy" {
+		sealed, meta, _, readErr := node.ReadValidated()
+		if readErr != nil || sealed != string(parsed.RawMessage) {
+			return routerVPNExternalFailure
+		}
+		if meta.Mode == "custom" && meta.TargetOS == "linux" && meta.FinalTag == "proxy" && len(meta.Roots) == 1 {
+			graph = hysteria2.RouterVPNWithOrderedShadowsocks(graph, parsed, meta.StartLayer, meta.Roots[0].Tag)
+		}
 	}
 	parsed.Log = &option.LogOptions{Disabled: true}
 	for _, existing := range routerVPNExternalConstructed(graph) {
