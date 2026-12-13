@@ -54,7 +54,10 @@ func captureDesktopLinuxMTUView(ctx context.Context, a *app, request string) (vi
 		}
 		view.identity = mtuViewIdentity{Session: session.ID, Profile: desktopExternalPathProfileID(h.launch)}
 		view.live, view.busy = live, h.mtu != nil || live.Active
-		view.auto = strings.EqualFold(strings.TrimSpace(profile.MTUPolicy), "auto")
+		// The sealed proof carries the selected runtime options for a single
+		// node and the actual exit profile for an ordered chain.
+		view.auto = strings.EqualFold(strings.TrimSpace(profile.MTUPolicy), "auto") &&
+			!profile.JumboTUN && (h.policy == nil || !h.savedOptions[1])
 		operation := lookupMTUViewOperationContext(ctx, a, view.identity, request)
 		if err := ctx.Err(); err != nil {
 			return err

@@ -46,6 +46,9 @@ func captureMTUMultihopSnapshot(a *app, selected common.RouterProfile, st state,
 		entry.ID == exit.ID || !common.ValidNodeProofID(entry.NodeProofID) || !common.ValidNodeProofID(exit.NodeProofID) || entry.NodeProofID == exit.NodeProofID {
 		return mtuRetestSnapshot{}, errors.New("multihop MTU requires both distinct captured Router node identities")
 	}
+	if exit.JumboTUN {
+		return mtuRetestSnapshot{}, errors.New("turn off Jumbo on the active exit before MTU Retest")
+	}
 	if !strings.EqualFold(strings.TrimSpace(exit.MTUPolicy), "auto") {
 		return mtuRetestSnapshot{}, errors.New("set the active exit node MTU policy to Auto before Retest")
 	}
@@ -138,7 +141,7 @@ func validateMTUMultihopLocked(a *app, snapshot mtuRetestSnapshot) error {
 	entry, e := a.profileByIDLocked(path.Entry.ID)
 	exit, x := a.profileByIDLocked(snapshot.Profile.ID)
 	if !c || !e || !x || mtuProfileSnapshotToken(control) != path.ControlToken || mtuProfileSnapshotToken(entry) != path.EntryToken ||
-		mtuProfileSnapshotToken(exit) != snapshot.ProfileToken || !strings.EqualFold(strings.TrimSpace(exit.MTUPolicy), "auto") {
+		mtuProfileSnapshotToken(exit) != snapshot.ProfileToken || exit.JumboTUN || !strings.EqualFold(strings.TrimSpace(exit.MTUPolicy), "auto") {
 		return errors.New("multihop control, entry or exit policy changed during MTU Retest")
 	}
 	if raw, found := nativeMultihopOwners.Load(a); !found || raw != path.Native {

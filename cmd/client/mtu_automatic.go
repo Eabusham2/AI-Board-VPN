@@ -150,7 +150,9 @@ func (a *app) startRouterNodeAutomaticMTUWithContextRun(run func(context.Context
 		profileID = a.state.RouterID
 	}
 	profile, found := a.profileByIDLocked(profileID)
-	eligible := !a.controllerClosingLocked() && found && command != nil && a.state.Connected && a.state.Phase == "connected" && strings.EqualFold(profile.MTUPolicy, "auto") && profile.External == nil && profile.NodeKind != "external"
+	eligible := !a.controllerClosingLocked() && found && command != nil && a.state.Connected && a.state.Phase == "connected" &&
+		strings.EqualFold(profile.MTUPolicy, "auto") && !routerNodeJumboSelected(profile, a.state) &&
+		profile.External == nil && profile.NodeKind != "external"
 	a.mu.Unlock()
 	if !eligible || run == nil || mtuSuspended(a) {
 		return

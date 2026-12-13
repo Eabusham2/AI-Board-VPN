@@ -323,6 +323,13 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Jumbo fixes the owned TUN at 9000 without replacing the saved MTU policy.
+// A single-node launch can also select it at runtime. For Multihop the
+// options in state belong to the control profile, not necessarily the exit.
+func routerNodeJumboSelected(profile common.RouterProfile, st state) bool {
+	return profile.JumboTUN || st.Jumbo && st.Mode != "multihop" && st.LogicalMode != "multihop"
+}
+
 func captureMTURetestSnapshot(a *app) (mtuRetestSnapshot, error) {
 	a.mu.Lock()
 	selectedID := a.profiles.SelectedID
@@ -348,6 +355,9 @@ func captureMTURetestSnapshot(a *app) (mtuRetestSnapshot, error) {
 	}
 	if st.RouterID != "" && st.RouterID != p.ID {
 		return mtuRetestSnapshot{}, errors.New("active Router VPN path does not match the selected node; refusing MTU Retest")
+	}
+	if routerNodeJumboSelected(p, st) {
+		return mtuRetestSnapshot{}, errors.New("turn off Jumbo before MTU Retest")
 	}
 	if strings.ToLower(strings.TrimSpace(p.MTUPolicy)) != "auto" {
 		return mtuRetestSnapshot{}, errors.New("set this node MTU policy to Auto before Retest")
@@ -443,7 +453,7 @@ func validateMTURetestSnapshotState(a *app, snapshot mtuRetestSnapshot) error {
 	if !ok || mtuProfileSnapshotToken(current) != snapshot.ProfileToken {
 		return errors.New("Router VPN profile identity/path policy changed while MTU Retest was running; stale result was not adopted")
 	}
-	if strings.ToLower(strings.TrimSpace(current.MTUPolicy)) != "auto" {
+	if routerNodeJumboSelected(current, a.state) || strings.ToLower(strings.TrimSpace(current.MTUPolicy)) != "auto" {
 		return errors.New("MTU policy changed from Auto while MTU Retest was running; stale result was not adopted")
 	}
 	if mtuStateSnapshotToken(a.state) != snapshot.StateToken {
@@ -530,7 +540,8 @@ func persistMTUMeasurement(a *app, snapshot mtuRetestSnapshot, measurement mtuMe
 		}
 		x := &a.profiles.Profiles[i]
 		previous := *x
-		if mtuProfileSnapshotToken(*x) != snapshot.ProfileToken || strings.ToLower(strings.TrimSpace(x.MTUPolicy)) != "auto" {
+		if mtuProfileSnapshotToken(*x) != snapshot.ProfileToken || routerNodeJumboSelected(*x, a.state) ||
+			strings.ToLower(strings.TrimSpace(x.MTUPolicy)) != "auto" {
 			return common.RouterProfile{}, errors.New("Router VPN profile changed before MTU result persistence")
 		}
 		x.EffectiveMTU = measurement.Winner.MTU
