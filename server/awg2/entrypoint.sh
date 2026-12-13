@@ -8,6 +8,10 @@ case ${ROUTER_VPN_QUEUE_WORKERS:-1} in
   1|4) ;;
   *) echo 'ERROR: ROUTER_VPN_QUEUE_WORKERS must be 1 or 4.' >&2; exit 1 ;;
 esac
+case ${ROUTER_VPN_AWG_BALANCED_LAN:-0} in
+  0|1) ;;
+  *) echo 'ROUTER_VPN_AWG_BALANCED_LAN must be 0 or 1.' >&2; exit 1 ;;
+esac
 case ${ROUTER_VPN_QUEUE_PROFILE:-disabled} in
   disabled|internet|lan) ;;
   *) echo 'ERROR: ROUTER_VPN_QUEUE_PROFILE must be disabled, internet or lan.' >&2; exit 1 ;;
