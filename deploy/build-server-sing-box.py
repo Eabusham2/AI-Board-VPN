@@ -56,7 +56,7 @@ HY2 = {
 }
 MODULES = (QUIC, HY2)
 
-# Keep the tracked socket reader, original UoT framing and SS writer.
+# Keep the tracked socket owner, original UoT framing and SS writer.
 # Buffer only authenticated local replies between the two existing endpoints.
 MAX_RX = {
     'guards': {
@@ -109,6 +109,8 @@ type Router struct {'''),
 		r.router.RoutePacketConnectionEx(ctx, packet, metadata, onClose)'''),
         ),
         'route/conn.go': (
+            ('	"context"', '''	"context"
+	"encoding/binary"'''),
             ('	"sync/atomic"', '''	"sync/atomic"
 	"syscall"'''),
             ('	"github.com/sagernet/sing-box/common/dialer"',
@@ -120,7 +122,8 @@ type Router struct {'''),
             ('''	"github.com/sagernet/sing/service"''',
              '''	"github.com/sagernet/sing/service"
 
-	"golang.org/x/sync/semaphore"'''),
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/sys/unix"'''),
             ('''	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)''',
              '''	go m.packetConnectionCopy(ctx, conn, destination, false, false, &done, onClose)
@@ -163,20 +166,8 @@ func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.Pac
 	if !ok || direct.Type() != C.TypeDirect || !direct.IsEmpty() {
 		return false
 	}
-	ip, ok := remote.(*iponly.PacketConn)
-	if !ok || ip == nil {
-		return false
-	}
-	extended, ok := ip.NetPacketConn.(*bufio.ExtendedPacketConn)
-	if !ok || extended == nil {
-		return false
-	}
-	tracked, ok := extended.PacketConn.(*trackedPacketConn)
-	if !ok || tracked == nil || tracked.manager != m || tracked.element == nil {
-		return false
-	}
-	udp, ok := tracked.PacketConn.(*net.UDPConn)
-	if !ok || udp == nil || udp.RemoteAddr() != nil {
+	udp, owner := maxReplySocket(remote)
+	if udp == nil || owner != m {
 		return false
 	}
 	reserveMAXSocketBurst(udp)
@@ -244,19 +235,125 @@ func newMAXReplyDrain(ctx context.Context) *maxReplyDrain {
 	}
 }
 
-// Only this producer calls the original IP-only, tracked ReadPacket. One
-// scratch buffer fits any valid UDP payload, including a full jumbo packet.
+// The eligibility check and reader must agree on the exact UDP owner.
+// IPOnly and trackedPacketConn both mark this reader replaceable. Neither
+// socket writes nor close/deadline ownership move to the raw reader.
+func maxReplySocket(input any) (*net.UDPConn, *ConnectionManager) {
+	ip, ok := input.(*iponly.PacketConn)
+	if !ok || ip == nil || !ip.ReaderReplaceable() {
+		return nil, nil
+	}
+	extended, ok := ip.NetPacketConn.(*bufio.ExtendedPacketConn)
+	if !ok || extended == nil {
+		return nil, nil
+	}
+	tracked, ok := extended.PacketConn.(*trackedPacketConn)
+	if !ok || tracked == nil || tracked.manager == nil || tracked.element == nil || !tracked.ReaderReplaceable() {
+		return nil, nil
+	}
+	udp, ok := tracked.PacketConn.(*net.UDPConn)
+	if !ok || udp == nil || udp.RemoteAddr() != nil {
+		return nil, nil
+	}
+	return udp, tracked.manager
+}
+
+type maxReplyRead func([]byte, []byte) (int, int, int, netip.AddrPort, error)
+
+// Only called for the download side of a verified local SS2022 association.
+// Never return to ReadPacket after GRO was enabled, even for a short tail.
+func maxReplyReader(input N.PacketReader) maxReplyRead {
+	udp, _ := maxReplySocket(input)
+	if udp == nil {
+		return nil
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	var read maxReplyRead
+	_ = raw.Control(func(fd uintptr) {
+		if unix.SetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_GRO, 1) == nil {
+			read = udp.ReadMsgUDPAddrPort
+		}
+	})
+	return read
+}
+
+// UDP_GRO supplies a native int segment length. With no such control
+// message this is one ordinary datagram, including a zero-length packet.
+func maxReplyStep(n, flags int, control []byte) (int, error) {
+	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+		return 0, io.ErrShortBuffer
+	}
+	step := 0
+	for len(control) != 0 {
+		if len(control) < unix.CmsgLen(0) {
+			return 0, os.ErrInvalid
+		}
+		header, data, rest, err := unix.ParseOneSocketControlMessage(control)
+		if err != nil {
+			return 0, err
+		}
+		if header.Level == unix.SOL_UDP && header.Type == unix.UDP_GRO {
+			if step != 0 || len(data) != 4 {
+				return 0, os.ErrInvalid
+			}
+			step = int(binary.NativeEndian.Uint32(data))
+			if step <= 0 || step > n {
+				return 0, os.ErrInvalid
+			}
+		}
+		control = rest
+	}
+	if step == 0 {
+		step = n
+	}
+	return step, nil
+}
+
 func (q *maxReplyDrain) receive(input N.PacketReader) {
+	q.receiveFrom(input, maxReplyReader(input))
+}
+
+// Reuse the same 64 KiB scratch and the same 256 KiB queue. A single
+// kernel read can consume a whole WG/AWG UDP_SEGMENT burst. Split before
+// charging queue credits, passing counters or writing any UoT frame.
+func (q *maxReplyDrain) receiveFrom(input N.PacketReader, read maxReplyRead) {
 	defer close(q.ready)
 	scratch := buf.NewSize(65535)
 	defer scratch.Release()
+	var control [128]byte
 	for {
 		if err := context.Cause(q.ctx); err != nil {
 			q.err = err
 			return
 		}
 		scratch.Reset()
-		peer, err := input.ReadPacket(scratch)
+		var peer M.Socksaddr
+		var step int
+		var err error
+		if read == nil {
+			peer, err = input.ReadPacket(scratch)
+			step = scratch.Len()
+		} else {
+			var n, nn, flags int
+			var addr netip.AddrPort
+			n, nn, flags, addr, err = read(scratch.FreeBytes(), control[:])
+			if err == nil {
+				if n < 0 || n > scratch.FreeLen() || nn < 0 || nn > len(control) || !addr.IsValid() {
+					q.err = os.ErrInvalid
+					return
+				}
+				step, err = maxReplyStep(n, flags, control[:nn])
+				if err != nil {
+					q.err = err
+					return
+				}
+				scratch.Extend(n)
+				peer = M.SocksaddrFromNetIP(addr).Unwrap()
+			}
+		}
 		if err != nil {
 			if N.IsPacketTooBig(err) {
 				continue
@@ -264,22 +361,25 @@ func (q *maxReplyDrain) receive(input N.PacketReader) {
 			q.err = err
 			return
 		}
-		// The pinned allocator rounds up to powers of two. Charge at least
-		// one slot, including for empty packets. Block only on a full queue.
-		size := scratch.Len()
-		charge := int64(maxReplyUnit)
-		for charge < int64(size) {
-			charge *= 2
+		for payload := scratch.Bytes(); ; {
+			size := min(step, len(payload))
+			charge := int64(maxReplyUnit)
+			for charge < int64(size) {
+				charge *= 2
+			}
+			if err = q.space.Acquire(q.ctx, charge); err != nil {
+				q.err = err
+				return
+			}
+			body := buf.NewSize(max(1, size))
+			copy(body.Extend(size), payload[:size])
+			// One slot minimum per datagram guarantees channel space.
+			q.ready <- maxReplyPacket{body, peer, charge}
+			if size == len(payload) {
+				break
+			}
+			payload = payload[size:]
 		}
-		if err = q.space.Acquire(q.ctx, charge); err != nil {
-			q.err = err
-			return
-		}
-		body := buf.NewSize(max(1, size))
-		copy(body.Extend(size), scratch.Bytes())
-		// At least one slot is charged per packet. Successful acquisition
-		// therefore guarantees space even if the consumer has stopped.
-		q.ready <- maxReplyPacket{body, peer, charge}
 	}
 }
 

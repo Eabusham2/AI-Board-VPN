@@ -4,6 +4,8 @@ package main
 
 import (
 	"net"
+	"sync"
+
 	"router-vpn/internal/directaes"
 )
 
@@ -24,6 +26,17 @@ type localReplyBlock struct {
 	borrowed bool
 }
 
+func (b *localReplyBlock) appendReplies(packets [][]byte) int {
+	count := min(len(packets), len(b.view)-b.n)
+	for _, p := range packets[:count] {
+		i := b.n
+		n := copy(b.payload[i][:], p)
+		b.view[i] = b.payload[i][:n:n]
+		b.n++
+	}
+	return count
+}
+
 func (b *localReplyBlock) reset() {
 	for i := 0; i < b.n; i++ {
 		if !b.borrowed {
@@ -41,6 +54,11 @@ type replyWindow struct {
 	done     chan struct{}
 	returned chan struct{}
 	err      error // only read after done is closed
+
+	// Only the last queued, copied block can grow. Detach it before
+	// sealing so neither a send nor a retry ever holds this lock.
+	mu   sync.Mutex
+	tail *localReplyBlock
 }
 
 func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
@@ -52,6 +70,11 @@ func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
 	go func() {
 		defer close(w.done)
 		for b := range w.ready {
+			w.mu.Lock()
+			if w.tail == b {
+				w.tail = nil
+			}
+			w.mu.Unlock()
 			err := send(b.view[:b.n])
 			borrowed := b.borrowed
 			b.reset()
@@ -90,21 +113,38 @@ func (w *replyWindow) enqueue(packets [][]byte) error {
 		return net.ErrClosed
 	default:
 	}
+	// Short reads (including unsegmented UDP on a GRO socket) would
+	// otherwise strand most of the bounded window. Publish immediately
+	// and fill unused slots only while the writer is still behind.
+	if !borrowed {
+		w.mu.Lock()
+		if b := w.tail; b != nil {
+			packets = packets[b.appendReplies(packets):]
+			if b.n == len(b.view) {
+				w.tail = nil
+			}
+		}
+		w.mu.Unlock()
+		if len(packets) == 0 {
+			return nil
+		}
+	}
 	var b *localReplyBlock
 	select {
 	case <-w.done:
 		return net.ErrClosed
 	case b = <-w.free:
 	}
-	b.n = len(packets)
-	b.borrowed = borrowed
-	for i, p := range packets {
-		if borrowed {
-			b.view[i] = p
-			continue
+	if borrowed {
+		b.borrowed = true
+		b.n = copy(b.view[:], packets)
+	} else {
+		b.appendReplies(packets)
+		if b.n < len(b.view) {
+			w.mu.Lock()
+			w.tail = b
+			w.mu.Unlock()
 		}
-		n := copy(b.payload[i][:], p)
-		b.view[i] = b.payload[i][:n:n]
 	}
 	// A block taken from free always has room in ready.
 	w.ready <- b
@@ -121,8 +161,10 @@ func (w *replyWindow) enqueue(packets [][]byte) error {
 func (w *replyWindow) finish() error {
 	close(w.ready)
 	<-w.done
+	w.tail = nil
 	for b := range w.ready {
 		b.reset()
+		w.free <- b
 	}
 	return w.err
 }

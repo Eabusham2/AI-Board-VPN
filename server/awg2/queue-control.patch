@@ -150,28 +150,30 @@
 +}
 --- a/device/peer.go
 +++ b/device/peer.go
-@@ -16,6 +16,8 @@
+@@ -16,6 +16,9 @@
  )
  
  type Peer struct {
++	aqmFlows          *queuedFlows
 +	aqmState          outboundCoDel
 +	aqmBytes          *atomic.Int64
  	isRunning         atomic.Bool
  	keypairs          Keypairs
  	handshake         Handshake
-@@ -79,6 +81,11 @@
+@@ -79,6 +82,12 @@
  
  	// create peer
  	peer := new(Peer)
 +	if device.aqmEnabled {
 +		peer.aqmBytes = new(atomic.Int64)
++		peer.aqmFlows = newQueuedFlows()
 +		peer.aqmState.target = device.aqmTarget
 +		peer.aqmState.interval = device.aqmInterval
 +	}
  
  	peer.udpWindow.Store(DefaultUdpWindow)
  
-@@ -280,13 +287,32 @@
+@@ -280,13 +289,32 @@
  	peer.ZeroAndFlushAll()
  }
  
@@ -217,7 +219,7 @@
  	}
 --- /dev/null
 +++ b/device/queue_control.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,142 @@
 +// SPDX-License-Identifier: MIT
 +// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
 +package device
@@ -242,7 +244,7 @@
 +func (q *outboundCoDel) nextDrop(t time.Duration, n uint32) time.Duration {
 +	return t + time.Duration(float64(q.period())/math.Sqrt(float64(n)))
 +}
-+func (q *outboundCoDel) drop(now, entered time.Duration, backlog, maxPacket int64) bool {
++func (q *outboundCoDel) drop(now, entered time.Duration, backlog, maxPacket int64, lastInFlow bool) bool {
 +	if maxPacket > q.maxPacket {
 +		q.maxPacket = maxPacket
 +	}
@@ -255,7 +257,9 @@
 +		q.firstAbove = now + q.period()
 +		return false
 +	}
-+	if now < q.firstAbove {
++	// Keep the queue clock current even when a final packet is ineligible.
++	// A due signal stays due for the next backlogged flow.
++	if lastInFlow || now < q.firstAbove {
 +		return false
 +	}
 +	if q.dropping {
@@ -310,6 +314,9 @@
 +	if c.aqmAccount != nil {
 +		panic("outbound container accounted twice")
 +	}
++	for _, e := range c.elems {
++		p.aqmFlows.register(e)
++	}
 +	c.aqmAccount = p.aqmBytes
 +	c.aqmAt = time.Since(p.device.aqmEpoch)
 +}
@@ -349,7 +356,7 @@
 +	packet := elem.packet
 +	// A different peer’s backlog cannot keep this sender busy after a drop.
 +	remaining := c.aqmAccount.Load() - processed - int64(len(packet))
-+	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+int64(p.device.paddings.transport.Load())+MinMessageSize)) {
++	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+int64(p.device.paddings.transport.Load())+MinMessageSize), elem.lastInFlow()) {
 +		p.device.aqmDrops.Add(1)
 +		return true
 +	}
@@ -378,7 +385,15 @@
  	"time"
  
  	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
-@@ -58,6 +59,10 @@
+@@ -48,6 +49,7 @@
+  */
+ 
+ type QueueOutboundElement struct {
++	aqmFlow     *atomic.Int32
+ 	buffer      *[MaxMessageSize]byte // slice holding the packet data
+ 	packet      []byte                // slice of "buffer" (always!)
+ 	nonce       uint64                // nonce for encryption
+@@ -58,6 +60,10 @@
  }
  
  type QueueOutboundElementsContainer struct {
@@ -389,7 +404,15 @@
  	sync.Mutex
  	elems []*QueueOutboundElement
  }
-@@ -476,6 +481,7 @@
+@@ -77,6 +83,7 @@
+ // avoids accidentally keeping other objects around unnecessarily.
+ // It also reduces the possible collateral damage from use-after-free bugs.
+ func (elem *QueueOutboundElement) clearPointers() {
++	elem.lastInFlow()
+ 	elem.buffer = nil
+ 	elem.packet = nil
+ 	elem.keypair = nil
+@@ -476,6 +483,7 @@
  
  			// add to parallel and sequential queue
  			if peer.isRunning.Load() {
@@ -397,7 +420,7 @@
  				peer.queue.outbound.c <- elemsContainer
  				peer.device.queue.encryption.c <- elemsContainer
  			} else {
-@@ -600,9 +606,7 @@
+@@ -600,9 +608,7 @@
  			}
  
  			udpWindow := elem.padding + MinMessageSize + uint32(len(elem.packet))
@@ -408,7 +431,7 @@
  
  			// fill crypto padding
  			crypt := elem.buffer[:elem.padding]
-@@ -665,6 +669,7 @@
+@@ -665,6 +671,7 @@
  				cip.XORKeyStream(header, header)
  			}
  		}
@@ -416,7 +439,7 @@
  		elemsContainer.Unlock()
  	}
  }
-@@ -677,9 +682,17 @@
+@@ -677,9 +684,17 @@
  	}()
  	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
  
@@ -435,7 +458,7 @@
  		bufs = bufs[:0]
  		if elemsContainer == nil {
  			return
-@@ -691,7 +704,9 @@
+@@ -691,7 +706,9 @@
  			// The timers and SendBuffers code are resilient to a few stragglers.
  			// TODO: rework peer shutdown order to ensure
  			// that we never accidentally keep timers alive longer than necessary.
@@ -446,7 +469,7 @@
  			for _, elem := range elemsContainer.elems {
  				device.PutMessageBuffer(elem.buffer)
  				device.PutOutboundElement(elem)
-@@ -700,12 +715,24 @@
+@@ -700,12 +717,24 @@
  			continue
  		}
  		dataSent := false
@@ -472,7 +495,7 @@
  			if !elem.isKeepalive {
  				dataSent = true
  			}
-@@ -713,12 +740,14 @@
+@@ -713,12 +742,14 @@
  			bufs = append(bufs, elem.packet)
  		}
  
@@ -493,3 +516,141 @@
  		}
  
  		for _, elem := range elemsContainer.elems {
+--- /dev/null
++++ b/device/queued_flows.go
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: MIT
++
++package device
++
++import (
++	"hash/maphash"
++	"sync/atomic"
++)
++
++// Count queued packets before encryption. A busy flow must not make a lone
++// packet of another flow pay its congestion signal. A hash collision just
++// shares the old eligibility, without a growing map or retained addresses.
++type queuedFlows struct {
++	seed     maphash.Seed
++	tcp, udp [256]atomic.Int32
++}
++
++func newQueuedFlows() *queuedFlows { return &queuedFlows{seed: maphash.MakeSeed()} }
++
++// Fall back to the peer queue for unknown transports, options, extension
++// headers and fragments. No packet data, forwarding or order is changed.
++func (q *queuedFlows) register(e *QueueOutboundElement) {
++	p := e.packet
++	var proto byte
++	var tuple []byte
++	switch {
++	case len(p) >= 24 && p[0] == 0x45 && p[6]&0x3f == 0 && p[7] == 0:
++		proto, tuple = p[9], p[12:24]
++	case len(p) >= 44 && p[0]>>4 == 6:
++		proto, tuple = p[6], p[8:44]
++	default:
++		return
++	}
++	switch proto {
++	case 6:
++		e.aqmFlow = &q.tcp[uint8(maphash.Bytes(q.seed, tuple))]
++	case 17:
++		e.aqmFlow = &q.udp[uint8(maphash.Bytes(q.seed, tuple))]
++	default:
++		return
++	}
++	e.aqmFlow.Add(1)
++}
++
++// The normal sender releases this before the congestion decision. Pool
++// return covers stopped peers, failed encryption and discarded packets.
++func (e *QueueOutboundElement) lastInFlow() bool {
++	if n := e.aqmFlow; n != nil {
++		e.aqmFlow = nil
++		return n.Add(-1) == 0
++	}
++	return false
++}
+--- /dev/null
++++ b/device/sparse_flow_test.go
+@@ -0,0 +1,79 @@
++package device
++
++import (
++	"encoding/binary"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func flowGuardTestPacket(v, proto byte, port uint16, size int) *QueueOutboundElement {
++	b := make([]byte, size)
++	start := 20
++	if v == 4 {
++		b[0] = 0x45
++		b[9] = proto
++		b[12] = 10
++		b[16] = 172
++		binary.BigEndian.PutUint16(b[2:4], uint16(size))
++	} else {
++		b[0] = 0x60
++		b[6] = proto
++		b[8] = 0x20
++		b[24] = 0xfd
++		start = 40
++		binary.BigEndian.PutUint16(b[4:6], uint16(size-40))
++	}
++	binary.BigEndian.PutUint16(b[start:start+2], port)
++	binary.BigEndian.PutUint16(b[start+2:start+4], 42)
++	return &QueueOutboundElement{packet: b}
++}
++func TestRouterVPNIsolatedFlow(t *testing.T) {
++	for _, v := range []byte{4, 6} {
++		for _, proto := range []byte{6, 17} {
++			d := new(Device)
++			d.tun.mtu.Store(1420)
++			d.aqmEnabled = true
++			d.aqmEpoch = time.Now()
++			p := &Peer{device: d, aqmBytes: new(atomic.Int64)}
++			p.aqmFlows = newQueuedFlows()
++			c := &QueueOutboundElementsContainer{}
++			other := byte(6)
++			if proto == 6 {
++				other = 17
++			}
++			lone := flowGuardTestPacket(v, other, 1234, 1420)
++			c.elems = append(c.elems, lone)
++			for i := 0; i < 22; i++ {
++				c.elems = append(c.elems, flowGuardTestPacket(v, proto, 1000, 1420))
++			}
++			p.trackAQM(c)
++			d.finishAQM(c)
++			for _, elem := range c.elems {
++				elem.packet = make([]byte, 1452)
++			}
++			p.aqmState.firstAbove = time.Millisecond
++			var processed int64
++			for i, elem := range c.elems {
++				dropped := p.dropAQM(c, elem, time.Second, processed)
++				if i == 0 && dropped {
++					t.Fatal("another flow consumed the last queued packet")
++				}
++				if i == 1 && !dropped {
++					t.Fatal("overloaded flow missed the deferred signal")
++				}
++				processed += int64(len(elem.packet))
++				elem.clearPointers()
++			}
++			c.releaseAQM()
++			if p.aqmState.dropping || p.aqmState.firstAbove != 0 || p.aqmBytes.Load() != 0 || d.aqmDrops.Load() != 1 {
++				t.Fatal("bad accounting")
++			}
++			for i := range p.aqmFlows.udp {
++				if p.aqmFlows.udp[i].Load() != 0 || p.aqmFlows.tcp[i].Load() != 0 {
++					t.Fatal("stale counters")
++				}
++			}
++		}
++	}
++}
