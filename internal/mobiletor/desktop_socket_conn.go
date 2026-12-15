@@ -170,6 +170,8 @@ type desktopSocketPacket struct {
 	connected  bool
 	readMu     sync.Mutex
 	readBuffer []byte
+	pressure   func()
+	countdown  uint8
 }
 
 func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
@@ -225,6 +227,14 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 			return 0, netip.AddrPort{}, err
 		}
 		if remote.IsValid() && s.allowed(remote) && (!p.connected || remote == s.remote) {
+			if p.pressure != nil {
+				if p.countdown == 0 {
+					p.pressure()
+					p.countdown = 63
+				} else {
+					p.countdown--
+				}
+			}
 			if !s.live() {
 				return 0, netip.AddrPort{}, net.ErrClosed
 			}

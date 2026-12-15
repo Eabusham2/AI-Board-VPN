@@ -68,13 +68,13 @@ func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
 	// Only enable read-ahead for the authenticated, paired transport set.
 	// The writer keeps its own sealing buffers. The producer may reuse its
 	// UDP input as soon as enqueue returns.
+	var w *replyWindow
 	if burstPort != 0 && peer.Port == int(burstPort) {
 		select {
 		case replyWindows <- struct{}{}:
-			w := newReplyWindow(send, func() { _ = udp.Close() })
+			w = newReplyWindow(send, func() { _ = udp.Close() })
 			send = w.enqueue
 			sealed := buffers
-			buffers = new(directaes.ReplyBuffers)
 			defer func() {
 				if w.finish() != nil {
 					terminal = true
@@ -88,8 +88,19 @@ func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
 	// Paired local WG, AWG and QUIC services can send UDP segments.
 	// Preserve the original connected reader for all other services.
 	if burstPort != 0 && peer.Port == int(burstPort) && enableReplyGRO(udp) {
-		defer clear(buffers[:])
+		if w != nil {
+			// GRO has its own input storage. Use less than the unused
+			// second ReplyBuffers for spill, and only under pressure.
+			w.spare = replySpillBlocks
+			w.onSpill = func() { widenBusyReply(udp) }
+		} else {
+			defer clear(buffers[:])
+		}
 		return drainGROReplies(udp.SetReadDeadline, ipv4.NewPacketConn(udp).ReadBatch, send)
+	}
+	if w != nil {
+		// Non-GRO reads must never overlap the writer's sealing slots.
+		buffers = new(directaes.ReplyBuffers)
 	}
 	return drainReplies(buffers, udp.SetReadDeadline, connectedReplyReader(udp, buffers), send)
 }
@@ -223,6 +234,24 @@ func requestReplyBurst(conn *net.UDPConn) {
 		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
 		if err == nil && size < 256<<10 {
 			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, request)
+		}
+	})
+}
+
+// A stalled sender consumed every copy slot. Only a paired loopback
+// session holding a read-ahead window can reach this one-shot request.
+// The kernel still enforces its receive ceiling. Leave unrelated sockets,
+// preconfigured buffers and the common listener untouched.
+func widenBusyReply(conn *net.UDPConn) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(h uintptr) {
+		fd := int(h)
+		size, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+		if err == nil && size == 2<<20 {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
 		}
 	})
 }

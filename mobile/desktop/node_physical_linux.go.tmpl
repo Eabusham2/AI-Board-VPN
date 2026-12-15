@@ -72,6 +72,17 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 			options.NaiveH3UDP = meta.Mode == "naive-h3"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
 			// Do not infer a data socket from a PQ pair, DNS, or an app bypass.
+			// Match the exact protected outer peer independently of the initial
+			// buffer policy. Never pick a socket from an ambiguous root.
+			if meta.StartLayer == "direct-aes-256-gcm" && len(captured.PhysicalRoots) == 1 {
+				outer := captured.PhysicalRoots[0]
+				if outer.Type == "routervpn-direct-aes" && len(outer.Destinations) == 1 {
+					dst := outer.Destinations[0]
+					if addr, e := netip.ParseAddr(dst.Host); e == nil && dst.Network == "udp" && dst.Port > 0 && dst.Port <= 65535 {
+						options.PressurePeer = netip.AddrPortFrom(addr, uint16(dst.Port))
+					}
+				}
+			}
 			fast := meta.Mode == "awg2-fast"
 			unwrappedAWG := options.UnwrappedTunnelUDP && (fast || meta.Mode == "awg2-strong")
 			direct := meta.StartLayer == "direct-aes-256-gcm" && (fast || meta.Mode == "hysteria2" || meta.Mode == "wg")

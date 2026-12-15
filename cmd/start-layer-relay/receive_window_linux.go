@@ -15,6 +15,10 @@ import (
 const (
 	replyBlockCount = 24
 	replyWidth      = 1536
+
+	// Let a paused writer absorb one more 64-datagram GRO burst.
+	// At most 96 KiB of copied payload per window, allocated on demand.
+	replySpillBlocks = 64 / directaes.MaxReplyBatch
 )
 
 var replyWindows = make(chan struct{}, 8)
@@ -53,7 +57,10 @@ type replyWindow struct {
 	ready    chan *localReplyBlock
 	done     chan struct{}
 	returned chan struct{}
-	err      error // only read after done is closed
+	onSpill  func()           // single reader, cleared after first pressure event
+	spare    int              // unallocated spill blocks, owned by the single GRO reader
+	failed   *localReplyBlock // only read after done is closed
+	err      error            // only read after done is closed
 
 	// Only the last queued, copied block can grow. Detach it before
 	// sealing so neither a send nor a retry ever holds this lock.
@@ -62,7 +69,11 @@ type replyWindow struct {
 }
 
 func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
-	w := &replyWindow{free: make(chan *localReplyBlock, replyBlockCount), ready: make(chan *localReplyBlock, replyBlockCount), done: make(chan struct{}), returned: make(chan struct{}, 1)}
+	const limit = replyBlockCount + replySpillBlocks
+	w := &replyWindow{
+		free: make(chan *localReplyBlock, limit), ready: make(chan *localReplyBlock, limit),
+		done: make(chan struct{}), returned: make(chan struct{}, 1),
+	}
 	blocks := make([]localReplyBlock, replyBlockCount)
 	for i := range blocks {
 		w.free <- &blocks[i]
@@ -78,12 +89,14 @@ func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
 			err := send(b.view[:b.n])
 			borrowed := b.borrowed
 			b.reset()
-			w.free <- b
 			if err != nil {
-				w.err = err
+				// Don't wake a blocked producer with a free slot when
+				// no writer remains. Return this block after the join.
+				w.err, w.failed = err, b
 				interrupt()
 				return
 			}
+			w.free <- b
 			if borrowed {
 				w.returned <- struct{}{}
 			}
@@ -130,10 +143,23 @@ func (w *replyWindow) enqueue(packets [][]byte) error {
 		}
 	}
 	var b *localReplyBlock
-	select {
-	case <-w.done:
-		return net.ErrClosed
-	case b = <-w.free:
+	if !borrowed && w.spare > 0 {
+		select {
+		case b = <-w.free:
+		default:
+			if w.onSpill != nil {
+				w.onSpill()
+				w.onSpill = nil
+			}
+			w.spare--
+			b = new(localReplyBlock)
+		}
+	} else {
+		select {
+		case <-w.done:
+			return net.ErrClosed
+		case b = <-w.free:
+		}
 	}
 	if borrowed {
 		b.borrowed = true
@@ -146,7 +172,7 @@ func (w *replyWindow) enqueue(packets [][]byte) error {
 			w.mu.Unlock()
 		}
 	}
-	// A block taken from free always has room in ready.
+	// Both channels cover the entire bounded inventory, including spill.
 	w.ready <- b
 	if borrowed {
 		select {
@@ -162,6 +188,10 @@ func (w *replyWindow) finish() error {
 	close(w.ready)
 	<-w.done
 	w.tail = nil
+	if w.failed != nil {
+		w.free <- w.failed
+		w.failed = nil
+	}
 	for b := range w.ready {
 		b.reset()
 		w.free <- b

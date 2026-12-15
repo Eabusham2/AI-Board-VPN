@@ -655,7 +655,15 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 	}
 	s.updateDeadlines()
 	failed = false
-	return &desktopSocketPacket{socket: s, connected: connected}, nil
+	out := &desktopSocketPacket{socket: s, connected: connected}
+	if _, ok := packet.(*net.UDPConn); ok && connected && parent == nil && current == nil {
+		if policy, ok := s.policy().(interface {
+			receivePressure(netip.AddrPort, syscall.RawConn) func()
+		}); ok {
+			out.pressure = policy.receivePressure(remote, control)
+		}
+	}
+	return out, nil
 }
 
 func (s *desktopSocket) live() bool {

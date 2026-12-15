@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // These are captured native policy inputs. They cannot supply an account, UID,
@@ -35,6 +37,7 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
+	PressurePeer       netip.AddrPort `json:"-"`
 	BurstDataPeer      netip.AddrPort `json:"-"`
 	AWGFastUDP         bool           `json:"-"`
 	NaiveH3UDP         bool           `json:"-"`
@@ -284,6 +287,68 @@ func (p *DesktopLinuxSocketPolicy) CreateSocket(ctx context.Context, c DesktopSo
 	}
 	reply, file, err := p.call(ctx, desktopLinuxRequest{Operation: "create", Capture: p.capture, Creation: c}, nil, true)
 	return DesktopSocketCreated{Creation: reply.Creation, File: file}, err
+}
+
+// The broker has already bound and granted this concrete UDP socket. Sample
+// the first SO_MEMINFO field, SK_MEMINFO_RMEM_ALLOC, through its poller.
+// The callback is serialized by the packet read lock and lives only as long
+// as the connected socket. Failure leaves the existing receive policy intact.
+func (p *DesktopLinuxSocketPolicy) receivePressure(peer netip.AddrPort, raw syscall.RawConn) func() {
+	if !p.options.BufferTunnelUDP || !peer.IsValid() || peer.Port() == 0 || peer != p.options.PressurePeer || raw == nil {
+		return nil
+	}
+	return watchReceivePressure(raw)
+}
+
+func watchReceivePressure(raw syscall.RawConn) func() {
+	// Values below are kernel accounting bytes, including packet metadata.
+	// Only a busy socket may grow. Limit peak allowance to 8 MiB per socket.
+	const maximum = 8 << 20
+	var disabled bool
+	var limit int
+	sample := func(h uintptr) {
+		fd := int(h)
+		if limit == 0 {
+			size, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+			if err != nil || size <= 0 || size >= maximum {
+				disabled = true
+				return
+			}
+			limit = size
+		}
+		used, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, unix.SO_MEMINFO)
+		if err != nil || used < 0 {
+			disabled = true
+			return
+		}
+		if used < limit/4 {
+			return
+		}
+		// Recheck the live value to preserve a larger external allocation.
+		size, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err != nil || size != limit {
+			disabled = true
+			return
+		}
+		// Linux reports twice the requested amount. Grow once per pressure
+		// sample, using the same permission as the initial protected bind.
+		request := min(limit, maximum/2)
+		if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request) != nil {
+			disabled = true
+			return
+		}
+		after, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err != nil || after <= limit || after >= maximum {
+			disabled = true
+			return
+		}
+		limit = after
+	}
+	return func() {
+		if !disabled && raw.Control(sample) != nil {
+			disabled = true
+		}
+	}
 }
 
 func (p *DesktopLinuxSocketPolicy) Bind(ctx context.Context, c DesktopSocketCapture, b DesktopSocketBinding, network string, raw syscall.RawConn) error {
