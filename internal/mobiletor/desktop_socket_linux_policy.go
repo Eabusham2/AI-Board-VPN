@@ -35,6 +35,7 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
+	NaiveH3UDP         bool `json:"-"`
 	PQWireGuardUDP     bool `json:"-"`
 	UnwrappedTunnelUDP bool `json:"-"`
 	BufferTunnelUDP    bool `json:"-"`
@@ -312,7 +313,12 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 				// Without the extra relay, bursts arrive directly from the
 				// inner service. The socket needs to absorb a longer gap.
 				request = 2 << 20
-				if p.options.PQWireGuardUDP {
+				if p.options.NaiveH3UDP {
+					// A stalled QUIC reader can fill the 4 MiB Linux receive
+					// queue. Reserve another 2 MiB of socket accounting only
+					// for this node's unwrapped Naive HTTP/3 association.
+					request += 1 << 20
+				} else if p.options.PQWireGuardUDP {
 					// Keep room on a PQ session when a reader falls behind in
 					// a burst. Allow another 1 MiB of Linux queue accounting.
 					request += 512 << 10

@@ -69,6 +69,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg":
 			options.BufferTunnelUDP = true
 			options.PQWireGuardUDP = meta.Mode == "wg-pq"
+			options.NaiveH3UDP = meta.Mode == "naive-h3"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
 		}
 	}
