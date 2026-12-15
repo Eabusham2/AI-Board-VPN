@@ -56,8 +56,8 @@ HY2 = {
 }
 MODULES = (QUIC, HY2)
 
-# No SS records, UoT headers, socket readers or packet writers are replaced.
-# Overlay only the request classifier and the fresh outbound socket setup.
+# Keep the tracked socket reader, original UoT framing and SS writer.
+# Buffer only authenticated local replies between the two existing endpoints.
 MAX_RX = {
     'guards': {
         'common/uot/router.go': '98c6d608f330686aa1b70ece8e592dd6efc3ca03',
@@ -117,12 +117,30 @@ type Router struct {'''),
             ('	"github.com/sagernet/sing-box/common/urltest"',
              '''	"github.com/sagernet/sing-box/common/uot"
 	"github.com/sagernet/sing-box/common/urltest"'''),
+            ('''	"github.com/sagernet/sing/service"''',
+             '''	"github.com/sagernet/sing/service"
+
+	"golang.org/x/sync/semaphore"'''),
+            ('''	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
+	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)''',
+             '''	go m.packetConnectionCopy(ctx, conn, destination, false, false, &done, onClose)
+	go m.packetConnectionCopy(ctx, destination, conn, true, drainMAX, &done, onClose)'''),
+            ('''func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+	_, err := bufio.CopyPacket(destination, source)''',
+             '''func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source, destination N.PacketConn, direction, drainMAX bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+	var err error
+	if direction && drainMAX {
+		_, err = copyMAXReplies(ctx, source, destination)
+	} else {
+		_, err = bufio.CopyPacket(destination, source)
+	}'''),
             ('	var udpTimeout time.Duration',
-             '''	// The direct outbound has just opened a per-association socket. Do
+             '''	var drainMAX bool
+	// The direct outbound has just opened a per-association socket. Do
 	// this before either copy goroutine starts, after the normal handshake.
 	if !metadata.UDPConnect && !destinationAddress.IsValid() && !metadata.RouteOriginalDestination.IsValid() &&
 		!metadata.FakeIP && len(metadata.DestinationAddresses) == 0 && uot.IsMAXReply(ctx, conn, metadata.Destination) {
-		m.reserveMAXReplyBurst(this, remotePacketConn)
+		drainMAX = m.reserveMAXReplyBurst(this, remotePacketConn)
 	}
 	var udpTimeout time.Duration'''),
             ('type trackedPacketConn struct {',
@@ -137,30 +155,35 @@ func maxReadRequest(current, limit int) int {
 	return min(request, limit)
 }
 
-func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.PacketConn) {
+func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.PacketConn) bool {
 	direct, ok := dialer.(interface {
 		Type() string
 		IsEmpty() bool
 	})
 	if !ok || direct.Type() != C.TypeDirect || !direct.IsEmpty() {
-		return
+		return false
 	}
 	ip, ok := remote.(*iponly.PacketConn)
 	if !ok || ip == nil {
-		return
+		return false
 	}
 	extended, ok := ip.NetPacketConn.(*bufio.ExtendedPacketConn)
 	if !ok || extended == nil {
-		return
+		return false
 	}
 	tracked, ok := extended.PacketConn.(*trackedPacketConn)
 	if !ok || tracked == nil || tracked.manager != m || tracked.element == nil {
-		return
+		return false
 	}
 	udp, ok := tracked.PacketConn.(*net.UDPConn)
 	if !ok || udp == nil || udp.RemoteAddr() != nil {
-		return
+		return false
 	}
+	reserveMAXSocketBurst(udp)
+	return true
+}
+
+func reserveMAXSocketBurst(udp *net.UDPConn) {
 	raw, err := udp.SyscallConn()
 	if err != nil {
 		return
@@ -190,6 +213,146 @@ func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.Pac
 	if size := maxReadRequest(current, achieved/2); err == nil && size > 0 {
 		_ = udp.SetReadBuffer(size)
 	}
+}
+
+// Keep one ordered writer. Read up to 128 compact datagrams ahead of that
+// writer, bounded by 256 KiB of pooled storage even for jumbo replies.
+const (
+	maxReplySlots = 128
+	maxReplyUnit  = 2048
+)
+
+type maxReplyPacket struct {
+	body   *buf.Buffer
+	peer   M.Socksaddr
+	charge int64
+}
+
+type maxReplyDrain struct {
+	ctx     context.Context
+	ready   chan maxReplyPacket
+	space   *semaphore.Weighted
+	options N.ReadWaitOptions
+	err     error // published by close(ready)
+}
+
+func newMAXReplyDrain(ctx context.Context) *maxReplyDrain {
+	return &maxReplyDrain{
+		ctx:   ctx,
+		ready: make(chan maxReplyPacket, maxReplySlots),
+		space: semaphore.NewWeighted(maxReplySlots * maxReplyUnit),
+	}
+}
+
+// Only this producer calls the original IP-only, tracked ReadPacket. One
+// scratch buffer fits any valid UDP payload, including a full jumbo packet.
+func (q *maxReplyDrain) receive(input N.PacketReader) {
+	defer close(q.ready)
+	scratch := buf.NewSize(65535)
+	defer scratch.Release()
+	for {
+		if err := context.Cause(q.ctx); err != nil {
+			q.err = err
+			return
+		}
+		scratch.Reset()
+		peer, err := input.ReadPacket(scratch)
+		if err != nil {
+			if N.IsPacketTooBig(err) {
+				continue
+			}
+			q.err = err
+			return
+		}
+		// The pinned allocator rounds up to powers of two. Charge at least
+		// one slot, including for empty packets. Block only on a full queue.
+		size := scratch.Len()
+		charge := int64(maxReplyUnit)
+		for charge < int64(size) {
+			charge *= 2
+		}
+		if err = q.space.Acquire(q.ctx, charge); err != nil {
+			q.err = err
+			return
+		}
+		body := buf.NewSize(max(1, size))
+		copy(body.Extend(size), scratch.Bytes())
+		// At least one slot is charged per packet. Successful acquisition
+		// therefore guarantees space even if the consumer has stopped.
+		q.ready <- maxReplyPacket{body, peer, charge}
+	}
+}
+
+func (q *maxReplyDrain) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	q.options = options
+	return false
+}
+
+func (q *maxReplyDrain) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
+	select {
+	case <-q.ctx.Done():
+		return nil, M.Socksaddr{}, context.Cause(q.ctx)
+	case item, ok := <-q.ready:
+		if !ok {
+			return nil, M.Socksaddr{}, q.err
+		}
+		q.space.Release(item.charge)
+		if err := context.Cause(q.ctx); err != nil {
+			item.body.Release()
+			return nil, M.Socksaddr{}, err
+		}
+		return q.options.Copy(item.body), item.peer, nil
+	}
+}
+
+func (q *maxReplyDrain) ReadPacket(dst *buf.Buffer) (M.Socksaddr, error) {
+	body, peer, err := q.WaitReadPacket()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	defer body.Release()
+	if body.Len() > dst.FreeLen() {
+		return M.Socksaddr{}, io.ErrShortBuffer
+	}
+	copy(dst.Extend(body.Len()), body.Bytes())
+	return peer, nil
+}
+
+func (q *maxReplyDrain) discard() {
+	for item := range q.ready {
+		item.body.Release()
+		q.space.Release(item.charge)
+	}
+}
+
+// This runs in the original download goroutine. Keep the existing copy,
+// success counters, timeout wrapper and one-record-at-a-time stream writer.
+// Neither packet connection is replaced for the upload or final close.
+func copyMAXReplies(parent context.Context, input, output N.PacketConn) (int64, error) {
+	ctx, cancel := context.WithCancel(parent)
+	q := newMAXReplyDrain(ctx)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		// Cancellation must interrupt an in-progress stream write as well
+		// as a blocked UDP read. These are owned per-session endpoints.
+		_ = input.SetReadDeadline(time.Now())
+		_ = output.SetWriteDeadline(time.Now())
+	})
+	go q.receive(input)
+	n, err := bufio.CopyPacket(output, q)
+	if !stop() {
+		<-interrupted
+	}
+	cancel()
+	// Wake the blocked reader on write failure, or its space wait via
+	// cancellation. Joining through channel close releases every leftover.
+	_ = input.SetReadDeadline(time.Now())
+	q.discard()
+	if cause := context.Cause(parent); cause != nil {
+		return n, cause
+	}
+	return n, err
 }
 
 type trackedPacketConn struct {'''),
