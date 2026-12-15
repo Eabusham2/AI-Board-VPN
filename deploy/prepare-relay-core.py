@@ -108,6 +108,40 @@ def prepare(vendor):
         target.write_bytes(source.read_bytes())
     print('Private relay source digest:', digest())
 
+# The client receives QUIC DATAGRAM frames in one loop. Dispatching each frame
+# as a separate task can reorder a single flow or let shutdown overtake it.
+# Keep the existing nonblocking per-flow queues and fragment reassembly.
+HY2_PACKETS = 'hysteria2/client_packet.go'
+DESKTOP_HY2 = HY2.OWNER.previous_module_copy(HY2.HY2)
+DESKTOP_HY2['guards'][HY2_PACKETS] = '4c8602524d8d34a62e9664e62d62c12fcd497062'
+DESKTOP_HY2['patches'][HY2_PACKETS] = (
+    ('''\t\tgo func() {
+\t\t\thErr := c.handleMessage(conn, message)
+\t\t\tif hErr != nil {
+\t\t\t\tconn.closeWithError(E.Cause(hErr, "handle message"))
+\t\t\t}
+\t\t}()
+''', '''\t\tif err := c.handleMessage(conn, message); err != nil {
+\t\t\tconn.closeWithError(E.Cause(err, "handle message"))
+\t\t\treturn
+\t\t}
+'''),
+)
+
+
+def prepare_desktop_hy2(vendor):
+    module = vendor / DESKTOP_HY2['copy']
+    # Upgrade only the complete verified shared projection. On subsequent
+    # calls verify the desktop projection directly, without undoing it.
+    if not module.exists() or HY2.OWNER.git_blob(HY2.owned(module, HY2_PACKETS).read_bytes()) == DESKTOP_HY2['guards'][HY2_PACKETS]:
+        HY2.prepare(vendor)
+        path = HY2.owned(module, HY2_PACKETS)
+        path.write_bytes(HY2.OWNER.transform(DESKTOP_HY2, HY2_PACKETS, path.read_bytes()))
+    if not HY2.plan(vendor)[4]:
+        raise ValueError('Native Hysteria2 routing is missing')
+    HY2.OWNER.verify(vendor, modules=(HY2.OWNER.QUIC, DESKTOP_HY2))
+
+
 def prepare_native(vendor, xray, *, env=None):
     vendor = vendor.resolve()
     xray = xray.resolve()
@@ -115,7 +149,7 @@ def prepare_native(vendor, xray, *, env=None):
     XRAY.checkout(vendor, CORE, 'github.com/sagernet/sing-box')
     XRAY.checkout(xray, XRAY.XRAY_PIN, 'github.com/xtls/xray-core')
     prepare(vendor)
-    HY2.prepare(vendor)
+    prepare_desktop_hy2(vendor)
     WHITENING.prepare(vendor)
     XRAY.prepare(vendor, xray)
     PQ.prepare(vendor)
