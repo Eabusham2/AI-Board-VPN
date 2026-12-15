@@ -219,9 +219,9 @@ func requestReplyBurst(conn *net.UDPConn) {
 		return
 	}
 	_ = raw.Control(func(fd uintptr) {
-		const request = 256 << 10
+		const request = 1 << 20
 		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
-		if err == nil && size < request {
+		if err == nil && size < 256<<10 {
 			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, request)
 		}
 	})
