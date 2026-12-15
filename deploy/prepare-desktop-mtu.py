@@ -37,6 +37,22 @@ DARWIN_ROUTE_REFUSAL = b'''				if err != nil {
 				}'''
 
 
+SYSTEM_SOURCE_SHA256 = 'c54e4eadbd7bda02716294591fb263e7a1fa55afa17c0901d8f75ce3f96fe800'
+
+
+def system_reader_patch(raw):
+    """Bound the local TUN sender only after the system stack resolves its NAT session."""
+    if hashlib.sha256(raw).hexdigest() != SYSTEM_SOURCE_SHA256:
+        raise ValueError('Pinned native system stack source changed')
+    original = b'\t\tgo s.handler.NewConnectionEx(s.ctx, conn, M.SocksaddrFromNetIP(session.Source), M.SocksaddrFromNetIP(session.Destination), nil)'
+    if raw.count(original) != 1:
+        raise ValueError('Expected exactly one accepted system TUN connection handoff')
+    return raw.replace(original, b"""		if link, ok := s.tun.(interface{ routervpnLocalWindow(*System, net.Conn) }); ok {
+			link.routervpnLocalWindow(s, conn)
+		}
+""" + original, 1)
+
+
 def darwin_route_conflict_patch(raw):
     if hashlib.sha256(raw).hexdigest() != DARWIN_SOURCE_SHA256:
         raise ValueError('Pinned Darwin route source changed')
@@ -164,9 +180,14 @@ def verify_linux_retirement_source(vendor, go='go'):
     target = native / 'tun_linux.go'
     if native.is_symlink() or target.is_symlink() or not target.is_file() or target.read_bytes() != expected:
         raise ValueError('Linux retirement differs from the complete prepared native lifecycle')
+    stack = native / 'stack_system.go'
+    system = pristine.with_name('stack_system.go')
+    if (system.is_symlink() or not system.is_file() or stack.is_symlink() or not stack.is_file()
+            or stack.read_bytes() != system_reader_patch(system.read_bytes())):
+        raise ValueError('Native system reader differs from the pinned desktop projection')
     # The address history is meaningful only with the exact constructor,
     # notification parser and shared receipt codec that produced it.
-    for name in ('sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
+    for name in ('sing_tun_local_window_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
         original = ROOT/'mobile/desktop'/name
         projected = native/('routervpn_'+name.removesuffix('.tmpl'))
         if original.is_symlink() or projected.is_symlink() or not projected.is_file() or projected.read_bytes() != original.read_bytes():
@@ -356,6 +377,8 @@ def prepare(vendor):
                 raw = RETAINED.flow_nat_patch(raw)
             elif relative.as_posix() == 'stack_gvisor.go':
                 raw = RETAINED.gvisor_stack_patch(raw)
+            elif relative.as_posix() == 'stack_system.go':
+                raw = system_reader_patch(raw)
             if relative.as_posix() == 'tun.go':
                 before = b'return nil, E.New("no IPv4 server configured and no usable next address in ", o.Inet6Address[0], " for DNS")'
                 after = b'return nil, E.New("no IPv4 server configured and no usable next address in ", o.Inet4Address[0], " for DNS")'
@@ -431,7 +454,7 @@ def prepare(vendor):
     prepared = inbound_retirement_patch(raw)
     if prepared != raw:
         inbound.write_bytes(prepared)
-    for name in ('sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
+    for name in ('sing_tun_local_window_linux.go.tmpl', 'sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
         path = ROOT/'mobile/desktop'/name
         if path.is_symlink():
             raise ValueError('Linked native network receipt template')

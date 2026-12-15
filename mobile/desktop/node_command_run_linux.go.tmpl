@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	tun "github.com/sagernet/sing-tun"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/spf13/cobra"
@@ -372,6 +373,11 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 		if meta.Mode == "custom" && meta.TargetOS == "linux" && meta.FinalTag == "proxy" && len(meta.Roots) == 1 {
 			graph = hysteria2.RouterVPNWithOrderedShadowsocks(graph, parsed, meta.StartLayer, meta.Roots[0].Tag)
 		}
+	}
+	// Imported graphs may also name their interface router-vpn. Only the
+	// captured single-node family opts its own Linux system stack in.
+	if _, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
+		graph = tun.RouterVPNWithLocalWindow(graph)
 	}
 	parsed.Log = &option.LogOptions{Disabled: true}
 	for _, existing := range routerVPNExternalConstructed(graph) {

@@ -1,0 +1,37 @@
+//go:build linux && !android
+
+package tun
+
+import (
+	"context"
+	"net"
+)
+
+type routervpnLocalWindowKey struct{}
+
+// RouterVPNWithLocalWindow selects only desktop node graphs. Names alone
+// cannot distinguish imported links or externally managed tunnels.
+func RouterVPNWithLocalWindow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routervpnLocalWindowKey{}, true)
+}
+
+func (t *NativeTun) routervpnLocalWindow(s *System, accepted net.Conn) {
+	if s.ctx == nil || s.ctx.Value(routervpnLocalWindowKey{}) != true ||
+		s.tun != t || s.tunName != "router-vpn" || s.netNs != "" ||
+		t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration ||
+		t.options.GSO || t.options.NetNs != "" || t.options.Name != s.tunName ||
+		s.mtu < 1280 || s.mtu > 1500 || t.vnetHdr {
+		return
+	}
+	conn, ok := accepted.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	// Only this link's local TCP forwarder feeds data back through the
+	// virtual interface. Apply backpressure before it can put a large
+	// burst into the device ring. Leave external transport sockets, receive
+	// windows and kernel defaults alone. If unsupported, retain defaults.
+	if err := conn.SetWriteBuffer(64 << 10); err != nil {
+		s.logger.Debug("local TUN send buffer unavailable: ", err)
+	}
+}
