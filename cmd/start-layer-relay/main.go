@@ -265,6 +265,20 @@ type udpSession struct {
 	peer *net.UDPAddr
 }
 
+// The Direct AES port is shared by every UDP session. Give this one
+// listener the same initial burst allowance as a connected reply socket.
+// Keep the existing send buffer and the ordinary whitening-only policy.
+func configureRelayListener(ln *net.UDPConn, direct *directServer) error {
+	if err := startwhitening.ConfigureUDPSocket(ln); err != nil {
+		return err
+	}
+	if runtime.GOOS == "linux" && direct != nil && len(direct.udp) != 0 {
+		// Best effort. A kernel policy may clamp or deny the larger request.
+		_ = ln.SetReadBuffer(1 << 20)
+	}
+	return nil
+}
+
 func relayUDP(listen, target string, key [32]byte, direct *directServer) error {
 	listenAddr, err := net.ResolveUDPAddr("udp", listen)
 	if err != nil {
@@ -279,7 +293,7 @@ func relayUDP(listen, target string, key [32]byte, direct *directServer) error {
 		return err
 	}
 	defer ln.Close()
-	if err := startwhitening.ConfigureUDPSocket(ln); err != nil {
+	if err := configureRelayListener(ln, direct); err != nil {
 		return err
 	}
 
