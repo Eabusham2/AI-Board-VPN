@@ -170,6 +170,49 @@ type Router struct {'''),
 	}'''),
         ),
         'common/listener/listener_udp.go': (
+            ('''func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {''',
+             '''// Only the tagged single-user SS2022 UDP listener uses this option.
+// Size its persistent receive queue in the listener's namespace before
+// bind. Retain a caller's custom controls and larger existing settings.
+func reserveSSIngress(_, _ string, conn syscall.RawConn) error {
+	const request = 4 << 20
+	// Buffer sizing is best effort. A kernel without these options
+	// must still be able to start the listener with its original size.
+	_ = conn.Control(func(fd uintptr) {
+		current, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err != nil || current <= 0 || current >= 256<<10 {
+			return
+		}
+		family, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_DOMAIN)
+		if err != nil || (family != syscall.AF_INET && family != syscall.AF_INET6) {
+			return
+		}
+		probe, err := syscall.Socket(family, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return
+		}
+		defer syscall.Close(probe)
+		original, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err != nil || original != current {
+			return
+		}
+		if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, request) != nil {
+			return
+		}
+		// Linux reports twice the request. Keep the existing queue if
+		// the namespace would grant no additional headroom.
+		grant, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err == nil && grant > current && grant <= 2*request {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, grant/2)
+		}
+	})
+	return nil
+}
+
+func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {
+	if l.ssReplies != nil && listenConfig.Control == nil && !l.tproxy && l.oobPacketHandler == nil {
+		listenConfig.Control = reserveSSIngress
+	}'''),
             ('''	"syscall"''',
              '''	"sync"
 	"syscall"'''),
