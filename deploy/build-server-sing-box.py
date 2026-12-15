@@ -61,6 +61,9 @@ MODULES = (QUIC, HY2)
 MAX_RX = {
     'guards': {
         'common/uot/router.go': '98c6d608f330686aa1b70ece8e592dd6efc3ca03',
+        'common/listener/listener.go': '1e47610ba6c577826c12a8f948e3d3333ca00475',
+        'common/listener/listener_udp.go': 'd28a50136356876bce306be836c3768e01b09d5f',
+        'protocol/shadowsocks/inbound.go': '1ae1b5a56e31649c2405e83d343b2eec77d0be08',
         'route/conn.go': '66bdcf0a7a6a98cdf041233ceebb6494c39416d7',
     },
     'patches': {
@@ -68,6 +71,8 @@ MAX_RX = {
             ('	"github.com/sagernet/sing-box/adapter"',
              '''	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"encoding/binary"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing-shadowsocks"'''),
             ('type Router struct {', '''type maxReplyKey struct{}
 
@@ -77,17 +82,51 @@ MAX_RX = {
 func maxRequest(ctx context.Context, stream net.Conn, request uot.Request, metadata adapter.InboundContext) (context.Context, *uot.Conn) {
 	packet := uot.NewConn(stream, request)
 	dst := request.Destination
-	if request.IsConnect && dst.Addr.IsPrivate() && !dst.Addr.Is4In6() && dst.Addr.Zone() == "" &&
+	// The Linux MAX launcher addresses the local tunnel on IPv4
+	// loopback. Preserve the existing private-peer path for native clients.
+	localTunnel := metadata.Inbound == "ss-in" && metadata.User == "" &&
+		dst.Addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) && dst.Port != 53
+	if request.IsConnect && (dst.Addr.IsPrivate() || localTunnel) && !dst.Addr.Is4In6() && dst.Addr.Zone() == "" &&
 		dst.Port != 0 && !dst.IsDomain() && metadata.InboundType == C.TypeShadowsocks && metadata.Source.Addr.IsLoopback() {
 		if server, ok := stream.(interface {
 			shadowsocks.Service
 			N.VectorisedWriter
 		}); ok && server.Name() == "2022-blake3-aes-256-gcm" {
+			packet.Conn = &maxRecordConn{Conn: stream, writer: server}
 			ctx = context.WithValue(ctx, maxReplyKey{}, packet)
 		}
 	}
 	return ctx, packet
 }
+
+// Only UoT's WritePacket calls this writer, with its writeAccess held.
+// Keep the first SS2022 response intact. For the rest, reserve two bytes
+// inside the datagram's existing size class and seal one complete frame.
+// There is no cross-packet grouping, flush timer, or queue-size change.
+type maxRecordConn struct {
+	net.Conn
+	writer N.VectorisedWriter
+	started bool
+}
+
+func (c *maxRecordConn) WriteVectorised(parts []*buf.Buffer) error {
+	if !c.started {
+		c.started = true
+		return c.writer.WriteVectorised(parts)
+	}
+	if len(parts) == 2 && parts[0] != nil && parts[1] != nil && parts[0] != parts[1] {
+		prefix, body := parts[0], parts[1]
+		if prefix.Len() == 2 && body.Start() >= 2 && body.Len() > 0 && body.Len() <= 65533 &&
+			int(binary.BigEndian.Uint16(prefix.Bytes())) == body.Len() {
+			copy(body.ExtendHeader(2), prefix.Bytes())
+			prefix.Release()
+			return c.writer.WriteVectorised(parts[1:])
+		}
+	}
+	return c.writer.WriteVectorised(parts)
+}
+
+func (c *maxRecordConn) Upstream() any { return c.Conn }
 
 func IsMAXReply(ctx context.Context, conn N.PacketConn, destination M.Socksaddr) bool {
 	packet, ok := ctx.Value(maxReplyKey{}).(*uot.Conn)
@@ -107,6 +146,153 @@ type Router struct {'''),
             ('		r.router.RoutePacketConnectionEx(ctx, uot.NewConn(conn, *request), metadata, onClose)',
              '''		ctx, packet := maxRequest(ctx, conn, *request, metadata)
 		r.router.RoutePacketConnectionEx(ctx, packet, metadata, onClose)'''),
+        ),
+        'common/listener/listener.go': (
+            ('''	packetOutboundClosed chan struct{}''',
+             '''	packetOutboundClosed chan struct{}
+	ssReplies            *ssReplyWriter'''),
+            ('''	return &Listener{''',
+             '''	l := &Listener{'''),
+            ('''		tproxy:                   options.TProxy,
+	}''',
+             '''		tproxy:                   options.TProxy,
+	}
+	// Only the production single-user Shadowsocks inbound opts in.
+	if sender, ok := l.packetHandler.(interface{ WaitForSSReplies() bool }); ok &&
+		sender.WaitForSSReplies() && l.threadUnsafePacketWriter && !l.disablePacketOutput {
+		l.ssReplies = &ssReplyWriter{listener: l, closed: make(chan struct{})}
+	}
+	return l'''),
+            ('''	l.shutdown.Store(true)''',
+             '''	l.shutdown.Store(true)
+	if l.ssReplies != nil {
+		l.ssReplies.stop()
+	}'''),
+        ),
+        'common/listener/listener_udp.go': (
+            ('''	"syscall"''',
+             '''	"sync"
+	"syscall"'''),
+            ('''	return (*packetWriter)(l)''',
+             '''	if l.ssReplies != nil {
+		return l.ssReplies
+	}
+	return (*packetWriter)(l)'''),
+            ('''func (l *Listener) loopUDPOut() {''',
+             '''func (l *Listener) loopUDPOut() {
+	var stopped, cancelled <-chan struct{}
+	if writer := l.ssReplies; writer != nil {
+		stopped, cancelled = writer.closed, l.ctx.Done()
+		defer func() {
+			writer.stop()
+			l.releasePacketOutbound()
+		}()
+	}'''),
+            ('''		case <-l.packetOutboundClosed:
+			l.releasePacketOutbound()''',
+             '''		case <-stopped:
+			return
+		case <-cancelled:
+			return
+		case <-l.packetOutboundClosed:
+			if l.ssReplies == nil {
+				l.releasePacketOutbound()
+			}'''),
+            ('''type packetWriter Listener''',
+             '''// Keep one FIFO and its existing batched sender. Backpressure stays in the
+// caller, so cipher state and packet counters remain ordered. A temporary
+// stall must not return a deadline error and tear down the UDP association.
+type ssReplyWriter struct {
+	listener *Listener
+	closed   chan struct{}
+	once     sync.Once
+	active   sync.RWMutex
+}
+
+func (w *ssReplyWriter) stop() {
+	w.once.Do(func() {
+		close(w.closed)
+		// A send concurrent with close may already have committed. Join
+		// those admissions before the consumer frees its final buffers.
+		w.active.Lock()
+		w.active.Unlock()
+	})
+}
+
+func (w *ssReplyWriter) WriteIsThreadUnsafe() {}
+
+func (w *ssReplyWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	w.active.RLock()
+	defer w.active.RUnlock()
+	l := w.listener
+	if l.shutdown.Load() {
+		buffer.Release()
+		return os.ErrClosed
+	}
+	select {
+	case <-l.packetOutboundClosed:
+		buffer.Release()
+		return os.ErrClosed
+	case <-w.closed:
+		buffer.Release()
+		return os.ErrClosed
+	case <-l.ctx.Done():
+		buffer.Release()
+		return l.ctx.Err()
+	default:
+	}
+	packet := N.NewPacketBuffer()
+	packet.Buffer = buffer
+	packet.Destination = destination
+	select {
+	case l.packetOutbound <- packet:
+		return nil
+	default:
+	}
+	// The FIFO is full. The reader signals its exit independently of the
+	// consumer. Close signals w.closed before it waits for admissions.
+	var err error
+	select {
+	case l.packetOutbound <- packet:
+		return nil
+	case <-w.closed:
+		err = os.ErrClosed
+	case <-l.ctx.Done():
+		err = l.ctx.Err()
+	case <-l.packetOutboundClosed:
+		err = os.ErrClosed
+	}
+	N.PutPacketBuffer(packet)
+	buffer.Release()
+	return err
+}
+
+func (w *ssReplyWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(buffers) == 0 || len(buffers) != len(destinations) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	for index, buffer := range buffers {
+		if err := w.WritePacket(buffer, destinations[index]); err != nil {
+			// The consumer owns the prefix. WritePacket released the
+			// current element. Only the unsent suffix remains ours.
+			buf.ReleaseMulti(buffers[index+1:])
+			return err
+		}
+	}
+	return nil
+}
+
+type packetWriter Listener'''),
+        ),
+        'protocol/shadowsocks/inbound.go': (
+            ('''func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {''',
+             '''// Only normal UDP replies use this writer. TCP and UoT keep their stream.
+func (h *Inbound) WaitForSSReplies() bool {
+	return h.Tag() == "ss-in" && h.service != nil && h.service.Name() == "2022-blake3-aes-256-gcm"
+}
+
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {'''),
         ),
         'route/conn.go': (
             ('	"context"', '''	"context"
@@ -479,7 +665,16 @@ func (q *maxReplyDrain) receiveFrom(input N.PacketReader, read maxReplyRead) {
 				q.err = err
 				return
 			}
-			body := buf.NewSize(max(1, size))
+			// Two bytes fit inside the already charged size class.
+			// Do not grow the pool class, even for short messages.
+			headroom := 0
+			if size > 1024 && size <= 2046 {
+				headroom = 2
+			}
+			body := buf.NewSize(max(1, size+headroom))
+			if headroom > 0 {
+				body.Resize(headroom, 0)
+			}
 			copy(body.Extend(size), payload[:size])
 			// One slot minimum per datagram guarantees channel space.
 			q.ready <- maxReplyPacket{body, peer, charge}
