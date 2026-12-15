@@ -116,6 +116,9 @@ type Router struct {'''),
             ('	"github.com/sagernet/sing-box/common/dialer"',
              '''	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"'''),
+            ('	C "github.com/sagernet/sing-box/constant"',
+             '''	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-shadowsocks"'''),
             ('	"github.com/sagernet/sing-box/common/urltest"',
              '''	"github.com/sagernet/sing-box/common/uot"
 	"github.com/sagernet/sing-box/common/urltest"'''),
@@ -142,20 +145,69 @@ type Router struct {'''),
 	// The direct outbound has just opened a per-association socket. Do
 	// this before either copy goroutine starts, after the normal handshake.
 	if !metadata.UDPConnect && !destinationAddress.IsValid() && !metadata.RouteOriginalDestination.IsValid() &&
-		!metadata.FakeIP && len(metadata.DestinationAddresses) == 0 && uot.IsMAXReply(ctx, conn, metadata.Destination) {
-		drainMAX = m.reserveMAXReplyBurst(this, remotePacketConn)
+		!metadata.FakeIP && len(metadata.DestinationAddresses) == 0 {
+		if uot.IsMAXReply(ctx, conn, metadata.Destination) {
+			drainMAX = m.reserveMAXReplyBurst(this, remotePacketConn)
+		} else if isLocalSSReply(conn, &metadata) {
+			// Plain UDP needs socket headroom only. Keep its original
+			// packet reader, SS writer, timeout, counters and close path.
+			m.reserveMAXReplyBurst(this, remotePacketConn)
+		}
 	}
 	var udpTimeout time.Duration'''),
             ('type trackedPacketConn struct {',
-             '''// The Linux server already bounds its other local UDP queues to this
-// request. Respect larger queues and skip the change if the current kernel
-// cap cannot be checked. Linux reports an effective size twice the request.
+             '''// Native AES and AES+whitening enter the same single-user SS2022 UDP
+// service. Its authenticated NAT association is distinct from MAX's UoT
+// stream. Check the original writer only for identity, never for I/O.
+func isLocalSSReply(conn N.PacketConn, metadata *adapter.InboundContext) bool {
+	dst := metadata.Destination
+	if metadata.Inbound != "ss-in" || metadata.InboundType != C.TypeShadowsocks ||
+		metadata.Network != N.NetworkUDP || metadata.User != "" || metadata.LastInbound != "" ||
+		metadata.RouteOutbound != "direct" || metadata.RouteRule != "" || len(metadata.OutboundChain) != 1 ||
+		metadata.Protocol == C.ProtocolDNS || metadata.Domain != "" || dst.Port == 0 || dst.Port == 53 ||
+		dst.IsDomain() || !dst.Addr.IsPrivate() || dst.Addr.Is4In6() || dst.Addr.Zone() != "" {
+		return false
+	}
+	writer, _ := N.UnwrapCountPacketWriter(conn, nil)
+	association, ok := writer.(interface {
+		N.PacketConn
+		common.WithUpstream
+		RemoteAddr() net.Addr
+	})
+	if !ok || association.LocalAddr() != metadata.Source || association.RemoteAddr() != dst {
+		return false
+	}
+	server, ok := association.Upstream().(interface {
+		shadowsocks.Service
+		N.PacketWriter
+	})
+	if !ok || server.Name() != "2022-blake3-aes-256-gcm" {
+		return false
+	}
+	// The client keeps the configured service port and addresses this
+	// node's private IP. A different host on the same LAN is not local.
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, address := range addresses {
+		if ip, ok := address.(*net.IPNet); ok && M.AddrFromIP(ip.IP).Unmap() == dst.Addr {
+			return true
+		}
+	}
+	return false
+}
+
+// Only grow the existing small receive queues. The requested maximum is
+// independent of the original eligibility threshold. Linux reports twice
+// the request and can grant less, so use the same per-namespace probe.
+const localReplyReadRequest = 1 << 20
+
 func maxReadRequest(current, limit int) int {
-	const request = 256 << 10
-	if current <= 0 || current >= request || limit <= current/2 {
+	if current <= 0 || current >= 256<<10 || limit <= current/2 {
 		return 0
 	}
-	return min(request, limit)
+	return min(localReplyReadRequest, limit)
 }
 
 func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.PacketConn) bool {
@@ -197,7 +249,7 @@ func reserveMAXSocketBurst(udp *net.UDPConn) {
 		return
 	}
 	defer syscall.Close(probe)
-	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 256<<10) != nil {
+	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, localReplyReadRequest) != nil {
 		return
 	}
 	achieved, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
