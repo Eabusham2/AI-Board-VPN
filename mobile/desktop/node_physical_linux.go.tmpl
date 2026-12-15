@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -57,7 +58,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 	if policy == nil || create == nil {
 		return errors.New("Linux Router node physical sockets lost their captured policy")
 	}
-	_, meta, captured, err := mobilemultihop.ReadDesktopPhysicalPolicy(policy)
+	config, meta, captured, err := mobilemultihop.ReadDesktopPhysicalPolicy(policy)
 	if err != nil || meta.TargetOS != "linux" || !n.Matches(meta.SessionID, meta.SourceSHA256) {
 		return errors.New("Linux Router node physical sockets belong to another native target")
 	}
@@ -71,16 +72,20 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 			options.PQWireGuardUDP = meta.Mode == "wg-pq"
 			options.NaiveH3UDP = meta.Mode == "naive-h3"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
-			// Do not infer a data socket from a PQ pair, DNS, or an app bypass.
-			// Match the exact protected outer peer independently of the initial
-			// buffer policy. Never pick a socket from an ambiguous root.
-			if meta.StartLayer == "direct-aes-256-gcm" && len(captured.PhysicalRoots) == 1 {
+			// Restrict the pressure sampler to one captured, connected
+			// UDP peer. A literal Naive H3 endpoint uses the same broker
+			// without a relay. Never infer a peer from a PQ or DNS tuple.
+			if len(captured.PhysicalRoots) == 1 {
 				outer := captured.PhysicalRoots[0]
-				if outer.Type == "routervpn-direct-aes" && len(outer.Destinations) == 1 {
+				aes := meta.StartLayer == "direct-aes-256-gcm" && outer.Type == "routervpn-direct-aes"
+				h3 := options.UnwrappedTunnelUDP && options.NaiveH3UDP && outer.Type == "naive"
+				if (aes || h3) && len(outer.Destinations) == 1 {
 					dst := outer.Destinations[0]
 					if addr, e := netip.ParseAddr(dst.Host); e == nil && dst.Network == "udp" && dst.Port > 0 && dst.Port <= 65535 {
 						options.PressurePeer = netip.AddrPortFrom(addr, uint16(dst.Port))
 					}
+				} else if options.UnwrappedTunnelUDP && outer.Type == mobilemultihop.PQType {
+					options.PressurePeer = linuxPQDataPeer(config, meta.Mode, outer)
 				}
 			}
 			fast := meta.Mode == "awg2-fast"
@@ -313,4 +318,59 @@ func linuxAppInode(ctx context.Context, network string, source, destination neti
 		}
 	}
 	return inode
+}
+
+// Resolve only the data peer of an already validated PQ endpoint. The
+// capture sorts destinations, so order cannot identify the key exchange.
+func linuxPQDataPeer(config, mode string, root mobilemultihop.ExternalDesktopPhysicalRoot) netip.AddrPort {
+	var none netip.AddrPort
+	if root.Type != mobilemultihop.PQType || root.Family != "endpoints" || root.Tag == "" ||
+		(mode != "wg-pq" && mode != "awg2-pq") || len(root.Destinations) != 2 {
+		return none
+	}
+	var graph struct {
+		Endpoints []struct {
+			Tag, Type, Mode string
+			Peers           []struct {
+				Address string
+				Port    uint16
+			}
+			PQ struct{ Endpoint string }
+		}
+	}
+	if json.Unmarshal([]byte(config), &graph) != nil {
+		return none
+	}
+	var match netip.AddrPort
+	for _, endpoint := range graph.Endpoints {
+		if endpoint.Tag != root.Tag {
+			continue
+		}
+		if match.IsValid() || endpoint.Type != root.Type || endpoint.Mode != mode || len(endpoint.Peers) != 1 {
+			return none
+		}
+		peer := endpoint.Peers[0]
+		addr, err := netip.ParseAddr(peer.Address)
+		if err != nil || addr.Zone() != "" || addr.Is4In6() || peer.Port == 0 {
+			return none
+		}
+		data := netip.AddrPortFrom(addr, peer.Port)
+		key, err := netip.ParseAddrPort(endpoint.PQ.Endpoint)
+		if err != nil || key.Addr() != addr || key.Port() == 0 || key == data {
+			return none
+		}
+		var dataOK, keyOK bool
+		for _, dst := range root.Destinations {
+			if dst.Network != "udp" || dst.Host != peer.Address {
+				return none
+			}
+			dataOK = dataOK || dst.Port == int(data.Port())
+			keyOK = keyOK || dst.Port == int(key.Port())
+		}
+		if !dataOK || !keyOK {
+			return none
+		}
+		match = data
+	}
+	return match
 }

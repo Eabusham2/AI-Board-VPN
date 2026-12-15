@@ -227,16 +227,21 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 			return 0, netip.AddrPort{}, err
 		}
 		if remote.IsValid() && s.allowed(remote) && (!p.connected || remote == s.remote) {
-			if p.pressure != nil {
-				if p.countdown == 0 {
-					p.pressure()
-					p.countdown = 63
-				} else {
+			if p.pressure != nil && p.countdown == 0 {
+				p.pressure()
+				p.countdown = 63
+				// Socket control can outlast the peer receipt. Recheck the
+				// exact grant as well as liveness before releasing this packet.
+				if !s.allowed(remote) {
+					return 0, netip.AddrPort{}, net.ErrClosed
+				}
+			} else {
+				if p.countdown != 0 {
 					p.countdown--
 				}
-			}
-			if !s.live() {
-				return 0, netip.AddrPort{}, net.ErrClosed
+				if !s.live() {
+					return 0, netip.AddrPort{}, net.ErrClosed
+				}
 			}
 			return copy(data, buffer[:n]), remote, nil
 		}
