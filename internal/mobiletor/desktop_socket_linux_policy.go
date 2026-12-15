@@ -326,18 +326,13 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 					request += 512 << 10
 				}
 			}
-			// Only the connected data socket for this sealed peer qualifies.
-			// In Linux accounting units the extra space is 128 KiB for
-			// Fast Direct AES, 1280 KiB for unwrapped Fast, and 256 KiB
-			// for unwrapped Strong or Hysteria2 Direct AES. Requests
-			// are half those limits because Linux doubles SO_RCVBUF.
+			// Match the unwrapped receive budget on the exact Direct AES
+			// data peer. Linux accounts twice the requested bytes.
 			if peer, ok := ctx.Value(desktopDialedUDPPeer{}).(netip.AddrPort); ok && peer.IsValid() && peer == p.options.BurstDataPeer {
-				switch {
-				case p.options.UnwrappedTunnelUDP && p.options.AWGFastUDP:
+				request = 2 << 20
+				if p.options.AWGFastUDP {
 					request += 640 << 10
-				case p.options.AWGFastUDP:
-					request += 64 << 10
-				default:
+				} else if p.options.UnwrappedTunnelUDP {
 					request += 128 << 10
 				}
 			}

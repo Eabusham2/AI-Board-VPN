@@ -137,7 +137,7 @@ def prepare_desktop_hy2(vendor):
         HY2.prepare(vendor)
         path = HY2.owned(module, HY2_PACKETS)
         path.write_bytes(HY2.OWNER.transform(DESKTOP_HY2, HY2_PACKETS, path.read_bytes()))
-    if not HY2.plan(vendor)[4]:
+    if not HY2.plan(vendor)[4] and not HY2.upgrade_pair(vendor, DESKTOP_HY2):
         raise ValueError('Native Hysteria2 routing is missing')
     HY2.OWNER.verify(vendor, modules=(HY2.OWNER.QUIC, DESKTOP_HY2))
 

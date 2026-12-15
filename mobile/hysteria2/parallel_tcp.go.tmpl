@@ -14,7 +14,8 @@ import (
 // Each client opens and authenticates its own QUIC session on first use,
 // retaining the configured mask and any lower-layer packet protection.
 type RouterVPNFlowPair struct {
-	clients [2]*Client
+	clients [2]*Client // TCP slots
+	primary *Client    // non-nil only when UDP and DNS have their own session
 	change  sync.Mutex // serialize network changes with terminal shutdown
 	mu      sync.Mutex
 	current *routerVPNFlowEpoch
@@ -23,16 +24,33 @@ type RouterVPNFlowPair struct {
 type routerVPNFlowEpoch struct {
 	active [2]int // includes dials waiting for authentication
 	work   sync.WaitGroup
-	idle   *time.Timer
+	idle   [2]*time.Timer
 }
 
-func NewRouterVPNFlowPair(primary *Client, opts ClientOptions) (*RouterVPNFlowPair, error) {
-	opts.TLSConfig = opts.TLSConfig.Clone()
-	companion, err := NewClient(opts)
-	if err != nil {
-		return nil, err
+func NewRouterVPNFlowPair(primary *Client, opts ClientOptions, isolate bool) (*RouterVPNFlowPair, error) {
+	p := &RouterVPNFlowPair{current: new(routerVPNFlowEpoch)}
+	p.clients[0] = primary
+	if isolate {
+		// Reserve the original client for UDP and DNS. Only the two TCP
+		// clones suppress UDP. Keep the protected dialer, TLS and mask.
+		p.primary = primary
+		p.clients[0] = nil
+		opts.UDPDisabled = true
 	}
-	return &RouterVPNFlowPair{clients: [2]*Client{primary, companion}, current: new(routerVPNFlowEpoch)}, nil
+	for i, client := range p.clients {
+		if client != nil {
+			continue
+		}
+		options := opts
+		options.TLSConfig = opts.TLSConfig.Clone()
+		companion, err := NewClient(options)
+		if err != nil {
+			_ = p.Retire(err, true)
+			return nil, err
+		}
+		p.clients[i] = companion
+	}
+	return p, nil
 }
 
 // Embed the actual stream wrapper, including NeedHandshake, stream deadlines,
@@ -67,8 +85,8 @@ func (p *RouterVPNFlowPair) DialConn(ctx context.Context, destination M.Socksadd
 	index := 0
 	if g.active[0] > g.active[1] {
 		index = 1
-		g.cancelIdle()
 	}
+	g.cancelIdle(index)
 	g.active[index]++
 	g.work.Add(1)
 	p.mu.Unlock()
@@ -94,8 +112,8 @@ func (p *RouterVPNFlowPair) DialConn(ctx context.Context, destination M.Socksadd
 	return &routerVPNLeasedStream{clientConn: conn.(*clientConn), pair: p, epoch: g, index: index}, nil
 }
 
-// The extra session is never assigned a solitary stream. Give buffered FINs
-// their original QUIC idle period, then retire its otherwise persistent keepalive.
+// Give buffered FINs their original QUIC idle period. Only TCP-only
+// slots retire on idle, never the primary that may still carry UDP or DNS.
 func (p *RouterVPNFlowPair) release(g *routerVPNFlowEpoch, index int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,36 +121,36 @@ func (p *RouterVPNFlowPair) release(g *routerVPNFlowEpoch, index int) {
 		return
 	}
 	g.active[index]--
-	if index == 1 && g.active[1] == 0 {
+	if (index == 1 || p.primary != nil) && g.active[index] == 0 {
 		g.work.Add(1)
-		companion := p.clients[1]
+		companion := p.clients[index]
 		var timer *time.Timer
 		timer = time.AfterFunc(companion.quicConfig.MaxIdleTimeout, func() {
 			defer g.work.Done()
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if p.current != g || g.idle != timer {
+			if p.current != g || g.idle[index] != timer {
 				return
 			}
-			g.idle = nil
+			g.idle[index] = nil
 			// Admissions are locked out until a late, canceled offer has
 			// relinquished the protected socket, including its close watcher.
 			_ = companion.CloseWithError(net.ErrClosed)
 			companion.routerVPNWorkers.Wait()
 		})
-		g.idle = timer
+		g.idle[index] = timer
 	}
 }
 
 // Called under p.mu. A fired timer owns its own work reference.
-func (g *routerVPNFlowEpoch) cancelIdle() {
-	if g.idle != nil && g.idle.Stop() {
+func (g *routerVPNFlowEpoch) cancelIdle(index int) {
+	if g.idle[index] != nil && g.idle[index].Stop() {
 		g.work.Done()
 	}
-	g.idle = nil
+	g.idle[index] = nil
 }
 
-// Retire closes both authenticated sessions and fences delayed stream dials.
+// Retire closes all authenticated sessions and fences delayed stream dials.
 // Interface changes reopen the original clients only after all old offers,
 // watchers and admissions finish. A final Close cannot be reversed by a reset.
 func (p *RouterVPNFlowPair) Retire(cause error, final bool) error {
@@ -145,21 +163,37 @@ func (p *RouterVPNFlowPair) Retire(cause error, final bool) error {
 		return nil
 	}
 	p.current = nil
-	g.cancelIdle()
+	for index := range g.idle {
+		g.cancelIdle(index)
+	}
 	p.mu.Unlock()
-	for _, c := range p.clients {
+	owned := [3]*Client{p.primary, p.clients[0], p.clients[1]}
+	for _, c := range owned {
+		if c == nil {
+			continue
+		}
 		c.connAccess.Lock()
 		c.routerVPNRetiring = true
 		c.connAccess.Unlock()
 	}
-	err := errors.Join(p.clients[0].CloseWithError(cause), p.clients[1].CloseWithError(cause))
+	var err error
+	for _, c := range owned {
+		if c != nil {
+			err = errors.Join(err, c.CloseWithError(cause))
+		}
+	}
 	g.work.Wait()
-	for _, c := range p.clients {
-		c.routerVPNWorkers.Wait()
+	for _, c := range owned {
+		if c != nil {
+			c.routerVPNWorkers.Wait()
+		}
 	}
 	if !final {
 		p.mu.Lock()
-		for _, c := range p.clients {
+		for _, c := range owned {
+			if c == nil {
+				continue
+			}
 			c.connAccess.Lock()
 			c.routerVPNRetiring = false
 			c.connAccess.Unlock()

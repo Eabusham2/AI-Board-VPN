@@ -74,7 +74,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 			// Do not infer a data socket from a PQ pair, DNS, or an app bypass.
 			fast := meta.Mode == "awg2-fast"
 			unwrappedAWG := options.UnwrappedTunnelUDP && (fast || meta.Mode == "awg2-strong")
-			direct := meta.StartLayer == "direct-aes-256-gcm" && (fast || meta.Mode == "hysteria2")
+			direct := meta.StartLayer == "direct-aes-256-gcm" && (fast || meta.Mode == "hysteria2" || meta.Mode == "wg")
 			if (unwrappedAWG || direct) && len(captured.PhysicalRoots) == 1 {
 				root := captured.PhysicalRoots[0]
 				expected := unwrappedAWG && root.Type == mobilemultihop.AmneziaType || direct && root.Type == "routervpn-direct-aes"

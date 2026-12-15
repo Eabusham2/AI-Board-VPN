@@ -17,11 +17,13 @@ _spec.loader.exec_module(OWNER)
 
 OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
-PREPARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
+PREPARED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
+SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
-HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
+HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
+SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
 MODULES = (OWNER.QUIC, HY2)
@@ -83,6 +85,8 @@ CORE_PATCH = {'guards': {OUTBOUND: '6576bf9f13be247f0ffd9d4091c797a3c2a21d66'}, 
 # Accept only the exact previous native projection, including all existing
 # ownership checks, when upgrading an already prepared core.
 ORDERED_EDITS = (
+    ('hysteria2.NewRouterVPNFlowPair(client, clientOptions)',
+     'hysteria2.NewRouterVPNFlowPair(client, clientOptions, !orderedPeer.IsValid() && !clientOptions.UDPDisabled)'),
     ('''type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
@@ -231,6 +235,8 @@ def plan(vendor):
     path = owned(vendor, OUTBOUND)
     raw = path.read_bytes()
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
+    if hashlib.sha256(raw).hexdigest() == SHARED:
+        raw = OWNER.transform(dict(ORDERED_PATCH, patches={OUTBOUND: ORDERED_EDITS[1:]}), OUTBOUND, raw, reverse=True)
     previous = OWNER.transform(ORDERED_PATCH, OUTBOUND, raw, reverse=True) if prepared else raw
     upgrading = hashlib.sha256(previous).hexdigest() == PREVIOUS
     original = OWNER.transform(CORE_PATCH, OUTBOUND, previous, reverse=True) if upgrading else previous
@@ -252,9 +258,32 @@ def verify(vendor, go='go', env=None):
     OWNER.verify(vendor, go, env, modules=MODULES)
 
 
+def upgrade_pair(vendor, spec):
+    # Upgrade only the previous exact paired projection. The desktop packet
+    # receiver has its own source pin and must be verified in its actual form.
+    vendor, path, expected, template, prepared, upgrading = plan(vendor)
+    if prepared or not upgrading:
+        return False
+    before = path.read_bytes()
+    helper = owned(vendor, spec['copy'] + '/' + HELPER)
+    old = helper.read_bytes()
+    if hashlib.sha256(old).hexdigest() != SHARED_HELPER_SHA256:
+        raise ValueError('Unexpected previous Hysteria2 flow helper')
+    helper.write_bytes(template)
+    try:
+        OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
+        if path.read_bytes() != before:
+            raise ValueError('Hysteria2 outbound changed during upgrade')
+        path.write_bytes(expected)
+    except BaseException:
+        helper.write_bytes(old)
+        raise
+    return True
+
+
 def prepare(vendor):
     vendor, path, expected, template, prepared, upgrading = plan(vendor)
-    if prepared:
+    if prepared or upgrading and upgrade_pair(vendor, HY2):
         verify(vendor)
         return
     module = vendor/HY2['copy']
