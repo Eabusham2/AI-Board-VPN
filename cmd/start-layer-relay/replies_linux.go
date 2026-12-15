@@ -47,7 +47,7 @@ func boundRelayQueues(client, backend net.Conn) {
 
 // Only the per-session, connected loopback upstream is read in batches.
 // False leaves subsequent, unread replies to the original scalar loop.
-func relayPacketReplies(c, up net.Conn, burstPort uint16) bool {
+func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
 	udp, ok := up.(*net.UDPConn)
 	if !ok {
 		return false
@@ -61,7 +61,31 @@ func relayPacketReplies(c, up net.Conn, burstPort uint16) bool {
 	if send == nil {
 		return false
 	}
-	// Only the local, paired Hysteria2 service returns QUIC segments.
+	// The protected listener already reserves space for a burst. The
+	// per-session loopback backend also receives bursts from the inner
+	// tunnel. Never shrink an existing larger queue or change host limits.
+	requestReplyBurst(udp)
+	// Only enable read-ahead for the authenticated, paired transport set.
+	// The writer keeps its own sealing buffers. The producer may reuse its
+	// UDP input as soon as enqueue returns.
+	if burstPort != 0 && peer.Port == int(burstPort) {
+		select {
+		case replyWindows <- struct{}{}:
+			w := newReplyWindow(send, func() { _ = udp.Close() })
+			send = w.enqueue
+			sealed := buffers
+			buffers = new(directaes.ReplyBuffers)
+			defer func() {
+				if w.finish() != nil {
+					terminal = true
+				}
+				clear(sealed[:])
+				<-replyWindows
+			}()
+		default:
+		}
+	}
+	// Paired local WG, AWG and QUIC services can send UDP segments.
 	// Preserve the original connected reader for all other services.
 	if burstPort != 0 && peer.Port == int(burstPort) && enableReplyGRO(udp) {
 		defer clear(buffers[:])
@@ -125,7 +149,7 @@ func (p *sharedUDP) NewPacketReplyWriter(peer netip.AddrPort, done <-chan struct
 	if !peer.IsValid() || peer.Port() == 0 {
 		return nil
 	}
-	return replySender(net.UDPAddrFromAddrPort(peer), done, ipv4.NewPacketConn(p.UDPConn).WriteBatch)
+	return segmentReplies(net.UDPAddrFromAddrPort(peer), done, ipv4.NewPacketConn(p.UDPConn).WriteBatch)
 }
 
 // Return exactly the accepted prefix. Unsupported batching or backpressure
@@ -186,4 +210,19 @@ func replySender(peer *net.UDPAddr, done <-chan struct{}, send func([]ipv4.Messa
 			}
 		}
 	}
+}
+
+// Ask once on the session's connected socket, before the first batch read.
+func requestReplyBurst(conn *net.UDPConn) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		const request = 256 << 10
+		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+		if err == nil && size < request {
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, request)
+		}
+	})
 }

@@ -50,19 +50,23 @@ func allowedServices(configured []int, extra string) (serviceMap, error) {
 // services in WG, AWG, Hysteria2, Naive, Rosenpass order. Select only a
 // member of the validated map. The hint can never authorize a destination.
 func quicBurstPort(ports []int, extra string, allowed serviceMap) uint16 {
-	if len(allowed) != 5 {
+	return pairedBurstPort(ports, extra, allowed, 2)
+}
+
+func pairedBurstPort(ports []int, extra string, allowed serviceMap, index int) uint16 {
+	if len(allowed) != 5 || index < 0 || index > 3 {
 		return 0
 	}
 	var port int
 	if len(ports) == 5 && extra == "" {
-		port = ports[2]
+		port = ports[index]
 	} else if len(ports) == 0 && extra != "" {
 		parts := strings.Split(extra, ",")
 		if len(parts) != 5 {
 			return 0
 		}
-		n, err := strconv.Atoi(parts[2])
-		if err != nil || strconv.Itoa(n) != parts[2] {
+		n, err := strconv.Atoi(parts[index])
+		if err != nil || strconv.Itoa(n) != parts[index] {
 			return 0
 		}
 		port = n
@@ -74,9 +78,9 @@ func quicBurstPort(ports []int, extra string, allowed serviceMap) uint16 {
 }
 
 type directServer struct {
-	burstPort uint16
-	key       [32]byte
-	tcp, udp  serviceMap
+	burstPorts [4]uint16
+	key        [32]byte
+	tcp, udp   serviceMap
 }
 
 func directConfig(cfg relayConfig, source singBoxConfig) (*directServer, error) {
@@ -109,7 +113,12 @@ func directConfig(cfg relayConfig, source singBoxConfig) (*directServer, error) 
 			if err != nil {
 				return nil, err
 			}
-			return &directServer{key: key, tcp: tcp, udp: udp, burstPort: quicBurstPort(source.DirectUDP, cfg.directUDP, udp)}, nil
+			return &directServer{key: key, tcp: tcp, udp: udp, burstPorts: [4]uint16{
+				pairedBurstPort(source.DirectUDP, cfg.directUDP, udp, 0),
+				pairedBurstPort(source.DirectUDP, cfg.directUDP, udp, 1),
+				quicBurstPort(source.DirectUDP, cfg.directUDP, udp),
+				pairedBurstPort(source.DirectUDP, cfg.directUDP, udp, 3),
+			}}, nil
 		}
 	}
 	return nil, errors.New("missing direct AES key source")
@@ -310,7 +319,14 @@ func (d *directServer) serveUDP(c net.Conn) {
 	go func() {
 		defer close(done)
 		defer c.Close()
-		if relayPacketReplies(c, up, d.burstPort) {
+		var burstPort uint16
+		for _, hint := range d.burstPorts {
+			if hint == port {
+				burstPort = port
+				break
+			}
+		}
+		if relayPacketReplies(c, up, burstPort) {
 			return
 		}
 		reply := make([]byte, directaes.MaxDatagram+1)
