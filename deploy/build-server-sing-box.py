@@ -206,12 +206,19 @@ func reserveMAXSocketBurst(udp *net.UDPConn) {
 	}
 }
 
-// Keep one ordered writer. Read up to 128 compact datagrams ahead of that
-// writer, bounded by 256 KiB of pooled storage even for jumbo replies.
+// Keep one ordered writer and this flow's original 256 KiB allowance.
+// A stalled stream may borrow up to another 256 KiB, subject to a process
+// limit on all borrowed payload storage. Neither idle flows nor a flow's
+// ordinary traffic use shared credits. Jumbo replies pay their pool class.
 const (
-	maxReplySlots = 128
-	maxReplyUnit  = 2048
+	maxReplyUnit       = 2048
+	maxReplyPrivate    = 128 * maxReplyUnit
+	maxReplyLimit      = 2 * maxReplyPrivate
+	maxReplySlots      = maxReplyLimit / maxReplyUnit
+	maxReplyBurstLimit = 4 << 20
 )
+
+var maxReplyBurst = semaphore.NewWeighted(maxReplyBurstLimit)
 
 type maxReplyPacket struct {
 	body   *buf.Buffer
@@ -222,17 +229,66 @@ type maxReplyPacket struct {
 type maxReplyDrain struct {
 	ctx     context.Context
 	ready   chan maxReplyPacket
-	space   *semaphore.Weighted
 	options N.ReadWaitOptions
 	err     error // published by close(ready)
+
+	mu     sync.Mutex
+	queued int64
+	freed  chan struct{} // only allocated if the sole producer has to wait
 }
 
 func newMAXReplyDrain(ctx context.Context) *maxReplyDrain {
 	return &maxReplyDrain{
 		ctx:   ctx,
 		ready: make(chan maxReplyPacket, maxReplySlots),
-		space: semaphore.NewWeighted(maxReplySlots * maxReplyUnit),
 	}
+}
+
+// Borrow exactly the part of the new charge above the private allowance.
+// Never wait on another association. When shared credits are exhausted,
+// local consumption alone can always restore space for a whole datagram.
+func (q *maxReplyDrain) reserve(charge int64) error {
+	for {
+		if err := context.Cause(q.ctx); err != nil {
+			return err
+		}
+		q.mu.Lock()
+		next := q.queued + charge
+		extra := min(charge, next-maxReplyPrivate)
+		if next <= maxReplyLimit && (extra <= 0 || maxReplyBurst.TryAcquire(extra)) {
+			q.queued = next
+			q.mu.Unlock()
+			return nil
+		}
+		if q.freed == nil {
+			q.freed = make(chan struct{}, 1)
+		}
+		freed := q.freed
+		q.mu.Unlock()
+		select {
+		case <-q.ctx.Done():
+			return context.Cause(q.ctx)
+		case <-freed:
+		}
+	}
+}
+
+// Return the borrowed portion first, even when the oldest packet used
+// private space. This keeps outstanding credit equal to the current excess
+// for mixed packet sizes and releases it before an association goes idle.
+func (q *maxReplyDrain) release(charge int64) {
+	q.mu.Lock()
+	if extra := min(charge, q.queued-maxReplyPrivate); extra > 0 {
+		maxReplyBurst.Release(extra)
+	}
+	q.queued -= charge
+	if q.freed != nil {
+		select {
+		case q.freed <- struct{}{}:
+		default:
+		}
+	}
+	q.mu.Unlock()
 }
 
 // The eligibility check and reader must agree on the exact UDP owner.
@@ -316,7 +372,7 @@ func (q *maxReplyDrain) receive(input N.PacketReader) {
 	q.receiveFrom(input, maxReplyReader(input))
 }
 
-// Reuse the same 64 KiB scratch and the same 256 KiB queue. A single
+// Reuse the same 64 KiB scratch and ordered reply queue. A single
 // kernel read can consume a whole WG/AWG UDP_SEGMENT burst. Split before
 // charging queue credits, passing counters or writing any UoT frame.
 func (q *maxReplyDrain) receiveFrom(input N.PacketReader, read maxReplyRead) {
@@ -367,7 +423,7 @@ func (q *maxReplyDrain) receiveFrom(input N.PacketReader, read maxReplyRead) {
 			for charge < int64(size) {
 				charge *= 2
 			}
-			if err = q.space.Acquire(q.ctx, charge); err != nil {
+			if err = q.reserve(charge); err != nil {
 				q.err = err
 				return
 			}
@@ -396,7 +452,7 @@ func (q *maxReplyDrain) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
 		if !ok {
 			return nil, M.Socksaddr{}, q.err
 		}
-		q.space.Release(item.charge)
+		q.release(item.charge)
 		if err := context.Cause(q.ctx); err != nil {
 			item.body.Release()
 			return nil, M.Socksaddr{}, err
@@ -421,7 +477,7 @@ func (q *maxReplyDrain) ReadPacket(dst *buf.Buffer) (M.Socksaddr, error) {
 func (q *maxReplyDrain) discard() {
 	for item := range q.ready {
 		item.body.Release()
-		q.space.Release(item.charge)
+		q.release(item.charge)
 	}
 }
 
