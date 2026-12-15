@@ -20,6 +20,13 @@ import (
 const (
 	dataSlots       = 64
 	clientDataSlots = 256
+	// The client has one receive owner. On the shared listener, each
+	// peer has a smaller allowance, mostly for short encrypted requests.
+	clientBurstSlots = 1024
+	burstWidth       = 1536
+	serverSmallSlots = 512
+	serverSmallWidth = 256
+	serverBurstSlots = 64
 )
 
 // DTLS 1.3 uses the low ranges of the first octet. Only the fixed RTP
@@ -84,7 +91,10 @@ func (r *packetRouter) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
-type packetSlot struct{ storage, payload []byte }
+type packetSlot struct {
+	storage, payload []byte
+	pool             chan *packetSlot
+}
 type dataPath struct {
 	codec                       *PacketCodec
 	peer                        netip.AddrPort
@@ -92,6 +102,7 @@ type dataPath struct {
 	done                        chan struct{}
 	available, ready            chan *packetSlot
 	reserve                     []packetSlot
+	burst, small                burstPool
 	readMu, writeMu             sync.Mutex
 	readDeadline, writeDeadline *deadline.Deadline
 	pending                     *packetSlot
@@ -119,13 +130,13 @@ func (c *packetLink) activate(ctx context.Context) error {
 	}
 	// Keep the shared listener's per-peer budget. Only the client has
 	// a dedicated receive owner and can absorb a longer consumer stall.
-	limit := dataSlots
+	limit, queue := dataSlots, dataSlots+serverSmallSlots+serverBurstSlots
 	if c.client != nil {
-		limit = clientDataSlots
+		limit, queue = clientDataSlots, clientDataSlots+clientBurstSlots
 	}
 	d := &dataPath{
 		codec: codec, done: make(chan struct{}), retire: func() { _ = c.Close() },
-		available: make(chan *packetSlot, limit), ready: make(chan *packetSlot, limit),
+		available: make(chan *packetSlot, limit), ready: make(chan *packetSlot, queue),
 		readDeadline: deadline.New(), writeDeadline: deadline.New(),
 		wire: make([]byte, 0, MaxDatagram+PacketOverhead),
 	}
@@ -283,6 +294,56 @@ func (c *packetLink) detach() {
 	d.writeDeadline.Set(time.Time{})
 }
 
+// Only the socket reader borrows slots. The initial inventory still
+// handles all jumbo frames. Extra storage is allocated per pressured peer,
+// never while idle. Exhaustion cannot block other sessions or DTLS.
+type burstPool struct {
+	free      chan *packetSlot
+	allocated int
+}
+
+func (q *burstPool) take(limit, width int) *packetSlot {
+	if q.free == nil {
+		q.free = make(chan *packetSlot, limit)
+	}
+	select {
+	case s := <-q.free:
+		return s
+	default:
+		if q.allocated == limit {
+			return nil
+		}
+		q.allocated++
+		return &packetSlot{storage: make([]byte, 0, width), pool: q.free}
+	}
+}
+
+func (d *dataPath) burstSlot(size int) *packetSlot {
+	if size > burstWidth {
+		return nil
+	}
+	if cap(d.available) == clientDataSlots {
+		return d.burst.take(clientBurstSlots, burstWidth)
+	}
+	if size <= serverSmallWidth {
+		if s := d.small.take(serverSmallSlots, serverSmallWidth); s != nil {
+			return s
+		}
+	}
+	return d.burst.take(serverBurstSlots, burstWidth)
+}
+
+// The capacity of ready covers all three inventories. Every published
+// slot has an empty position in its own recycle queue until returned.
+func (d *dataPath) recycle(s *packetSlot) {
+	s.payload = nil
+	if s.pool != nil {
+		s.pool <- s
+	} else {
+		d.available <- s
+	}
+}
+
 // A single receive owner transfers checked packets into reusable slots.
 // Saturation drops a datagram without blocking other peers or the DTLS reader.
 func (d *dataPath) deliver(wire []byte) {
@@ -299,16 +360,20 @@ func (d *dataPath) deliver(wire []byte) {
 	case slot = <-d.available:
 	default:
 		// Only this receive owner consumes the reserve. Once used, each
-		// slot joins the normal recycle queue. Both channels can hold
-		// every slot, including one returned after a failed Open.
+		// initial slot joins the normal recycle queue. After the reserve
+		// runs out, ordinary packets can borrow a bounded burst slot.
 		if len(d.reserve) == 0 {
-			return
+			slot = d.burstSlot(len(wire))
+			if slot == nil {
+				return
+			}
+		} else {
+			slot = &d.reserve[0]
+			d.reserve = d.reserve[1:]
 		}
-		slot = &d.reserve[0]
-		d.reserve = d.reserve[1:]
 	}
 	if cap(slot.storage) < len(wire) {
-		width := 1536
+		width := burstWidth
 		if len(wire) > width {
 			width = MaxDatagram + PacketOverhead
 			if cap(d.available) == clientDataSlots {
@@ -320,7 +385,7 @@ func (d *dataPath) deliver(wire []byte) {
 	}
 	p, err := d.codec.Open(slot.storage, wire)
 	if err != nil {
-		d.available <- slot
+		d.recycle(slot)
 		if errors.Is(err, ErrKeyExpired) {
 			d.failOnce.Do(func() { go d.retire() })
 		}
@@ -333,6 +398,14 @@ func (d *dataPath) deliver(wire []byte) {
 func (d *dataPath) read(dst []byte) (int, error) {
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
+	// Take a ready packet without entering the blocking three-way select.
+	// Keep it pending through the same close, deadline and size checks.
+	if d.pending == nil {
+		select {
+		case d.pending = <-d.ready:
+		default:
+		}
+	}
 	if d.pending == nil {
 		select {
 		case <-d.done:
@@ -353,8 +426,7 @@ func (d *dataPath) read(dst []byte) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 	n := copy(dst, d.pending.payload)
-	d.pending.payload = nil
-	d.available <- d.pending
+	d.recycle(d.pending)
 	d.pending = nil
 	return n, nil
 }

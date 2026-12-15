@@ -505,19 +505,64 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 
 '''
 
+
+# Existing owned copies still use the prior generation-aware scalar bind.
+# Upgrade only its exact text, preserving the pristine, legacy and current pins.
+PREVIOUS_NEW = NEW
+NEW = NEW.replace('type clientBindGeneration struct {', '''// The pinned connected adapter always returns its captured outer peer.
+// Box that immutable endpoint once per dial, even on a reconnect in the
+// same generation. No read may bypass the protected ExtendedConn.
+type directAESWirePacket struct {
+	*bufio.UnbindPacketConn
+	endpoint conn.Endpoint
+}
+
+type clientBindGeneration struct {''', 1).replace(
+    '		candidate = bufio.NewUnbindPacketConn(udpConn)',
+    '''		if layer, ok := udpConn.(interface{ RouterVPNDirectUDPOverhead() int }); ok && layer.RouterVPNDirectUDPOverhead() > 0 {
+			// This is the outer address captured by NewUnbindPacketConn,
+			// which can differ from the service inside Direct AES.
+			peer := M.SocksaddrFromNet(udpConn.RemoteAddr())
+			candidate = bufio.NewUnbindPacketConnWithAddr(udpConn, peer)
+			if bound, ok := candidate.(*bufio.UnbindPacketConn); ok && peer.IsIP() && peer.Port != 0 {
+				addr := M.SocksaddrFromNet(peer.UDPAddr()).Unwrap().AddrPort()
+				candidate = &directAESWirePacket{bound, remoteEndpoint(addr)}
+			}
+		} else {
+			candidate = bufio.NewUnbindPacketConn(udpConn)
+		}''', 1).replace(
+    '	n, addr, err := udpConn.ReadFrom(packets[0])',
+    '''	var n int
+	var addr net.Addr
+	direct, fixed := udpConn.PacketConn.(*directAESWirePacket)
+	if fixed {
+		n, err = direct.ExtendedConn.Read(packets[0])
+	} else {
+		n, addr, err = udpConn.ReadFrom(packets[0])
+	}''', 1).replace(
+    '	eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())',
+    '''	if fixed {
+		eps[0] = direct.endpoint
+	} else {
+		eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
+	}''', 1)
+
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
 def patch(source):
     original=source
     if source.count(NEW)==1:
         original=source.replace(NEW,OLD,1)
+    elif source.count(PREVIOUS_NEW)==1:
+        original=source.replace(PREVIOUS_NEW,OLD,1)
     elif source.count(LEGACY_NEW)==1:
         original=source.replace(LEGACY_NEW,LEGACY_OLD,1)
     if blobsha(original.encode())!=SOURCE_SHA or original.count(OLD)!=1:
         raise ValueError("Pinned WireGuard bind source differs; refusing a partial or unrelated edit")
     result=original.replace(OLD,NEW,1)
     legacy=original.replace(LEGACY_OLD,LEGACY_NEW,1)
-    if source not in (original,legacy,result):raise ValueError("Partial WireGuard bind correction")
+    previous=original.replace(OLD,PREVIOUS_NEW,1)
+    if source not in (original,legacy,previous,result):raise ValueError("Partial WireGuard bind correction")
     return result
 
 ENDPOINT_SOURCE_SHA = '20edc21a2c31b34075e529621c337a9f0b2a775b'

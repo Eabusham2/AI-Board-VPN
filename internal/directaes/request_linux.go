@@ -28,8 +28,7 @@ func NewReadyRequests(link net.Conn, port uint16) func([]byte, func([][]byte) er
 		var failure error
 		defer func() {
 			for i, slot := range held[:count-1] {
-				slot.payload = nil
-				d.available <- slot
+				d.recycle(slot)
 				held[i] = nil
 			}
 			clear(views[:count])
@@ -42,8 +41,7 @@ func NewReadyRequests(link net.Conn, port uint16) func([]byte, func([][]byte) er
 				return os.ErrDeadlineExceeded
 			case msg := <-d.ready:
 				if len(msg.payload) < 2 || binary.BigEndian.Uint16(msg.payload[:2]) != port {
-					msg.payload = nil
-					d.available <- msg
+					d.recycle(msg)
 					failure = ErrInvalidPacket
 					goto flush
 				}

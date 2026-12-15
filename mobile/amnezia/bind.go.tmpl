@@ -73,6 +73,9 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 		return nil, 0, errors.New("native AWG protected peer dial failed")
 	}
 	b.conn = c
+	// The target is fixed for the lifetime of this protected dial. Box the
+	// immutable endpoint once instead of allocating a copy for every packet.
+	var endpoint awgconn.Endpoint = peerEndpoint(b.target)
 	b.mu.Unlock()
 	receive := func(packets [][]byte, sizes []int, endpoints []awgconn.Endpoint) (int, error) {
 		if len(packets) != 1 || len(sizes) < 1 || len(endpoints) < 1 {
@@ -97,7 +100,7 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			return 0, err
 		}
 		sizes[0] = n
-		endpoints[0] = peerEndpoint(b.target)
+		endpoints[0] = endpoint
 		return 1, nil
 	}
 	return []awgconn.ReceiveFunc{receive}, 0, nil
