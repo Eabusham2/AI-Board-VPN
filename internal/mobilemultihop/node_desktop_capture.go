@@ -11,6 +11,7 @@ import (
 // retain their complete original object identities; selected application DNS
 // and private node proof targets never become physical allow-list entries.
 type NodeDesktopCapture struct {
+	LinuxMAXTCPFeedback                                       bool `json:"linux_max_tcp_feedback,omitempty"`
 	SourceSHA256, ConfigSHA256, MetadataSHA256, CaptureSHA256 string
 	ProfileID, NodeID, Mode, StartLayer                       string
 	FinalTag, TUNTag                                          string
@@ -100,7 +101,8 @@ func (p *NodeProfile) DesktopCapture() (NodeDesktopCapture, error) {
 		return result, nodeDesktopCaptureError
 	}
 	result = NodeDesktopCapture{
-		SourceSHA256: p.source, ConfigSHA256: meta.ConfigSHA256, MetadataSHA256: externalDigest([]byte(p.metadata)),
+		LinuxMAXTCPFeedback: p.profile["linux_max_tcp_feedback"] == true,
+		SourceSHA256:        p.source, ConfigSHA256: meta.ConfigSHA256, MetadataSHA256: externalDigest([]byte(p.metadata)),
 		CaptureSHA256: externalDigest([]byte(launch)), ProfileID: meta.ProfileID, NodeID: meta.NodeID, Mode: meta.Mode,
 		StartLayer: meta.StartLayer, FinalTag: "proxy", TUNTag: predecessorText(tun, "tag"),
 		KillSwitchPolicy: kill, IPv6Mode: ipv6, HomeLANAccess: len(blocked) == 0, UDPAvailable: true,

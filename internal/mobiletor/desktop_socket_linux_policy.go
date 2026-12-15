@@ -35,10 +35,12 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
-	NaiveH3UDP         bool `json:"-"`
-	PQWireGuardUDP     bool `json:"-"`
-	UnwrappedTunnelUDP bool `json:"-"`
-	BufferTunnelUDP    bool `json:"-"`
+	BurstDataPeer      netip.AddrPort `json:"-"`
+	AWGFastUDP         bool           `json:"-"`
+	NaiveH3UDP         bool           `json:"-"`
+	PQWireGuardUDP     bool           `json:"-"`
+	UnwrappedTunnelUDP bool           `json:"-"`
+	BufferTunnelUDP    bool           `json:"-"`
 	// Only a Node-scoped original owner may select a nonblocking host baseline.
 	HostProtectionOff   bool   `json:",omitempty"`
 	AppGrantKey         string `json:",omitempty"`
@@ -322,6 +324,21 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 					// Keep room on a PQ session when a reader falls behind in
 					// a burst. Allow another 1 MiB of Linux queue accounting.
 					request += 512 << 10
+				}
+			}
+			// Only the connected data socket for this sealed peer qualifies.
+			// In Linux accounting units the extra space is 128 KiB for
+			// Fast Direct AES, 1280 KiB for unwrapped Fast, and 256 KiB
+			// for unwrapped Strong or Hysteria2 Direct AES. Requests
+			// are half those limits because Linux doubles SO_RCVBUF.
+			if peer, ok := ctx.Value(desktopDialedUDPPeer{}).(netip.AddrPort); ok && peer.IsValid() && peer == p.options.BurstDataPeer {
+				switch {
+				case p.options.UnwrappedTunnelUDP && p.options.AWGFastUDP:
+					request += 640 << 10
+				case p.options.AWGFastUDP:
+					request += 64 << 10
+				default:
+					request += 128 << 10
 				}
 			}
 			const fallback = 256 << 10

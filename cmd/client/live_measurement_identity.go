@@ -20,6 +20,7 @@ func liveMeasurementProfileToken(p common.RouterProfile) string {
 		splitMode = ""
 	}
 	identity := common.RouterProfile{
+		LinuxMAXTCPFeedback: p.LinuxMAXTCPFeedback,
 		AutoRequirePQ: p.AutoRequirePQ, DNSParallel: p.DNSParallel, DNSUpstreams: p.DNSUpstreams,
 		SplitTunnelMode: splitMode, SplitTunnelApps: p.SplitTunnelApps,
 		ID: p.ID, NodeKind: p.NodeKind, External: p.External, NodeProofID: p.NodeProofID,

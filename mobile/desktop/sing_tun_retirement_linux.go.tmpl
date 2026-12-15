@@ -426,7 +426,31 @@ func (t *NativeTun) routervpnLinuxEvents(ctx context.Context, expected *routerVP
 	return nil
 }
 
+type routerVPNMAXRouteKey struct{}
+
+// RouterVPNWithMAXRouteWindow selects only the captured MAX node. TCP
+// flows forwarded as IP packets use the operating system's receive window.
+func RouterVPNWithMAXRouteWindow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNMAXRouteKey{}, true)
+}
+
 func (t *NativeTun) routervpnLinuxAddRoute(route netlink.Route) error {
+	// Attach feedback only to routes added for this owned TUN. Leave
+	// user routes, outer sockets and other network namespaces untouched.
+	// Startup and MTU transaction contexts expire independently. Only
+	// the graph lifetime carries this node selection across both.
+	ctx := t.options.RouterVPNNetworkLifetime
+	if ctx != nil && ctx.Value(routerVPNMAXRouteKey{}) == true &&
+		t.options.FileDescriptor == 0 && !t.options.EXP_ExternalConfiguration &&
+		t.options.Name == "router-vpn" && t.options.NetNs == "" && t.options.AutoRoute &&
+		t.routervpnOwnedIndex > 0 && route.LinkIndex == t.routervpnOwnedIndex &&
+		route.Table == t.options.IPRoute2TableIndex && route.Table > 0 &&
+		route.Table != unix.RT_TABLE_MAIN && route.Table != unix.RT_TABLE_DEFAULT &&
+		route.Table != unix.RT_TABLE_LOCAL && route.Window == 0 {
+		// One unscaled window. The next byte allows Linux to negotiate
+		// another scale bit and grow the window during a burst.
+		route.Window = 65535
+	}
 	// Copy the mutable slices supplied by the pinned constructor.
 	copy := route
 	copy.Gw = append(net.IP(nil), route.Gw...)

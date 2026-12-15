@@ -12,6 +12,7 @@ import (
 )
 
 type profileSettingsRequest struct {
+	LinuxMAXTCPFeedback    *bool                 `json:"linux_max_tcp_feedback,omitempty"`
 	AutoRequirePQ          *bool                 `json:"auto_require_pq,omitempty"`
 	DNSParallel            *bool                 `json:"dns_parallel,omitempty"`
 	DNSUpstreams           *[]common.DNSUpstream `json:"dns_upstreams,omitempty"`
@@ -37,35 +38,37 @@ type profileSettingsRequest struct {
 }
 
 type profileSettingsResponse struct {
-	AutoRequirePQ          bool                 `json:"auto_require_pq"`
-	DNSParallel            bool                 `json:"dns_parallel"`
-	DNSUpstreams           []common.DNSUpstream `json:"dns_upstreams"`
-	DNSParallelSupported   bool                 `json:"dns_parallel_supported"`
-	DNSParallelReason      string               `json:"dns_parallel_reason,omitempty"`
-	SplitTunnelMode        string               `json:"split_tunnel_mode"`
-	SplitTunnelApps        []string             `json:"split_tunnel_apps"`
-	SplitTunnelSupported   bool                 `json:"split_tunnel_supported"`
-	SplitTunnelReason      string               `json:"split_tunnel_reason,omitempty"`
-	ProfileToken           string               `json:"profile_token"`
-	ProfileID              string               `json:"profile_id"`
-	HomeLANAccess          bool                 `json:"home_lan_access"`
-	KillSwitchPolicy       string               `json:"kill_switch_policy"`
-	IPv6Mode               string               `json:"ipv6_mode"`
-	StartupMode            string               `json:"startup_mode"`
-	AutoConnect            bool                 `json:"auto_connect"`
-	AutoRequireEncrypted   bool                 `json:"auto_require_encrypted"`
-	AutoRequireObfuscation bool                 `json:"auto_require_obfuscation"`
-	BaseTunnel             string               `json:"base_tunnel"`
-	BaseFallback           bool                 `json:"base_fallback"`
-	StartLayer             string               `json:"start_layer"`
-	MTUPolicy              string               `json:"mtu_policy"`
-	ManualMTU              int                  `json:"manual_mtu,omitempty"`
-	EffectiveMTU           int                  `json:"effective_mtu,omitempty"`
-	EffectiveMTUSource     string               `json:"effective_mtu_source,omitempty"`
-	DAITAEnabled           bool                 `json:"daita_enabled"`
-	JumboTUN               bool                 `json:"jumbo_tun"`
-	SocksEnabled           bool                 `json:"socks_enabled"`
-	Note                   string               `json:"note"`
+	LinuxMAXTCPFeedbackSupported bool                 `json:"linux_max_tcp_feedback_supported,omitempty"`
+	LinuxMAXTCPFeedback          bool                 `json:"linux_max_tcp_feedback,omitempty"`
+	AutoRequirePQ                bool                 `json:"auto_require_pq"`
+	DNSParallel                  bool                 `json:"dns_parallel"`
+	DNSUpstreams                 []common.DNSUpstream `json:"dns_upstreams"`
+	DNSParallelSupported         bool                 `json:"dns_parallel_supported"`
+	DNSParallelReason            string               `json:"dns_parallel_reason,omitempty"`
+	SplitTunnelMode              string               `json:"split_tunnel_mode"`
+	SplitTunnelApps              []string             `json:"split_tunnel_apps"`
+	SplitTunnelSupported         bool                 `json:"split_tunnel_supported"`
+	SplitTunnelReason            string               `json:"split_tunnel_reason,omitempty"`
+	ProfileToken                 string               `json:"profile_token"`
+	ProfileID                    string               `json:"profile_id"`
+	HomeLANAccess                bool                 `json:"home_lan_access"`
+	KillSwitchPolicy             string               `json:"kill_switch_policy"`
+	IPv6Mode                     string               `json:"ipv6_mode"`
+	StartupMode                  string               `json:"startup_mode"`
+	AutoConnect                  bool                 `json:"auto_connect"`
+	AutoRequireEncrypted         bool                 `json:"auto_require_encrypted"`
+	AutoRequireObfuscation       bool                 `json:"auto_require_obfuscation"`
+	BaseTunnel                   string               `json:"base_tunnel"`
+	BaseFallback                 bool                 `json:"base_fallback"`
+	StartLayer                   string               `json:"start_layer"`
+	MTUPolicy                    string               `json:"mtu_policy"`
+	ManualMTU                    int                  `json:"manual_mtu,omitempty"`
+	EffectiveMTU                 int                  `json:"effective_mtu,omitempty"`
+	EffectiveMTUSource           string               `json:"effective_mtu_source,omitempty"`
+	DAITAEnabled                 bool                 `json:"daita_enabled"`
+	JumboTUN                     bool                 `json:"jumbo_tun"`
+	SocksEnabled                 bool                 `json:"socks_enabled"`
+	Note                         string               `json:"note"`
 }
 
 func profileSettingsBusy(connected bool, phase string) bool {
@@ -146,7 +149,7 @@ func (a *app) profileSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	source := publicProfileToken(profile)
-	if request.ProfileID != nil || request.ProfileToken != nil {
+	if request.ProfileID != nil || request.ProfileToken != nil || request.LinuxMAXTCPFeedback != nil {
 		if request.ProfileID == nil || request.ProfileToken == nil || *request.ProfileID != selected || *request.ProfileToken != source {
 			http.Error(w, "selected node or settings changed; reopen Settings", http.StatusConflict)
 			return
@@ -212,6 +215,12 @@ func (a *app) profileSettings(w http.ResponseWriter, r *http.Request) {
 
 func applyProfileSettings(profile common.RouterProfile, q profileSettingsRequest) (common.RouterProfile, error) {
 	updated := profile
+	if q.LinuxMAXTCPFeedback != nil {
+		if runtime.GOOS != "linux" || profile.External != nil || profile.NodeKind != "router-vpn" {
+			return profile, errors.New("MAX TCP feedback requires a paired Linux node")
+		}
+		updated.LinuxMAXTCPFeedback = *q.LinuxMAXTCPFeedback
+	}
 	if q.AutoRequirePQ != nil {
 		updated.AutoRequirePQ = *q.AutoRequirePQ
 	}
@@ -315,7 +324,9 @@ func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
 		splitReason = "App selection applies to identified public TCP and UDP flows while connected, including with the kill switch active. DNS and unidentified flows use the VPN. LAN destinations follow the saved LAN policy."
 	}
 	response := profileSettingsResponse{
-		AutoRequirePQ: p.AutoRequirePQ, DNSParallel: p.DNSParallel,
+		LinuxMAXTCPFeedbackSupported: runtime.GOOS == "linux" && p.External == nil && p.NodeKind == "router-vpn",
+		LinuxMAXTCPFeedback:          p.LinuxMAXTCPFeedback,
+		AutoRequirePQ:                p.AutoRequirePQ, DNSParallel: p.DNSParallel,
 		DNSUpstreams:         append([]common.DNSUpstream{}, p.DNSUpstreams...),
 		DNSParallelSupported: true,
 		DNSParallelReason:    "All selected resolvers use the final node's native VPN path.",

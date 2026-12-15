@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -572,6 +573,9 @@ func (b *DesktopSocketBroker) openPacket(ctx context.Context, network string, re
 	return b.openPacketOwned(ctx, network, remote, connected, nil, nil)
 }
 
+// The UDP dial target is a local receive-buffer hint, never a grant.
+type desktopDialedUDPPeer struct{}
+
 func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network string, remote netip.AddrPort, connected bool, parent *desktopSocket, current func() bool) (*desktopSocketPacket, error) {
 	s, operation, release, err := b.begin(ctx, "udp", remote, current)
 	if err != nil {
@@ -601,7 +605,11 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 		if operation.Err() != nil || !b.Current() {
 			return net.ErrClosed
 		}
-		if err := s.policy().Bind(operation, b.capture, s.binding, actualNetwork, raw); err != nil {
+		bindCtx := operation
+		if runtime.GOOS == "linux" && connected && parent == nil && current == nil {
+			bindCtx = context.WithValue(operation, desktopDialedUDPPeer{}, remote)
+		}
+		if err := s.policy().Bind(bindCtx, b.capture, s.binding, actualNetwork, raw); err != nil {
 			return fmt.Errorf("desktop UDP captured policy binding: %w", err)
 		}
 		if err := desktopSocketExclusive(raw); err != nil {

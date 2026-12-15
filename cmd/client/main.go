@@ -609,6 +609,8 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		p = selected
+		// Each local user chooses MAX feedback after enrollment.
+		p.LinuxMAXTCPFeedback = false
 		p.ID = newID()
 		if strings.TrimSpace(p.Name) == "" {
 			p.Name = "Home Router"

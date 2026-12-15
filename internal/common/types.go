@@ -75,6 +75,7 @@ type NodeLatencyReceipt struct {
 }
 
 type RouterProfile struct {
+	LinuxMAXTCPFeedback bool `json:"linux_max_tcp_feedback,omitempty"`
 	AutoRequirePQ bool `json:"auto_require_pq,omitempty"`
 	DNSParallel bool `json:"dns_parallel,omitempty"`
 	DNSUpstreams []DNSUpstream `json:"dns_upstreams,omitempty"`

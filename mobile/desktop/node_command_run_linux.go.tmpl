@@ -376,8 +376,17 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 	}
 	// Imported graphs may also name their interface router-vpn. Only the
 	// captured single-node family opts its own Linux system stack in.
-	if _, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
+	if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
 		graph = tun.RouterVPNWithLocalWindow(graph)
+		sealed, meta, capture, err := node.ReadValidated()
+		// This profile may opt in only on its exact, protected MAX graph.
+		// No host, IP address or port is a performance-policy signal.
+		if err == nil && sealed == string(parsed.RawMessage) && capture.LinuxMAXTCPFeedback &&
+			meta.TargetOS == "linux" && mobilemultihop.MAXMode(meta.Mode) && meta.Mode == capture.Mode &&
+			(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
+			!meta.AppTCP && meta.FinalTag == "proxy" && len(capture.PhysicalRoots) > 0 {
+			graph = tun.RouterVPNWithMAXRouteWindow(graph)
+		}
 	}
 	parsed.Log = &option.LogOptions{Disabled: true}
 	for _, existing := range routerVPNExternalConstructed(graph) {
