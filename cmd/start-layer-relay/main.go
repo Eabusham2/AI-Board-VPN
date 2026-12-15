@@ -328,6 +328,7 @@ func relayUDP(listen, target string, key [32]byte, direct *directServer) error {
 			_ = conn.Close()
 			return nil, err
 		}
+		localReplies := configureLocalReplies(conn, direct)
 		session := &udpSession{conn: conn, peer: peer}
 		mu.Lock()
 		if existing := sessions[id]; existing != nil {
@@ -343,6 +344,10 @@ func relayUDP(listen, target string, key [32]byte, direct *directServer) error {
 		sessions[id] = session
 		mu.Unlock()
 		go func(id string, session *udpSession) {
+			if localReplies && localWhiteningReplies(session.conn, ln, session.peer, key) {
+				closeSession(id, session)
+				return
+			}
 			buf := make([]byte, 65535)
 			for {
 				_ = session.conn.SetReadDeadline(time.Now().Add(idleTimeout))

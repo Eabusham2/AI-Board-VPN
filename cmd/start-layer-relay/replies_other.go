@@ -10,3 +10,6 @@ func requestWriter(c, up net.Conn, port uint16) func([]byte) error {
 func boundRelayQueues(client, backend net.Conn) {}
 
 func relayPacketReplies(c, up net.Conn, burstPort uint16) bool { return false }
+
+func configureLocalReplies(*net.UDPConn, *directServer) bool                        { return false }
+func localWhiteningReplies(*net.UDPConn, *net.UDPConn, *net.UDPAddr, [32]byte) bool { return false }

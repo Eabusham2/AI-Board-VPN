@@ -221,7 +221,28 @@ func (w *ssReplyWriter) stop() {
 
 func (w *ssReplyWriter) WriteIsThreadUnsafe() {}
 
+// The SS service retains the first packet's stub for this association.
+// Bind cancellation to that stub, never to the shared listener or socket.
+type ssReplyFlow struct {
+	writer *ssReplyWriter
+	done   <-chan struct{}
+}
+
+func (w *ssReplyWriter) WithSSReplyDone(done <-chan struct{}) N.PacketWriter {
+	return &ssReplyFlow{writer: w, done: done}
+}
+
+func (f *ssReplyFlow) WriteIsThreadUnsafe() {}
+
+func (f *ssReplyFlow) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	return f.writer.offer(buffer, destination, f.done)
+}
+
 func (w *ssReplyWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	return w.offer(buffer, destination, nil)
+}
+
+func (w *ssReplyWriter) offer(buffer *buf.Buffer, destination M.Socksaddr, done <-chan struct{}) error {
 	w.active.RLock()
 	defer w.active.RUnlock()
 	l := w.listener
@@ -231,6 +252,9 @@ func (w *ssReplyWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	}
 	select {
 	case <-l.packetOutboundClosed:
+		buffer.Release()
+		return os.ErrClosed
+	case <-done:
 		buffer.Release()
 		return os.ErrClosed
 	case <-w.closed:
@@ -255,6 +279,8 @@ func (w *ssReplyWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	select {
 	case l.packetOutbound <- packet:
 		return nil
+	case <-done:
+		err = os.ErrClosed
 	case <-w.closed:
 		err = os.ErrClosed
 	case <-l.ctx.Done():
@@ -287,7 +313,20 @@ type packetWriter Listener'''),
         ),
         'protocol/shadowsocks/inbound.go': (
             ('''func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {''',
-             '''// Only normal UDP replies use this writer. TCP and UoT keep their stream.
+             '''// Called once, before either copy direction starts. The SS service
+// uses this stub only as the encrypted writer for a single NAT session.
+func (c *stubPacketConn) BindSSReplyDone(done <-chan struct{}) bool {
+	writer, ok := c.PacketWriter.(interface {
+		WithSSReplyDone(<-chan struct{}) N.PacketWriter
+	})
+	if !ok {
+		return false
+	}
+	c.PacketWriter = writer.WithSSReplyDone(done)
+	return true
+}
+
+// Only normal UDP replies use this writer. TCP and UoT keep their stream.
 func (h *Inbound) WaitForSSReplies() bool {
 	return h.Tag() == "ss-in" && h.service != nil && h.service.Name() == "2022-blake3-aes-256-gcm"
 }
@@ -315,7 +354,21 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {'
 	"golang.org/x/sys/unix"'''),
             ('''	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)''',
-             '''	go m.packetConnectionCopy(ctx, conn, destination, false, false, &done, onClose)
+             '''	if drainSS {
+		// UDP NAT has no write deadline. Wake this session's blocked
+		// offer on either copy exit or the normal inactivity timeout.
+		if owner, ok := common.Cast[interface{ BindSSReplyDone(<-chan struct{}) bool }](conn); ok {
+			flow, cancel := context.WithCancel(ctx)
+			if owner.BindSSReplyDone(flow.Done()) {
+				ctx = flow
+				onClose = N.AppendClose(onClose, func(error) { cancel() })
+				drainMAX = true
+			} else {
+				cancel()
+			}
+		}
+	}
+	go m.packetConnectionCopy(ctx, conn, destination, false, false, &done, onClose)
 	go m.packetConnectionCopy(ctx, destination, conn, true, drainMAX, &done, onClose)'''),
             ('''func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
 	_, err := bufio.CopyPacket(destination, source)''',
@@ -327,7 +380,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {'
 		_, err = bufio.CopyPacket(destination, source)
 	}'''),
             ('	var udpTimeout time.Duration',
-             '''	var drainMAX bool
+             '''	var drainMAX, drainSS bool
 	// The direct outbound has just opened a per-association socket. Do
 	// this before either copy goroutine starts, after the normal handshake.
 	if !metadata.UDPConnect && !destinationAddress.IsValid() && !metadata.RouteOriginalDestination.IsValid() &&
@@ -335,9 +388,8 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {'
 		if uot.IsMAXReply(ctx, conn, metadata.Destination) {
 			drainMAX = m.reserveMAXReplyBurst(this, remotePacketConn)
 		} else if isLocalSSReply(conn, &metadata) {
-			// Plain UDP needs socket headroom only. Keep its original
-			// packet reader, SS writer, timeout, counters and close path.
-			m.reserveMAXReplyBurst(this, remotePacketConn)
+			// Confirm this exact raw socket before selecting the bounded reader.
+			drainSS = m.reserveMAXReplyBurst(this, remotePacketConn)
 		}
 	}
 	var udpTimeout time.Duration'''),
@@ -405,14 +457,16 @@ func (m *ConnectionManager) reserveMAXReplyBurst(dialer N.Dialer, remote net.Pac
 		return false
 	}
 	udp, owner := maxReplySocket(remote)
-	if udp == nil || owner != m {
+	if udp == nil || owner.manager != m {
 		return false
 	}
-	reserveMAXSocketBurst(udp)
+	if grant := reserveMAXSocketBurst(udp); grant > 0 {
+		owner.replyGrant = grant
+	}
 	return true
 }
 
-func reserveMAXSocketBurst(udp *net.UDPConn) {
+func reserveMAXSocketBurst(udp *net.UDPConn) (grant int) {
 	raw, err := udp.SyscallConn()
 	if err != nil {
 		return
@@ -435,13 +489,56 @@ func reserveMAXSocketBurst(udp *net.UDPConn) {
 		return
 	}
 	defer syscall.Close(probe)
+	// Even below the existing ceiling, preserve a nondefault size.
+	if initial, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF); err != nil || initial != current {
+		return
+	}
 	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, localReplyReadRequest) != nil {
 		return
 	}
 	achieved, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
 	if size := maxReadRequest(current, achieved/2); err == nil && size > 0 {
-		_ = udp.SetReadBuffer(size)
+		if udp.SetReadBuffer(size) == nil {
+			_ = raw.Control(func(fd uintptr) {
+				if got, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && got == 2*size && got > current {
+					grant = got
+				}
+			})
+		}
 	}
+	return
+}
+
+// Linux accounts SO_RCVBUF at twice the request. Probe in the same
+// namespace before raising an owned socket. Never retry or shrink it.
+const localReplyPressureRequest = 4 << 20
+
+func growMAXSocketBurst(udp *net.UDPConn, grant int) {
+	if grant <= 0 || grant > 2*localReplyReadRequest {
+		return
+	}
+	probe, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(probe)
+	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, localReplyPressureRequest) != nil {
+		return
+	}
+	achieved, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil || achieved <= grant || achieved > 2*localReplyPressureRequest {
+		return
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		current, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err == nil && current == grant {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, achieved/2)
+		}
+	})
 }
 
 // Keep one ordered writer and this flow's original 256 KiB allowance.
@@ -469,6 +566,7 @@ type maxReplyDrain struct {
 	ready   chan maxReplyPacket
 	options N.ReadWaitOptions
 	err     error // published by close(ready)
+	pressure func() // only the reader accesses this after startup
 
 	mu     sync.Mutex
 	queued int64
@@ -492,6 +590,17 @@ func (q *maxReplyDrain) reserve(charge int64) error {
 		}
 		q.mu.Lock()
 		next := q.queued + charge
+		if q.pressure != nil && next > maxReplyPrivate {
+			// The next datagram cannot fit in this flow's private storage.
+			// Do not hold queue credits or the mutex across socket syscalls.
+			grow := q.pressure
+			q.pressure = nil
+			q.mu.Unlock()
+			if q.ctx.Err() == nil {
+				grow()
+			}
+			continue
+		}
 		extra := min(charge, next-maxReplyPrivate)
 		if next <= maxReplyLimit && (extra <= 0 || maxReplyBurst.TryAcquire(extra)) {
 			q.queued = next
@@ -532,7 +641,7 @@ func (q *maxReplyDrain) release(charge int64) {
 // The eligibility check and reader must agree on the exact UDP owner.
 // IPOnly and trackedPacketConn both mark this reader replaceable. Neither
 // socket writes nor close/deadline ownership move to the raw reader.
-func maxReplySocket(input any) (*net.UDPConn, *ConnectionManager) {
+func maxReplySocket(input any) (*net.UDPConn, *trackedPacketConn) {
 	ip, ok := input.(*iponly.PacketConn)
 	if !ok || ip == nil || !ip.ReaderReplaceable() {
 		return nil, nil
@@ -549,7 +658,7 @@ func maxReplySocket(input any) (*net.UDPConn, *ConnectionManager) {
 	if !ok || udp == nil || udp.RemoteAddr() != nil {
 		return nil, nil
 	}
-	return udp, tracked.manager
+	return udp, tracked
 }
 
 type maxReplyRead func([]byte, []byte) (int, int, int, netip.AddrPort, error)
@@ -729,16 +838,21 @@ func (q *maxReplyDrain) discard() {
 }
 
 // This runs in the original download goroutine. Keep the existing copy,
-// success counters, timeout wrapper and one-record-at-a-time stream writer.
+// success counters, timeout wrapper and ordered stream or SS datagram writer.
 // Neither packet connection is replaced for the upload or final close.
 func copyMAXReplies(parent context.Context, input, output N.PacketConn) (int64, error) {
 	ctx, cancel := context.WithCancel(parent)
 	q := newMAXReplyDrain(ctx)
+	if udp, owner := maxReplySocket(input); udp != nil && owner.replyGrant > 0 {
+		grant := owner.replyGrant
+		q.pressure = func() { growMAXSocketBurst(udp, grant) }
+	}
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(interrupted)
 		// Cancellation must interrupt an in-progress stream write as well
-		// as a blocked UDP read. These are owned per-session endpoints.
+		// as a blocked UDP read. A raw SS reply uses its flow signal above.
+		// Neither deadline is applied to the shared listener socket.
 		_ = input.SetReadDeadline(time.Now())
 		_ = output.SetWriteDeadline(time.Now())
 	})
@@ -758,7 +872,8 @@ func copyMAXReplies(parent context.Context, input, output N.PacketConn) (int64, 
 	return n, err
 }
 
-type trackedPacketConn struct {'''),
+type trackedPacketConn struct {
+	replyGrant int // actual initial increase, recorded before either copy starts'''),
         ),
     },
 }

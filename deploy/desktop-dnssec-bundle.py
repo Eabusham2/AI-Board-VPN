@@ -167,9 +167,11 @@ def require_actual_verdicts(output):
 
 def test_actual_package(destination,env=None):
     captured={**(env or os.environ),'ROUTERVPN_DNSSEC_BUNDLE':str(Path(destination).resolve())}
-    result=subprocess.run(['go','test','-p=1','-race','-json','./cmd/client','-run','^TestBundledDNSSEC(ActualPackage|SourcePinsAndMandatoryReceipt)$','-count=1','-timeout=60s'],cwd=ROOT,env=captured,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=300)
-    if result.returncode or len(result.stdout)>1<<20:
-        raise ValueError('Actual DNSSEC package gate failed: '+result.stdout[-16384:])
+    # Go writes module download notices to stderr, even in JSON mode.
+    # Only stdout is the test event stream. Keep both in the size bound.
+    result=subprocess.run(['go','test','-p=1','-race','-json','./cmd/client','-run','^TestBundledDNSSEC(ActualPackage|SourcePinsAndMandatoryReceipt)$','-count=1','-timeout=60s'],cwd=ROOT,env=captured,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=300)
+    if result.returncode or len(result.stdout)+len(result.stderr)>1<<20:
+        raise ValueError('Actual DNSSEC package gate failed: '+(result.stdout+result.stderr)[-16384:])
     require_actual_verdicts(result.stdout)
     print('Actual pinned DNSSEC Go package verification and missing-receipt refusal passed',flush=True)
 

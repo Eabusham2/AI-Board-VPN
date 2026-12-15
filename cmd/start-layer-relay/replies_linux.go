@@ -14,6 +14,7 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 	"router-vpn/internal/directaes"
+	"router-vpn/internal/startwhitening"
 )
 
 // Flow control on a multiplexed stream cannot see data waiting in the two
@@ -254,4 +255,102 @@ func widenBusyReply(conn *net.UDPConn) {
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
 		}
 	})
+}
+
+// The local SS service can deliver multiple replies in one scheduler turn.
+// Only the connected server-side socket receives these packets. The shared
+// listener's deadlines and send buffer belong to all peers and must not change.
+func configureLocalReplies(c *net.UDPConn, direct *directServer) bool {
+	if direct == nil || len(direct.udp) == 0 {
+		return false
+	}
+	target, ok := c.RemoteAddr().(*net.UDPAddr)
+	if !ok || target.IP.To4() == nil || !target.IP.IsLoopback() {
+		return false
+	}
+	raw, err := c.SyscallConn()
+	if err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			// ConfigureUDPSocket just requested 256 KiB on this new FD.
+			size, e := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+			if e == nil && size == 2*startwhitening.UDPSocketBufferBytes {
+				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
+			}
+		})
+	}
+	return true
+}
+
+// Limit the extra receive storage to four MiB across the process. Other
+// peers keep the normal single-packet loop. No read waits for a batch to fill.
+var whiteningBatches = make(chan struct{}, 8)
+
+func localWhiteningReplies(c, ln *net.UDPConn, peer *net.UDPAddr, key [32]byte) bool {
+	select {
+	case whiteningBatches <- struct{}{}:
+		defer func() { <-whiteningBatches }()
+	default:
+		return false
+	}
+	var msgs [directaes.MaxReplyBatch]ipv4.Message
+	var bodies [directaes.MaxReplyBatch][]byte
+	mem := make([]byte, 65535*len(msgs))
+	defer clear(mem)
+	for i := range msgs {
+		bodies[i] = mem[i*65535 : (i+1)*65535 : (i+1)*65535]
+		msgs[i].Buffers = bodies[i : i+1 : i+1]
+	}
+	read := ipv4.NewPacketConn(c).ReadBatch
+	send := replySender(peer, nil, ipv4.NewPacketConn(ln).WriteBatch)
+	widened := false
+	for {
+		if err := c.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			return true
+		}
+		for i := range msgs {
+			msgs[i].N = -1
+			msgs[i].Flags = 0
+			msgs[i].Addr = nil
+			bodies[i] = bodies[i][:cap(bodies[i])]
+		}
+		n, err := read(msgs[:], 0)
+		if n <= 0 {
+			return err != nil && !unavailable(err) && !errors.Is(err, syscall.EAGAIN)
+		}
+		if n > len(msgs) {
+			return true
+		}
+		if n == len(msgs) && !widened {
+			widenBusyReply(c)
+			widened = true
+		}
+		vector := peer.IP.To4() != nil
+		for i := range msgs[:n] {
+			m := &msgs[i]
+			if m.N < 0 || m.N > cap(bodies[i]) || m.Flags&syscall.MSG_TRUNC != 0 {
+				return true
+			}
+			bodies[i] = bodies[i][:m.N]
+			vector = vector && m.N != 0
+			startwhitening.Whiten(bodies[i], bodies[i], key, 0)
+		}
+		sent := 0
+		if vector {
+			var writeErr error
+			sent, writeErr = send(context.Background(), bodies[:n])
+			if writeErr != nil && !errors.Is(writeErr, syscall.EINVAL) {
+				return true
+			}
+		}
+		// Retry only the unsent suffix. A zero-length datagram remains a
+		// datagram, and the whitening offset always starts at zero.
+		for _, b := range bodies[sent:n] {
+			if wrote, e := ln.WriteToUDP(b, peer); e != nil || wrote != len(b) {
+				return true
+			}
+		}
+		if err != nil {
+			return !unavailable(err) && !errors.Is(err, syscall.EAGAIN)
+		}
+	}
 }
