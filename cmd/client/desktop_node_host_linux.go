@@ -214,7 +214,7 @@ func prepareDesktopLinuxNodeHostWith(operation context.Context, a *app, profile 
 		}
 		return answers, call.Err()
 	}
-	original, endpoint, err := compileDesktopNode(compile, profile, mode, files, start, capturedLookup)
+	original, endpoint, err := compileDesktopNode(compile, standaloneNodeProfile(profile), mode, files, start, capturedLookup)
 	if err != nil {
 		return nil, err
 	}

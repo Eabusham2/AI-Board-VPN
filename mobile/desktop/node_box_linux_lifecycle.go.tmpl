@@ -161,13 +161,35 @@ func (s *Box) RouterVPNDesktopLinuxNodeActivatePhysical(ctx context.Context, pol
 	if err != nil {
 		return nil, err
 	}
-	if err = owner.ProveSelectedDNS(ctx); err != nil {
+	current := func() error {
+		if ctx.Err() != nil || owner == nil || owner.instance != s || owner.network != network ||
+			owner.policy != policy || policy.Validate() != nil {
+			return errors.Join(ctx.Err(), errors.New("Linux Router node selected-DNS proof lost its original native owner"))
+		}
+		if err := network.CheckLinuxPhysicalAdmission(policy); err != nil {
+			return err
+		}
+		return owner.CurrentContext(ctx)
+	}
+	if err = current(); err == nil {
+		// Linux activation precedes the command's readiness proof. The remote
+		// PQ peer may still be adopting its PSK during the first exchange.
+		// Retry only a classified transport failure on the same live TUN,
+		// resolver and startup deadline. Both exchanges remain uncached.
+		mode := policy.Metadata().Mode
+		err = owner.ProveSelectedDNS(ctx)
+		if err == ErrRouterVPNStrategyDNSRetryable && (mobilemultihop.IsPQMode(mode) || mobilemultihop.MAXMode(mode)) {
+			if err = current(); err == nil {
+				err = owner.ProveSelectedDNS(ctx)
+			}
+		}
+		if err == nil {
+			err = current()
+		}
+	}
+	if err != nil {
 		owner.Cancel()
 		return nil, err
-	}
-	if err = network.CheckLinuxPhysicalAdmission(policy); err != nil || ctx.Err() != nil || !owner.Current() {
-		owner.Cancel()
-		return nil, errors.Join(err, ctx.Err(), errors.New("Linux Router node selected-DNS proof lost its original native owner"))
 	}
 	return owner, nil
 }

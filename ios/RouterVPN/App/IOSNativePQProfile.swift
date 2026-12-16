@@ -290,8 +290,9 @@ enum IOSMAXSourceSelection {
             guard top.isEmpty || nested.isEmpty || top == nested else { throw issue() }
             let proof = top.isEmpty ? nested : top
             selected["node_proof_id"] = proof
-            let layer = try engine == "libbox" && selected["start_layer"] as? String == "direct-aes-256-gcm"
-                ? "direct-aes-256-gcm" : IOSMultihopStartLayer.selected(selected)
+            let layer = try engine == "libbox"
+                ? IOSStartLayer.selectedMode(profile: IOSStartLayer.standaloneProfile(selected, nodeID: proof))
+                : IOSMultihopStartLayer.selected(selected)
             return Source(slot: slot, bundle: bytes, selectedID: id,
                 input: try IOSNativeMAXProfile.input(mode: mode, encoded: assets, nodeID: proof,
                     profile: selected, startLayer: layer))

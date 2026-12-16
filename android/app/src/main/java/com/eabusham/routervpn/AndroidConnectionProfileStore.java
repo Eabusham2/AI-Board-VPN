@@ -141,6 +141,7 @@ final class AndroidConnectionProfileStore {
             NodeUpdate original=updates.get(nodeId);
             if(original!=null){
                 JSONObject captured=new JSONObject(AndroidTorProfile.strictText(original.updated));JSONObject selected=selectedProfile(captured);
+                if (!multi) AndroidStartLayer.selectStandalone(captured);
                 selected.remove("custom_transports");selected.remove("custom_layers");
                 if(!transports.isEmpty()){selected.put("custom_transports",new JSONArray(transports));AndroidCustomPresetCommit.compile(captured);}
                 else if(!layers.isEmpty())selected.put("custom_layers",new JSONArray(layers));
@@ -267,7 +268,7 @@ final class AndroidConnectionProfileStore {
         SharedPreferences p=prefs();String kind=p.getString(SELECTED_KIND,"router-vpn"),nodeId=p.getString(SELECTED_ID,nodes.activeId());if(nodeId==null||nodeId.isEmpty())throw new IllegalStateException("Select a Router or Custom node first.");
         if(p.getBoolean(MULTI_ON,false)&&!p.getString(MULTI_NODES,"").isEmpty())return snapshotOrdered(name,id);
         boolean external="external".equals(kind);AndroidStandardExitStore.Entry custom=external?AndroidStandardExitStore.copy(exits.get(nodeId)):null;
-        NodePolicy policy=external?null:routerPolicy(nodeId);
+        NodePolicy policy=external?null:routerPolicy(nodeId, !p.getBoolean(MULTI_ON,false));
         if(!external&&!"router-vpn".equals(kind))throw new IllegalStateException("Selected node kind is unsupported.");
         String mode=external?"external":normalizeMode(p.getString(MODE_KEY,"smart-auto"));List<String>layers=external?new ArrayList<>():customLayers(mode);boolean multi=p.getBoolean(MULTI_ON,false);String entry=p.getString(MULTI_ENTRY,""),exit=p.getString(MULTI_EXIT,"");String multiMode=external?custom.protocol:multi?normalizeMultiMode(p.getString(MULTI_MODE,"shadowsocks")):"shadowsocks";
         String execution=normalizeExecution(p.getString("multihop_execution","local")),entryKind=multi?normalizeEntryKind(p.getString(MULTI_ENTRY_KIND,"router-vpn")):"router-vpn";
@@ -654,8 +655,14 @@ final class AndroidConnectionProfileStore {
     }
 
     private NodePolicy routerPolicy(String id)throws Exception{
+        return routerPolicy(id, false);
+    }
+
+    private NodePolicy routerPolicy(String id, boolean standalone)throws Exception{
         if(findNode(id)==null)throw new IllegalStateException("The saved Router node is no longer linked.");
-        JSONObject profile=selectedProfile(readBundle(nodes.file(id))),policy=new JSONObject();
+        JSONObject bundle=readBundle(nodes.file(id));
+        if (standalone) AndroidStartLayer.selectStandalone(bundle);
+        JSONObject profile=selectedProfile(bundle),policy=new JSONObject();
         if(profile==null)throw new IllegalStateException("The Router node has no selected profile.");
         AndroidNativeProfilePolicy.validateHomeDNS(profile);
         for(String key:POLICY_KEYS)if(profile.has(key))policy.put(key,profile.get(key));

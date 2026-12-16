@@ -116,6 +116,7 @@ func validateDesktopOwnedNodeSourceProfile(profile common.RouterProfile, endpoin
 	if json.Unmarshal([]byte(source), &envelope) != nil || envelope.ProfileJSON == "" || json.Unmarshal([]byte(envelope.ProfileJSON), &captured) != nil {
 		return bad
 	}
+	profile = standaloneNodeProfile(profile)
 	profile.Endpoint = endpoint
 	if profile.NodeKind == "" {
 		profile.NodeKind = "router-vpn"

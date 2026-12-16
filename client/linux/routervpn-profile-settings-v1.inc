@@ -739,8 +739,10 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     gtk_box_pack_start(GTK_BOX(box), fallback, FALSE, FALSE, 0);
 
     GtkWidget *start_layer = profile_settings_combo_v7(start_layer_labels, start_layer_ids, G_N_ELEMENTS(start_layer_ids), obj_string(settings, "start_layer"));
+    if (json_object_has_member(settings, "paired_direct_aes") && json_object_get_boolean_member(settings, "paired_direct_aes"))
+        gtk_combo_box_text_remove(GTK_COMBO_BOX_TEXT(start_layer), 2);
     profile_settings_grid_row_v7(grid, 3, "Start Layer", start_layer);
-    GtkWidget *start_layer_note = gtk_label_new("Direct AES adds AES-256-GCM between this app and a compatible board. Modes already using AES-256-GCM keep that encryption. Choose Shadowsocks for the original wrapper. XOR adds obfuscation only.");
+    GtkWidget *start_layer_note = gtk_label_new("Direct AES uses the paired board and reuses existing AES protection when available. The XOR option adds Shadowsocks obfuscation.");
     gtk_label_set_xalign(GTK_LABEL(start_layer_note), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(start_layer_note), TRUE);
     gtk_box_pack_start(GTK_BOX(box), start_layer_note, FALSE, FALSE, 0);

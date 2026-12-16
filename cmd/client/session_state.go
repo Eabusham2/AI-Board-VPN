@@ -65,6 +65,7 @@ type connectionSession struct {
 
 type observedConnection struct {
 	dnsEpoch    uint64
+	connecting  bool
 	Connected   bool
 	Mode        string
 	LogicalMode string
@@ -161,8 +162,9 @@ func (t *sessionTracker) captureContext(ctx context.Context) (observedConnection
 	}
 	p, _ := t.a.profileByIDLocked(profileID)
 	return observedConnection{
-		dnsEpoch:  t.dnsProofEpoch.Load(),
-		Connected: s.Connected, Mode: s.Mode, LogicalMode: s.LogicalMode,
+		dnsEpoch:   t.dnsProofEpoch.Load(),
+		connecting: t.a.connectionContext != nil,
+		Connected:  s.Connected, Mode: s.Mode, LogicalMode: s.LogicalMode,
 		RuntimeMode: s.RuntimeMode, Base: s.Base, RouterID: s.RouterID,
 		Phase: s.Phase, LastError: s.LastError, Profile: cloneRouterProfile(p),
 	}, ctx.Err()
@@ -351,7 +353,11 @@ func (t *sessionTracker) observe(s observedConnection) {
 		t.session.PathProof = "pending"
 	}
 
-	if s.Connected && phase == "connected" && t.session.PathProof == "passed" && t.session.DNSProof.Status != "passed" && !t.dnsProofRunning && (t.dnsProofLastAttempt.IsZero() || time.Since(t.dnsProofLastAttempt) >= 30*time.Second) {
+	// A connection transaction still owns operationMu and can replace the
+	// logical base after the child's mandatory startup proofs. Its provisional
+	// observation cannot be adopted by a background DNS worker. Start on the
+	// first settled observation and keep all live binding checks below.
+	if !s.connecting && s.Connected && phase == "connected" && t.session.PathProof == "passed" && t.session.DNSProof.Status != "passed" && !t.dnsProofRunning && (t.dnsProofLastAttempt.IsZero() || time.Since(t.dnsProofLastAttempt) >= 30*time.Second) {
 		t.startDNSProofLocked(t.session.ID, s, runtimeID, proveSelectedDNSContext)
 	}
 

@@ -21,7 +21,9 @@ The estimate ranges are catalog guidance, not measured promises. **Readiness and
 
 For a paired board, choose **Direct AES-256-GCM** in Start Layer to protect the
 connection without adding a Shadowsocks proxy. Both the app and the board must
-support it. Older saved profiles keep their original settings.
+support it. On standalone paired connections, the old plain AES setting
+now selects Direct AES too. Saved settings used by external profiles and
+multihop routes keep their original transport requirements.
 
 * **Off** leaves the selected transport's encryption in place.
 * **Direct AES-256-GCM** uses mutually authenticated TLS for streams. For UDP,
@@ -29,8 +31,8 @@ support it. Older saved profiles keep their original settings.
   SRTP AES-256-GCM. The receiver verifies the packet before delivery and
   rejects replays. WireGuard and AmneziaWG keep their own encryption.
   Compare performance with the same mode and route with the layer off.
-* **Shadowsocks AES-256-GCM** and **Shadowsocks AES + XOR** retain the original
-  Shadowsocks 2022 transport. XOR adds obfuscation only.
+* **Shadowsocks AES + XOR** keeps the Shadowsocks 2022 wrapper because
+  whitening is part of that protocol. XOR adds obfuscation only.
 
 Direct AES reuses an existing authenticated AES-256-GCM path, including
 standalone Shadowsocks and the required Shadowsocks middle in complete MAX.

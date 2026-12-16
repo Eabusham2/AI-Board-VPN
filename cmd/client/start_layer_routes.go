@@ -23,6 +23,22 @@ func registerStartLayerRoutes(h *http.ServeMux, a *app) {
 	h.HandleFunc("/api/start-layer/capabilities", a.startLayerCapabilities)
 }
 
+// Select the paired protocol on a standalone launch copy. A saved node can
+// also appear as a hop, whose captured SS2022 policy must remain unchanged.
+func usePairedDirectAES(p common.RouterProfile) bool {
+	return (p.NodeKind == "" || p.NodeKind == "router-vpn") && p.External == nil &&
+		!p.MultihopEnabled && len(p.MultihopNodes) == 0
+}
+
+func standaloneNodeProfile(p common.RouterProfile) common.RouterProfile {
+	if usePairedDirectAES(p) {
+		if layer, err := common.NormalizeStartLayerMode(p.StartLayer); err == nil && layer == common.StartLayerAES256GCM {
+			p.StartLayer = common.StartLayerDirectAES256GCM
+		}
+	}
+	return p
+}
+
 func startLayerProfileState(profile common.RouterProfile, found bool, missingReason string) (string, bool, string) {
 	if !found {
 		return common.StartLayerOff, false, missingReason
@@ -44,7 +60,7 @@ func startLayerProfileState(profile common.RouterProfile, found bool, missingRea
 	if kind != "router-vpn" {
 		return common.StartLayerOff, false, "The selected node has no owned Start Layer profile."
 	}
-	normalized, err := common.NormalizeStartLayerMode(profile.StartLayer)
+	normalized, err := common.NormalizeStartLayerMode(standaloneNodeProfile(profile).StartLayer)
 	if err != nil {
 		return common.StartLayerOff, false, "AI-Board-VPN node has an invalid Start Layer preference: " + err.Error()
 	}
@@ -187,7 +203,9 @@ func (a *app) startLayerCapabilities(w http.ResponseWriter, r *http.Request) {
 			Description: "The authenticated AES-256-GCM layer remains the security boundary; XOR only whitens the already-encrypted byte stream and is never counted as encryption.",
 		},
 	}
-	if selectedNodeSupported && selected.NodeKind != "external" {
+	if selectedNodeSupported && usePairedDirectAES(selected) {
+		// Keep the old plain AES identifier as an input alias only.
+		modes = append(modes[:1], modes[2:]...)
 		modes = append(modes, startLayerModeCapability{
 			ID: common.StartLayerDirectAES256GCM, Name: "Direct AES-256-GCM",
 			Transport:               common.DirectAESOutbound,

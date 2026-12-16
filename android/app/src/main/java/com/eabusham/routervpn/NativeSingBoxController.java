@@ -62,7 +62,12 @@ final class NativeSingBoxController {
     NativeSingBoxController(Context context) { this.context = context.getApplicationContext(); }
 
     List<ModeInfo> listDirectLibboxModes(File privateBundle) throws Exception {
+        return listDirectLibboxModes(privateBundle, true);
+    }
+
+    List<ModeInfo> listDirectLibboxModes(File privateBundle, boolean standalone) throws Exception {
         JSONObject root = loadBundle(privateBundle);
+        if (standalone) AndroidStartLayer.selectStandalone(root);
         JSONObject profiles = root.optJSONObject("profiles");
         JSONArray modes = root.optJSONArray("modes");
         List<ModeInfo> result = new ArrayList<>();
@@ -132,7 +137,8 @@ final class NativeSingBoxController {
         if (profile == null) throw new IllegalStateException("The selected mode has no generated profile.");
         String capturedBundle = root.toString();
         AndroidMAXProfilePreparation.Source maxSource = AndroidNativeMAXProfile.isMode(modeId)
-                ? new AndroidMAXProfilePreparation.Source(privateBundle, root, modeId) : null;
+                ? new AndroidMAXProfilePreparation.Source(privateBundle, root, modeId, true) : null;
+        AndroidStartLayer.selectStandalone(root);
         AndroidMAXProfilePreparation maxPreparation = maxSource == null ? null : AndroidMAXProfilePreparation.begin(context, maxSource);
         boolean maxStaged = false;
         try {

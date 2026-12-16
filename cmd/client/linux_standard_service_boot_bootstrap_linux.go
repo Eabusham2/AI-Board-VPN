@@ -334,7 +334,7 @@ func (s *linuxStandardService) bootBootstrapRequest(ctx context.Context, peer *l
 			}()
 			// Compile validation uses a never-executed reserved literal, so malformed
 			// private sources cannot trigger even the narrowly owned resolver query.
-			if _, _, e = compileDesktopNode(work, profile, q.Mode, files, start, func(context.Context, string) ([]netip.Addr, error) {
+			if _, _, e = compileDesktopNode(work, standaloneNodeProfile(profile), q.Mode, files, start, func(context.Context, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("192.0.2.254")}, nil
 			}); e != nil {
 				return nil, e

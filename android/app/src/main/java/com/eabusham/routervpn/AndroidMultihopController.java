@@ -197,7 +197,7 @@ final class AndroidMultihopController {
                 continue;
             }
         }
-        for (NativeSingBoxController.ModeInfo mode : singBox.listDirectLibboxModes(exitBundle)) {
+        for (NativeSingBoxController.ModeInfo mode : singBox.listDirectLibboxModes(exitBundle, false)) {
             if ("shadowsocks".equals(mode.id) || "hysteria2".equals(mode.id) || NativeSingBoxController.nativeNaiveFamily(mode.id) || NativeSingBoxController.nativePQFamily(mode.id) || AndroidNativeMAXProfile.isMode(mode.id)) result.add(mode);
         }
         for (String mode : new String[]{"ss-v2ray", "split", "max"}) {

@@ -321,7 +321,7 @@ func prepareDesktopNodeLaunch(a *app, p common.RouterProfile, mode string) (*des
 	}()
 	ctx, cancel := context.WithTimeout(a.connectionOperationContextOrBackground(), 10*time.Second)
 	defer cancel()
-	compiled, endpoint, err := compileDesktopNode(ctx, p, mode, files, start, func(ctx context.Context, host string) ([]netip.Addr, error) {
+	compiled, endpoint, err := compileDesktopNode(ctx, standaloneNodeProfile(p), mode, files, start, func(ctx context.Context, host string) ([]netip.Addr, error) {
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	})
 	if err != nil {

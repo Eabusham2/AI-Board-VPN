@@ -58,11 +58,19 @@ final class AndroidProfileSettingsDialog {
             AppRoutingControls apps=new AppRoutingControls(activity,body,profile);
             TextView filterNote=label(activity,"These requirements are off by default. AUTO and SMART only try modes that meet your requirements."); body.addView(filterNote);
 
-            String[] startLayerValues={AndroidStartLayer.OFF,AndroidStartLayer.AES,AndroidStartLayer.AES_XOR,AndroidStartLayer.DIRECT_AES};
-            Spinner startLayer=spinner(activity,new String[]{"Off — default","Shadowsocks 2022 AES-256-GCM","Shadowsocks 2022 AES-256-GCM + XOR whitening","Direct AES-256-GCM"},
-                    index(startLayerValues,profile.optString("start_layer",AndroidStartLayer.OFF)));
+            boolean multihop = activity.getSharedPreferences("router-vpn-unified", Activity.MODE_PRIVATE).getBoolean("multihop_on", false);
+            boolean direct = !multihop && AndroidStartLayer.directAvailable(bundle);
+            String savedLayer = direct ? AndroidStartLayer.standaloneMode(bundle) : AndroidStartLayer.selectedMode(bundle);
+            if (!direct && AndroidStartLayer.DIRECT_AES.equals(savedLayer)) {
+                throw new IllegalStateException("Turn off Multihop before editing a Direct AES profile.");
+            }
+            String[] startLayerValues={AndroidStartLayer.OFF,direct ? AndroidStartLayer.DIRECT_AES : AndroidStartLayer.AES,AndroidStartLayer.AES_XOR};
+            Spinner startLayer=spinner(activity,new String[]{"Off — default",direct ? "Direct AES-256-GCM" : "Shadowsocks 2022 AES-256-GCM","Shadowsocks 2022 AES-256-GCM + XOR whitening"},
+                    index(startLayerValues,savedLayer));
             body.addView(label(activity,"Start encryption / obfuscation layer")); body.addView(startLayer);
-            body.addView(label(activity,"Direct AES requires one paired Router with Multihop off. It protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening is available with the Shadowsocks option."));
+            body.addView(label(activity,direct
+                    ? "Direct AES protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening uses Shadowsocks."
+                    : "Direct AES requires one paired Router with Multihop off. Existing hop encryption uses Shadowsocks."));
 
             Spinner mtu=spinner(activity,new String[]{"Auto measured — default","Fixed / manual","Runtime default"},index(new String[]{"auto","manual","default"},profile.optString("mtu_policy","auto"))); body.addView(label(activity,"MTU policy")); body.addView(mtu);
             EditText manual=new EditText(activity); manual.setHint("Fixed MTU 576–9000"); manual.setInputType(InputType.TYPE_CLASS_NUMBER); int m=profile.optInt("manual_mtu",0); if(m>0)manual.setText(String.valueOf(m)); body.addView(manual);

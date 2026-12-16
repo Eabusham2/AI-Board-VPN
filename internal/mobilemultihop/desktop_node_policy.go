@@ -7,6 +7,7 @@ import (
 	"path"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"router-vpn/internal/mobilemtu"
@@ -69,6 +70,24 @@ type DesktopNodePolicy struct {
 	metadata DesktopNodeMetadata
 	inputs   desktopNodePolicyInputs
 	seal     string
+	checked  *desktopNodeCheckedSource
+}
+
+// Only the constructor can bind this comparison to a particular policy and
+// original node. Large strings (including the PQ assets) are immutable in Go.
+// Never alias the mutable roots, decoded profile or enrolled peer in the
+// comparison. The small capture is encoded once so each reader receives fresh
+// nested slices and DNS pointers, including explicit false and zero values.
+type desktopNodeCheckedSource struct {
+	owner       *DesktopNodePolicy
+	original    *NodeProfile
+	node        NodeProfile
+	metadata    DesktopNodeMetadata
+	inputs      desktopNodePolicyInputs
+	config      string
+	seal        string
+	profileHash string
+	capture     string
 }
 
 type desktopNodePolicyInputs struct {
@@ -100,7 +119,30 @@ func NewDesktopNodePolicyWithMTU(original *NodeProfile, sessionID, targetOS stri
 // exact source revision stays distinct from prior live TUN restoration.
 func NewDesktopNodePolicyWithDevicePreference(original *NodeProfile, sessionID, targetOS string, restoredMTU int, revision string, fixed int) (*DesktopNodePolicy, error) {
 	policy, err := deriveDesktopNodePolicy(original, desktopNodePolicyInputs{sessionID: sessionID, targetOS: targetOS, restoredMTU: restoredMTU, deviceRevision: revision, deviceFixed: fixed})
-	if err != nil || policy.Validate() != nil {
+	if err != nil {
+		return nil, desktopNodePolicyError
+	}
+	// Independently rebuild the entire graph before publishing a source.
+	// Neither a caller-provided digest nor a previous connection is reused.
+	capture, err := policy.rebuildCapture()
+	if err != nil {
+		return nil, desktopNodePolicyError
+	}
+	raw, err := json.Marshal(capture)
+	if err != nil {
+		return nil, desktopNodePolicyError
+	}
+	checked := &desktopNodeCheckedSource{owner: policy, original: original, node: *original,
+		metadata: policy.metadata, inputs: policy.inputs, config: policy.config, seal: policy.seal,
+		profileHash: desktopExternalObjectDigest(original.profile), capture: string(raw)}
+	checked.metadata.Roots = slices.Clone(policy.metadata.Roots)
+	checked.node.profile = predecessorCopy(original.profile)
+	if original.enrolledPeer != nil {
+		peer := *original.enrolledPeer
+		checked.node.enrolledPeer = &peer
+	}
+	policy.checked = checked
+	if result, err := policy.validatedCapture(); err != nil || !reflect.DeepEqual(result, capture) {
 		return nil, desktopNodePolicyError
 	}
 	return policy, nil
@@ -479,11 +521,32 @@ func (p *DesktopNodePolicy) currentSeal() string {
 }
 
 func (p *DesktopNodePolicy) Validate() error {
-	_, err := p.validatedCapture()
-	return err
+	if p == nil || p.checked == nil || p.original == nil {
+		return desktopNodePolicyError
+	}
+	c := p.checked
+	if c.owner != p || c.original != p.original || c.inputs != p.inputs || c.config != p.config ||
+		c.seal != p.seal || !reflect.DeepEqual(c.metadata, p.metadata) ||
+		c.profileHash == "" || c.profileHash != desktopExternalObjectDigest(p.original.profile) {
+		return desktopNodePolicyError
+	}
+	// Include the enrolled peer, resolved address and decoded field types.
+	// A matching JSON hash alone cannot distinguish all Go value types.
+	if !reflect.DeepEqual(c.node, *p.original) {
+		return desktopNodePolicyError
+	}
+	return nil
 }
 
 func (p *DesktopNodePolicy) validatedCapture() (NodeDesktopCapture, error) {
+	var capture NodeDesktopCapture
+	if p.Validate() != nil || json.Unmarshal([]byte(p.checked.capture), &capture) != nil {
+		return NodeDesktopCapture{}, desktopNodePolicyError
+	}
+	return capture, nil
+}
+
+func (p *DesktopNodePolicy) rebuildCapture() (NodeDesktopCapture, error) {
 	var capture NodeDesktopCapture
 	if p == nil || p.original == nil || p.seal == "" || p.currentSeal() != p.seal || p.metadata.Schema != 1 ||
 		p.metadata.ConfigSHA256 != externalDigest([]byte(p.config)) {
@@ -503,9 +566,9 @@ func (p *DesktopNodePolicy) validatedCapture() (NodeDesktopCapture, error) {
 // ReadValidated returns one coherent read of the complete original and desktop
 // adaptation after the same full validation as Validate. It avoids repeating
 // predecessor/graph derivation for each field in a synchronous preparation.
-// Nothing is cached: every call rechecks the retained source and constructor
-// inputs. Returned slices and nested capture data are fresh, and these values
-// grant no native authority or permission to skip a later operation's checks.
+// Every call rechecks the retained source and constructor inputs against the
+// exact independent rebuild. No process, network, DNS, TUN, protection or
+// readiness observation is retained here.
 func (p *DesktopNodePolicy) ReadValidated() (string, DesktopNodeMetadata, NodeDesktopCapture, error) {
 	capture, err := p.validatedCapture()
 	if err != nil {

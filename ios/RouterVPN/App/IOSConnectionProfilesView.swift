@@ -262,7 +262,12 @@ private enum IOSConnectionProfileStore {
         if completeExternal && selected.external?.matchesStartLayer(selected.startLayer) != true { throw issue("The selected external Start Layer no longer matches its private node settings.") }
         let prefs: IOSConnectionSafePreferences?
         if selected.normalizedNodeKind == "router-vpn" || completeExternal {
-            prefs = try capturePreferences(selected)
+            var snapshot = selected
+            if selected.normalizedNodeKind == "router-vpn", let bundle = model.bundle {
+                snapshot.startLayer = try IOSStartLayer.standaloneMode(selected.startLayer ?? "off",
+                    directAvailable: IOSStartLayer.directAvailable(selected, nodeID: bundle.nodeProofID))
+            }
+            prefs = try capturePreferences(snapshot)
         } else {
             prefs = nil
         }
@@ -445,6 +450,8 @@ private enum IOSConnectionProfileStore {
         let effectiveMode = try normalizeMode(saved.mode)
         let preparedPreset = try preparedCustomPresetData(mode: effectiveMode, layers: saved.customLayers, transports: saved.customTransports)
         var profile = applying(prefs, to: bundle.routerProfiles[index])
+        profile.startLayer = try IOSStartLayer.standaloneMode(prefs.startLayer,
+            directAvailable: IOSStartLayer.directAvailable(profile, nodeID: profile.nodeProofID ?? bundle.nodeProofID))
         profile.customTransports = saved.customTransports
         profile.customLayers = saved.customTransports == nil && !saved.customLayers.isEmpty ? saved.customLayers : nil
         bundle.routerProfiles[index] = profile

@@ -38,6 +38,7 @@ type profileSettingsRequest struct {
 }
 
 type profileSettingsResponse struct {
+	PairedDirectAES              bool                 `json:"paired_direct_aes"`
 	LinuxMAXTCPFeedbackSupported bool                 `json:"linux_max_tcp_feedback_supported,omitempty"`
 	LinuxMAXTCPFeedback          bool                 `json:"linux_max_tcp_feedback,omitempty"`
 	AutoRequirePQ                bool                 `json:"auto_require_pq"`
@@ -187,6 +188,9 @@ func (a *app) profileSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if request.StartLayer != nil {
+		updated = standaloneNodeProfile(updated)
+	}
 	oldState := a.state
 	for i := range a.profiles.Profiles {
 		if a.profiles.Profiles[i].ID == selected {
@@ -315,7 +319,7 @@ func applyProfileSettings(profile common.RouterProfile, q profileSettingsRequest
 }
 
 func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
-	startLayer, err := common.NormalizeStartLayerMode(p.StartLayer)
+	startLayer, err := common.NormalizeStartLayerMode(standaloneNodeProfile(p).StartLayer)
 	if err != nil {
 		startLayer = common.StartLayerOff
 	}
@@ -324,6 +328,7 @@ func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
 		splitReason = "App selection applies to identified public TCP and UDP flows while connected, including with the kill switch active. DNS and unidentified flows use the VPN. LAN destinations follow the saved LAN policy."
 	}
 	response := profileSettingsResponse{
+		PairedDirectAES:              usePairedDirectAES(p),
 		LinuxMAXTCPFeedbackSupported: runtime.GOOS == "linux" && p.External == nil && p.NodeKind == "router-vpn",
 		LinuxMAXTCPFeedback:          p.LinuxMAXTCPFeedback,
 		AutoRequirePQ:                p.AutoRequirePQ, DNSParallel: p.DNSParallel,

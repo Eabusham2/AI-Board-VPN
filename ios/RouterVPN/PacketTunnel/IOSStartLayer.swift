@@ -18,6 +18,42 @@ enum IOSStartLayer {
     private static let supportedRawModes: Set<String> = ["wg", "awg2-fast", "awg2-strong", "wg-pq", "awg2-pq", "shadowsocks", "ss-v2ray", "hysteria2", "naive-h2", "naive-h3", "reality-vision", "reality-pq-vision", "reality-xhttp", "split", "max"]
     private static let maxJSONBytes = 4 * 1024 * 1024
 
+    // Only standalone Router launches may reinterpret a saved plain AES choice.
+    // A hop's own profile need not carry its control node's multihop flag.
+    static func directAvailable(_ profile: RouterProfile, nodeID: String) -> Bool {
+        let proof = nodeID.isEmpty ? (profile.nodeProofID ?? "") : nodeID
+        return profile.normalizedNodeKind == "router-vpn" && profile.external == nil &&
+            profile.multihopEnabled != true && profile.multihopNodes == nil &&
+            validProof(proof) && ((profile.nodeProofID ?? "").isEmpty || profile.nodeProofID == proof)
+    }
+
+    static func standaloneMode(_ value: String, directAvailable: Bool) throws -> String {
+        let mode = try normalize(value)
+        if mode == directAES && !directAvailable {
+            throw error("Direct AES requires one paired Router with Multihop off.")
+        }
+        return mode == aes && directAvailable ? directAES : mode
+    }
+
+    static func standaloneProfile(_ original: [String: Any], nodeID: String) throws -> [String: Any] {
+        var profile = original
+        let mode = try selectedMode(profile: profile)
+        if mode == aes || mode == directAES {
+            let supported = (profile["node_kind"] as? String ?? "router-vpn") == "router-vpn" &&
+                profile["external"] == nil && profile["multihop_enabled"] as? Bool != true &&
+                profile["multihop_nodes"] == nil && validProof(nodeID)
+            if try standaloneMode(mode, directAvailable: supported) == directAES {
+                _ = try IOSRouterStartLayerPort.captured(profile)
+                profile["start_layer"] = directAES
+            }
+        }
+        return profile
+    }
+
+    private static func validProof(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
     static func selectedMode(profile: [String: Any]) throws -> String {
         if let raw = profile["start_layer"] {
             guard let text = raw as? String else { throw error("Start Layer policy must be a string.") }

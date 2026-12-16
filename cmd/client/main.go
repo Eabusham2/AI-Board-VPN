@@ -1250,16 +1250,9 @@ func (a *app) startModeAttempt(id string, holdOnFailure bool, transition ...*mod
 		return err
 	}
 
-	startupDelay := time.NewTimer(1200 * time.Millisecond)
-	select {
-	case <-startupCtx.Done():
-		if !startupDelay.Stop() {
-			<-startupDelay.C
-		}
-		_ = stopAttempt()
-		return errConnectionOperationCancelled
-	case <-startupDelay.C:
-	}
+	// Owned launches have already admitted this child's fresh DNS and TUN
+	// receipt. For wrappers, testStartedModeHealth waits for the corresponding
+	// receipt before probing. Neither path needs a fixed process warm-up.
 	a.mu.Lock()
 	if err := a.checkDesktopNodeStartupOwnerLocked(startupCtx, native, cmd); err != nil {
 		a.mu.Unlock()

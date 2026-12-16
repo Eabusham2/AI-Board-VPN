@@ -117,7 +117,7 @@ func prepareDesktopOwnedNodeLaunchWith(a *app, profile common.RouterProfile, mod
 	}()
 	compileContext, cancelCompile := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelCompile()
-	original, endpoint, err := compileDesktopNode(compileContext, profile, mode, files, start, lookup)
+	original, endpoint, err := compileDesktopNode(compileContext, standaloneNodeProfile(profile), mode, files, start, lookup)
 	if err != nil {
 		return nil, err
 	}

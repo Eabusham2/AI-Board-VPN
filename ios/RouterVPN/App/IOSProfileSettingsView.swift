@@ -32,12 +32,15 @@ struct IOSProfileSettingsView: View {
     private let killValues = [("Off","off"),("On connect","on-connect"),("Always / strict","always")]
     private let ipv6Values = [("On — default","on"),("Auto","auto"),("Off","off")]
     private let baseValues = [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg")]
-    private let startLayerValues = [
-        ("Off — default", "off"),
-        ("Shadowsocks 2022 AES-256-GCM", "aes-256-gcm"),
-        ("Shadowsocks 2022 AES-256-GCM + XOR whitening", "aes-256-gcm+xor-whitening"),
-        ("Direct AES-256-GCM", "direct-aes-256-gcm")
-    ]
+    private var directAvailable: Bool {
+        guard let p = selectedProfile(), let bundle = model.bundle else { return false }
+        return IOSStartLayer.directAvailable(p, nodeID: bundle.nodeProofID)
+    }
+    private var startLayerValues: [(String, String)] {
+        [("Off — default", IOSStartLayer.off),
+         directAvailable ? ("Direct AES-256-GCM", IOSStartLayer.directAES) : ("Shadowsocks 2022 AES-256-GCM", IOSStartLayer.aes),
+         ("Shadowsocks 2022 AES-256-GCM + XOR whitening", IOSStartLayer.aesXOR)]
+    }
     private let mtuValues = [("Auto — default","auto"),("Fixed / manual","manual"),("Runtime default","default")]
     private let startupValues = [("SMART AUTO — recommended","smart-auto"),("AUTO","auto"),("Last proven mode","last"),("Manual / stay disconnected","manual")]
     private var externalNode: Bool { selectedProfile()?.normalizedNodeKind == "external" }
@@ -105,7 +108,9 @@ struct IOSProfileSettingsView: View {
                             Text(item.0).tag(item.1)
                         }
                     }
-                    Text("Direct AES requires one paired Router with Multihop off. It protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening is available with the Shadowsocks option.")
+                    Text(directAvailable
+                         ? "Direct AES protects the outer transport in CUSTOM. Shadowsocks and complete MAX reuse their existing AES-256-GCM protection. XOR whitening uses Shadowsocks."
+                         : "Direct AES requires one paired Router with Multihop off. Existing hop encryption uses Shadowsocks.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Transport requirements") {
@@ -231,7 +236,8 @@ struct IOSProfileSettingsView: View {
         ipv6Mode = (p.ipv6Mode ?? "on").lowercased()
         baseTunnel = (p.baseTunnel ?? "auto").lowercased()
         baseFallback = p.baseFallback ?? false
-        startLayer = (p.startLayer ?? "off").lowercased()
+        do { startLayer = try IOSStartLayer.standaloneMode(p.startLayer ?? "off", directAvailable: directAvailable) }
+        catch { startLayer = p.startLayer ?? ""; status = error.localizedDescription }
         autoRequireEncrypted = p.autoRequireEncrypted ?? false
         autoRequirePQ = p.autoRequirePQ ?? false
         autoRequireObfuscation = p.autoRequireObfuscation ?? false
@@ -299,8 +305,8 @@ struct IOSProfileSettingsView: View {
             return
         }
         guard selected.normalizedNodeKind == "router-vpn" else { status = "This node has no supported settings."; return }
-        if startLayer == "direct-aes-256-gcm" && (selected.external != nil || selected.multihopEnabled == true || bundle.nodeProofID.isEmpty) {
-            status = "Direct AES requires one paired Router with Multihop off."
+        guard startLayerValues.contains(where: { $0.1 == startLayer }) else {
+            status = "Choose a valid Start Layer for the current connection."
             return
         }
         let manual = Int(manualMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0

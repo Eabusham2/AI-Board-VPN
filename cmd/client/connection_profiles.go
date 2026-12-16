@@ -637,6 +637,9 @@ func (a *app) loadConnectionProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		updated, err = applySavedRouterConnectionPolicy(node, p)
+		if err == nil {
+			updated = standaloneNodeProfile(updated)
+		}
 		if err != nil {
 			http.Error(w, "saved connection preferences are no longer valid: "+err.Error(), http.StatusConflict)
 			return

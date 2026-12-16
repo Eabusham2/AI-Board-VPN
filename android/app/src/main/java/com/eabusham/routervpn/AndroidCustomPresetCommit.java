@@ -130,7 +130,9 @@ final class AndroidCustomPresetCommit {
         if(!"router-vpn".equals(profile.optString("node_kind","router-vpn"))||profile.has("external"))throw new IllegalArgumentException("Ordered CUSTOM is owned by a Router node.");
         profile.put("node_kind", "router-vpn").put("node_proof_id", AndroidNodeStore.stableNodeIdentity(root));
         String captured = files(root, profile);
-        String start = AndroidStartLayer.OFF.equals(AndroidStartLayer.selectedMode(root)) ? "" : root.getJSONObject("profiles").getJSONObject("shadowsocks").toString();
+        String layer = AndroidStartLayer.standaloneMode(root);
+        if (AndroidStartLayer.DIRECT_AES.equals(layer)) profile.put("start_layer", layer);
+        String start = AndroidStartLayer.OFF.equals(layer) ? "" : root.getJSONObject("profiles").getJSONObject("shadowsocks").toString();
         String bootstrap = profile.has("dns_bootstrap") ? profile.getJSONObject("dns_bootstrap").toString() : "";
         String config = io.nekohasekai.libbox.Libbox.routerCustomNodeConfig(captured, profile.toString(), start, bootstrap);
         if (config == null || config.isEmpty() || config.getBytes(StandardCharsets.UTF_8).length > 4 * 1024 * 1024)

@@ -136,7 +136,7 @@ func prepareDesktopMacOSPairedNodeHostWith(operation context.Context, a *app, pr
 			clear(body)
 		}
 	}()
-	original, endpoint, err := compileDesktopNode(ctx, profile, mode, files, start, func(call context.Context, name string) ([]netip.Addr, error) {
+	original, endpoint, err := compileDesktopNode(ctx, standaloneNodeProfile(profile), mode, files, start, func(call context.Context, name string) ([]netip.Addr, error) {
 		if err := current(); err != nil {
 			return nil, err
 		}

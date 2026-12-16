@@ -163,7 +163,8 @@ enum IOSRuntimeSelector {
               let profile = try JSONSerialization.jsonObject(with: JSONEncoder().encode(selected)) as? [String: Any] else {
             throw IOSOrderedCustom.issue("CUSTOM lost its exact selected Router source.")
         }
-        let capture = try IOSOrderedCustom.capture(root: root, profile: profile, nodeID: bundle.nodeProofID)
+        let standalone = try IOSStartLayer.standaloneProfile(profile, nodeID: bundle.nodeProofID)
+        let capture = try IOSOrderedCustom.capture(root: root, profile: standalone, nodeID: bundle.nodeProofID)
         var failure: NSError?
         let config: String? = LibboxRouterCustomNodeConfig(capture.files, capture.profile, capture.start, capture.bootstrap, &failure)
         if let failure { throw failure }
@@ -314,21 +315,8 @@ enum IOSRuntimeSelector {
         guard let profile = IOSDNSRuntimePolicy.selectedProfile(in: bundle) else {
             throw IOSRuntimeSelectionError.unsupportedMode("The selected AI-Board-VPN profile is missing or ambiguous.")
         }
-        let raw = (profile.startLayer ?? "off").trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-").replacingOccurrences(of: " ", with: "")
-        switch raw {
-        case "", "off", "none", "disabled": return "off"
-        case startLayerDirectAES:
-            guard profile.normalizedNodeKind == "router-vpn", profile.external == nil,
-                  profile.multihopEnabled != true, !bundle.nodeProofID.isEmpty else {
-                throw IOSRuntimeSelectionError.unsupportedMode("Direct AES requires one paired Router with Multihop off.")
-            }
-            return startLayerDirectAES
-        case "aes", "aes256", "aes-256", "aes-gcm", "aes256-gcm", startLayerAES: return startLayerAES
-        case "aes+xor", "xor+aes", "aes-256-gcm+xor", "xor+aes-256-gcm", startLayerAESXOR: return startLayerAESXOR
-        case "xor", "xor-only", "xor-whitening":
-            throw IOSRuntimeSelectionError.unsupportedMode("XOR whitening is obfuscation only and requires authenticated AES-256-GCM.")
-        default: throw IOSRuntimeSelectionError.unsupportedMode("Unsupported iOS Start Layer \(raw).")
-        }
+        return try IOSStartLayer.standaloneMode(profile.startLayer ?? "off",
+            directAvailable: IOSStartLayer.directAvailable(profile, nodeID: bundle.nodeProofID))
     }
 
     private static func orderedVariantIDs(_ logical: LogicalMode, bundle: ClientBundle) throws -> [String] {

@@ -1631,10 +1631,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func compileLibbox(provider: [String: Any], root: [String: Any], selectedProfile: [String: Any]) throws -> LibboxCompilation {
+    private func compileLibbox(provider: [String: Any], root: [String: Any], selectedProfile original: [String: Any], standalone: Bool = true) throws -> LibboxCompilation {
         let rawProfileID = (provider["rawProfileID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard rawProfileID.range(of: "^[A-Za-z0-9._-]{1,96}$", options: .regularExpression) != nil, !rawProfileID.contains("..") else { throw tunnelError(13, "iOS Libbox raw profile id is invalid.") }
-        var expectedNodeID = try suppliedNodeProof(root: root, selectedProfile: selectedProfile)
+        var expectedNodeID = try suppliedNodeProof(root: root, selectedProfile: original)
+        let selectedProfile = try standalone ? IOSStartLayer.standaloneProfile(original, nodeID: expectedNodeID) : original
         if try IOSStartLayer.selectedMode(profile: selectedProfile) == IOSStartLayer.directAES && expectedNodeID.isEmpty {
             throw tunnelError(58, "Direct AES requires a paired Router identity.")
         }
@@ -1866,7 +1867,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard entry["node_kind"] as? String == "router-vpn", RouterVPNExternalExitBuilder.torEntryModes.contains(mode) else {
                     throw tunnelError(58, "Tor requires the captured entry's supported native transport.")
                 }
-                let compiled = try compileLibbox(provider: ["rawProfileID": mode], root: entryRoot, selectedProfile: entry)
+                let compiled = try compileLibbox(provider: ["rawProfileID": mode], root: entryRoot, selectedProfile: entry, standalone: false)
                 entryFiles = compiled.files
             }
             entryProfile = entry
@@ -1892,7 +1893,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard entry["node_kind"] as? String == "router-vpn", RouterVPNExternalExitBuilder.torEntryModes.contains(mode) else {
                     throw tunnelError(58, "The captured AI-Board-VPN entry transport is invalid.")
                 }
-                let compiled = try compileLibbox(provider: ["rawProfileID": mode], root: entryRoot, selectedProfile: entry)
+                let compiled = try compileLibbox(provider: ["rawProfileID": mode], root: entryRoot, selectedProfile: entry, standalone: false)
                 entryFiles = compiled.files
             }
             entryProfile = entry

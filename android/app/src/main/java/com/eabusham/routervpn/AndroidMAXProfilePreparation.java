@@ -30,15 +30,20 @@ final class AndroidMAXProfilePreparation implements AutoCloseable {
         final long length, modified;
         final AndroidNativeMAXProfile.Capture capture;
         Source(File file, JSONObject bundle, String mode) throws Exception {
+            this(file, bundle, mode, false);
+        }
+        Source(File file, JSONObject bundle, String mode, boolean standalone) throws Exception {
             this.file = file.getCanonicalFile();
             byte[] bytes = AndroidPrivateFileStore.read(this.file, AndroidNodeStore.MAX_BUNDLE);
             try {
-                bundleJSON = bundle.toString();
-                if (!bundleJSON.equals(new JSONObject(strictText(bytes)).toString())) throw unavailable();
+                JSONObject captured = new JSONObject(strictText(bytes));
+                if (!bundle.toString().equals(captured.toString())) throw unavailable();
+                if (standalone) AndroidStartLayer.selectStandalone(captured);
+                bundleJSON = captured.toString();
                 bytesSHA256 = AndroidMAXDNSOwner.sha256(bytes);
                 length = bytes.length; modified = this.file.lastModified();
                 capture = AndroidNativeMAXProfile.isMode(mode)
-                        ? AndroidNativeMAXProfile.capture(bundle, bundle.getJSONObject("profiles").getJSONObject(mode), mode) : null;
+                        ? AndroidNativeMAXProfile.capture(captured, captured.getJSONObject("profiles").getJSONObject(mode), mode) : null;
             } finally { Arrays.fill(bytes, (byte) 0); }
         }
         boolean current(boolean exact) {

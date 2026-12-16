@@ -52,13 +52,32 @@ final class AndroidStartLayer {
         if (raw != null && !(raw instanceof String)) throw new IllegalStateException("Start Layer policy must be a string.");
         String mode = normalize(raw == null ? OFF : (String) raw);
         if (DIRECT_AES.equals(mode)) {
-            if (profile.has("external") || profile.optBoolean("multihop_enabled", false)
-                    || !AndroidNodeStore.stableNodeIdentity(bundle).matches("[0-9a-f]{64}")) {
+            if (!directAvailable(bundle)) {
                 throw new IllegalStateException("Direct AES requires one paired Router node with Multihop off.");
             }
             capturedPort(profile);
         }
         return mode;
+    }
+
+    static boolean directAvailable(JSONObject bundle) throws Exception {
+        JSONObject profile = selectedRouterProfile(bundle);
+        return !profile.has("external") && !profile.has("multihop_nodes")
+                && (!profile.has("multihop_enabled") || Boolean.FALSE.equals(profile.opt("multihop_enabled")))
+                && AndroidNodeStore.stableNodeIdentity(bundle).matches("[0-9a-f]{64}");
+    }
+
+    // A linked Router may also be used as a hop without carrying the control
+    // node's multihop flag. Upgrade only an explicitly standalone launch copy.
+    static String standaloneMode(JSONObject bundle) throws Exception {
+        String mode = selectedMode(bundle);
+        if (!AES.equals(mode) || !directAvailable(bundle)) return mode;
+        capturedPort(selectedRouterProfile(bundle));
+        return DIRECT_AES;
+    }
+
+    static void selectStandalone(JSONObject bundle) throws Exception {
+        if (DIRECT_AES.equals(standaloneMode(bundle))) selectedRouterProfile(bundle).put("start_layer", DIRECT_AES);
     }
 
     static String selectedHopMode(JSONObject bundle) throws Exception {
