@@ -18,6 +18,16 @@ func DesktopLinuxNodePhysicalGraphSupported(mode, startLayer string) bool {
 	return startLayer == "" || startLayer == "off" || startLayer == "aes-256-gcm" || startLayer == "aes-256-gcm+xor-whitening" || startLayer == common.StartLayerDirectAES256GCM
 }
 
+// A paired Mac uses the same captured UDP owner for native H3 as for
+// Hysteria2. H3 keeps the original authenticated UoT-v2 data and DNS path.
+// Linux retains its own checks for H3 with and without a kill switch.
+func DesktopDarwinNodePhysicalGraphSupported(mode, layer string) bool {
+	if mode == "naive-h3" {
+		return DesktopNodePhysicalGraphSupported(mode, layer)
+	}
+	return DesktopLinuxNodePhysicalGraphSupported(mode, layer)
+}
+
 // Every already-supported protected native graph uses the installed Linux
 // controller's retained owner. SMART can then move from PQ, H3 or composite
 // winners to their simpler successors under the same journal and guardian.

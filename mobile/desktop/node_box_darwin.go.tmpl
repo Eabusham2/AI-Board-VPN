@@ -21,7 +21,7 @@ func routerVPNDesktopDarwinNodeTarget(policy *mobilemultihop.DesktopNodePolicy) 
 		return false
 	}
 	meta := policy.Metadata()
-	return meta.TargetOS == "darwin" && mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(meta.Mode, meta.StartLayer)
+	return meta.TargetOS == "darwin" && mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(meta.Mode, meta.StartLayer)
 }
 
 func (s *Box) RouterVPNDesktopDarwinNodePreparePhysicalOwned(policy *mobilemultihop.DesktopNodePolicy) (*RouterVPNDesktopDarwinNodePreparation, error) {

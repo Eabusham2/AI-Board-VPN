@@ -306,7 +306,7 @@ func (owner *RouterVPNDesktopNodePhysical) ConfirmPairedDarwinMTUReader(ctx cont
 	}
 	_, meta, _, err := mobilemultihop.ReadDesktopPhysicalPolicy(policy)
 	if err != nil || meta.Kind != "node" || meta.TargetOS != "darwin" || meta.SessionID != session || meta.ConfigSHA256 != config ||
-		!mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) {
+		!mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) {
 		return errors.New("Darwin paired MTU confirmation changed its original captured policy")
 	}
 	if err := owner.network.MatchesContext(ctx, meta.SessionID, meta.SourceSHA256); err != nil {

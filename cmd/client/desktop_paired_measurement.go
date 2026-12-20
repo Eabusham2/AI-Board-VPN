@@ -68,7 +68,7 @@ func desktopPairedMeasurementRequiredLocked(a *app, p common.RouterProfile, st s
 		mode = strings.TrimSpace(st.Mode)
 	}
 	if st.Mode == "multihop" || st.Mode == "external-node" || p.External != nil || p.NodeKind != "" && p.NodeKind != "router-vpn" ||
-		!mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(mode, p.StartLayer) {
+		!mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(mode, p.StartLayer) {
 		return false
 	}
 	if runtime.GOOS == "darwin" {

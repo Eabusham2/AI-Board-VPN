@@ -37,7 +37,7 @@ func (s desktopMacOSNodeSelection) valid() bool {
 	return s.Schema == 1 && s.Family == macosprocess.NodeFamily && validProfileID(s.ProfileID) && desktopMacOSExternalLong.MatchString(s.NodeID) &&
 		desktopMacOSExternalShort.MatchString(s.Session) && desktopMacOSExternalLong.MatchString(s.Source) && desktopMacOSExternalLong.MatchString(s.Config) &&
 		(s.Policy == "off" || s.Policy == "on-connect" || s.Policy == "always") &&
-		mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(s.Mode, s.StartLayer) && s.StartLayer != ""
+		mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(s.Mode, s.StartLayer) && s.StartLayer != ""
 }
 
 func decodeDesktopMacOSNodeReceipt(raw []byte, capture desktopMacOSNodeSelection, phase string) (desktopMacOSNodeReceipt, error) {

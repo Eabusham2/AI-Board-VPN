@@ -32,7 +32,7 @@ func routerVPNDarwinNodeCommandPhysicalCapture(files *routerVPNExternalFiles, se
 		return nil, routerVPNExternalFailure
 	}
 	meta := policy.Metadata()
-	if meta.TargetOS != "darwin" || meta.SessionID != session || meta.SourceSHA256 != source || meta.ConfigSHA256 != config || !mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) {
+	if meta.TargetOS != "darwin" || meta.SessionID != session || meta.SourceSHA256 != source || meta.ConfigSHA256 != config || !mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) {
 		return nil, routerVPNExternalFailure
 	}
 	staged, err := files.read("sing-box.json", 4<<20)

@@ -159,7 +159,7 @@ func deriveDesktopNodePolicyCapture(original *NodeProfile, inputs desktopNodePol
 		return nil, desktopNodePolicyError
 	}
 	capture, err := original.DesktopCapture()
-	if err != nil || (capture.KillSwitchPolicy != "on-connect" && capture.KillSwitchPolicy != "always" && !(capture.KillSwitchPolicy == "off" && (targetOS == "windows" || targetOS == "linux" || targetOS == "darwin" && DesktopLinuxNodePhysicalGraphSupported(capture.Mode, capture.StartLayer)))) ||
+	if err != nil || (capture.KillSwitchPolicy != "on-connect" && capture.KillSwitchPolicy != "always" && !(capture.KillSwitchPolicy == "off" && (targetOS == "windows" || targetOS == "linux" || targetOS == "darwin" && DesktopDarwinNodePhysicalGraphSupported(capture.Mode, capture.StartLayer)))) ||
 		(capture.IPv6Mode != "on" && capture.IPv6Mode != "off") || !capture.UDPAvailable ||
 		capture.FinalTag != "proxy" || len(capture.PhysicalRoots) == 0 || len(capture.PhysicalRoots) > 32 {
 		return nil, desktopNodePolicyError

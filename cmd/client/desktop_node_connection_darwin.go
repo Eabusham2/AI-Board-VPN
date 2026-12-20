@@ -15,7 +15,7 @@ import (
 // Supported single Router graphs always select their captured installed parent.
 // A missing package/controller cannot silently fall through to a legacy helper.
 func (a *app) startDesktopMacOSPairedNodeConnection(operation context.Context, profile common.RouterProfile, mode common.Mode, options [3]bool, holdOnFailure bool, transition ...*modeAttemptTransition) (handled bool, failure error) {
-	if !mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(mode.ID, profile.StartLayer) {
+	if !mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(mode.ID, profile.StartLayer) {
 		return false, nil
 	}
 	if len(transition) > 1 {

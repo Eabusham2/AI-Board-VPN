@@ -16,7 +16,16 @@ func enableMacNaiveH3Pair(graph map[string]any) error {
 		if _, routed := row["detour"]; routed {
 			validate = multihoprelay.ValidateNaiveRoutedTransport
 		}
-		if err := validate(row, "naive-h3"); err != nil {
+		// DesktopCapture already validated the resolver against the DNS
+		// tree. Only the transport projection omits it. The live graph keeps it.
+		transport := predecessorCopy(row)
+		if resolver, ok := transport["domain_resolver"]; ok {
+			if query, err := externalDesktopQuery(resolver); err != nil || !query.Present {
+				return desktopNodePolicyError
+			}
+			delete(transport, "domain_resolver")
+		}
+		if err := validate(transport, "naive-h3"); err != nil {
 			return err
 		}
 		row["insecure_concurrency"] = float64(2)

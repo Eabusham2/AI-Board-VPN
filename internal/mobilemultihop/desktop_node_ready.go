@@ -151,7 +151,7 @@ func (r DesktopNodeReadyRecord) validateRead(policy DesktopPhysicalPolicy, trans
 	if meta.TargetOS == "darwin" {
 		switch original := policy.(type) {
 		case *DesktopNodePolicy:
-			interfaceValid = original != nil && DesktopLinuxNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) && desktopNodeChainReadyInterface("darwin", r.InterfaceName)
+			interfaceValid = original != nil && DesktopDarwinNodePhysicalGraphSupported(meta.Mode, meta.StartLayer) && desktopNodeChainReadyInterface("darwin", r.InterfaceName)
 		case *DesktopNodeChainPolicy:
 			interfaceValid = original != nil && desktopNodeChainReadyInterface("darwin", r.InterfaceName)
 		case *DesktopNodeChainExecutionPhysicalPolicy:

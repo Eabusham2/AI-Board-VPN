@@ -66,7 +66,7 @@ func prepareDesktopMacOSPairedNodeHost(ctx context.Context, a *app, profile comm
 // Only package verification and the original bounded lookup have test seams.
 // Neither may replace the installed parent, original profile or native child.
 func prepareDesktopMacOSPairedNodeHostWith(operation context.Context, a *app, profile common.RouterProfile, mode string, restoredMTU int, verify func(context.Context, string) (string, error), lookup applexray.Lookup) (*desktopMacOSPairedNodeHost, error) {
-	if operation == nil || a == nil || verify == nil || lookup == nil || !mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(mode, profile.StartLayer) || profile.External != nil || profile.NodeKind != "" && profile.NodeKind != "router-vpn" {
+	if operation == nil || a == nil || verify == nil || lookup == nil || !mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(mode, profile.StartLayer) || profile.External != nil || profile.NodeKind != "" && profile.NodeKind != "router-vpn" {
 		return nil, errors.New("macOS paired Node requires its supported original private graph")
 	}
 	ctx, cancel := context.WithTimeout(operation, 30*time.Second)
@@ -164,7 +164,7 @@ func prepareDesktopMacOSPairedNodeHostWith(operation context.Context, a *app, pr
 }
 
 func newDesktopMacOSPairedNodeHost(ctx context.Context, parent *desktopMacOSSessionCapture, operation context.Context, profile common.RouterProfile, mode string, original *mobilemultihop.NodeProfile, endpoint, network string, savedOptions [3]bool, restoredMTU int) (*desktopMacOSPairedNodeHost, error) {
-	if ctx == nil || parent == nil || operation == nil || original == nil || !mobilemultihop.DesktopLinuxNodePhysicalGraphSupported(mode, profile.StartLayer) {
+	if ctx == nil || parent == nil || operation == nil || original == nil || !mobilemultihop.DesktopDarwinNodePhysicalGraphSupported(mode, profile.StartLayer) {
 		return nil, errors.New("macOS Node source requires its exact original parent and graph")
 	}
 	session, err := randomHex(16)
