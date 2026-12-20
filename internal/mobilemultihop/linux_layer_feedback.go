@@ -43,7 +43,7 @@ func (p *DesktopNodePolicy) DarwinLayerFeedbackFor(sealed string) LinuxLayerFeed
 func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) LinuxLayerFeedback {
 	raw, meta, capture, err := p.ReadValidated()
 	if err != nil || raw != sealed || meta.TargetOS != target || meta.Mode != capture.Mode ||
-		(meta.KillSwitchPolicy != "on-connect" && meta.KillSwitchPolicy != "always" && !(target == "darwin" && meta.KillSwitchPolicy == "off")) ||
+		(meta.KillSwitchPolicy != "on-connect" && meta.KillSwitchPolicy != "always" && meta.KillSwitchPolicy != "off") ||
 		meta.AppTCP || meta.FinalTag != "proxy" || len(capture.PhysicalRoots) == 0 || p.original == nil {
 		return LinuxLayerFeedback{}
 	}
@@ -54,6 +54,25 @@ func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) Linux
 		first, _ = order[0].(string)
 	}
 	return linuxLayerFeedback(p.original.config, first)
+}
+
+// LinuxPhysicalTransportFor returns the transport that actually owns the
+// physical leg. A CUSTOM chain retains its original, validated unit order.
+// The caller must still match the exact physical root and destination.
+func (p *DesktopNodePolicy) LinuxPhysicalTransportFor(sealed string) string {
+	raw, meta, capture, err := p.ReadValidated()
+	if err != nil || raw != sealed || meta.TargetOS != "linux" || meta.Mode != capture.Mode ||
+		meta.FinalTag != "proxy" || p.original == nil || len(capture.PhysicalRoots) == 0 {
+		return ""
+	}
+	if meta.Mode != "custom" {
+		return meta.Mode
+	}
+	units, err := customTransportOrder(p.original.profile)
+	if err != nil || len(units) == 0 {
+		return ""
+	}
+	return units[len(units)-1]
 }
 
 func linuxLayerFeedback(config, first string) LinuxLayerFeedback {

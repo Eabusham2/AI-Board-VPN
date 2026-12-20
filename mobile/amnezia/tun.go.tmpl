@@ -116,10 +116,15 @@ func (t *nativeTun) configuredPadding(padding int) error {
 	return nil
 }
 func (t *nativeTun) Events() <-chan awgtun.Event { return t.events }
+
+// The connected UoT writer groups at most eight available packets. This
+// transmit bound is independent of the protected UDP receive grant.
+const readyStreamLimit = 8
+
 func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	// Bind receive capacity and the tunnel's transmit batch are independent.
 	// Check S4 once for the whole batch before consuming any packet.
-	if len(buffers) == 0 || len(buffers) > peerReceiveLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
+	if len(buffers) == 0 || len(buffers) > readyStreamLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
 		return 0, errors.New("invalid AWG TUN read")
 	}
 	select {
@@ -264,7 +269,7 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	}
 	return len(buffers), nil
 }
-func (t *nativeTun) inject(packets [][]byte) error {
+func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
 	mtu, err := t.MTU()
 	if err != nil {
 		return err
@@ -287,10 +292,27 @@ func (t *nativeTun) inject(packets [][]byte) error {
 		case <-t.done:
 			t.releaseOutput(copyPacket)
 			return net.ErrClosed
+		case <-cancelled:
+			t.releaseOutput(copyPacket)
+			return net.ErrClosed
 		case t.output <- copyPacket:
 		default:
-			t.releaseOutput(copyPacket)
-			return errors.New("bounded native AWG packet queue is full")
+			if t.Device.BatchSize() == 1 {
+				t.releaseOutput(copyPacket)
+				return errors.New("bounded native AWG packet queue is full")
+			}
+			// Only the fixed stream has an ordered consumer with backpressure.
+			// Keep the existing 128 slots. A full queue must not discard or
+			// replay the prefix of a group that was already accepted.
+			select {
+			case t.output <- copyPacket:
+			case <-cancelled:
+				t.releaseOutput(copyPacket)
+				return net.ErrClosed
+			case <-t.done:
+				t.releaseOutput(copyPacket)
+				return net.ErrClosed
+			}
 		}
 	}
 	return nil

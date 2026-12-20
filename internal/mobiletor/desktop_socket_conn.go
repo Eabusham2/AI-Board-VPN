@@ -166,12 +166,13 @@ func (c *desktopSocketConn) SetWriteDeadline(t time.Time) error {
 }
 
 type desktopSocketPacket struct {
-	socket     *desktopSocket
-	connected  bool
-	readMu     sync.Mutex
-	readBuffer []byte
-	pressure   func()
-	countdown  uint8
+	socket       *desktopSocket
+	connected    bool
+	readMu       sync.Mutex
+	readBuffer   []byte
+	pressure     func()
+	countdown    uint8
+	waitWritable func() error
 }
 
 func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
@@ -277,6 +278,17 @@ func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error
 	if !s.allowed(remote) {
 		s.stop()
 		return 0, net.ErrClosed
+	}
+	if p.waitWritable != nil && len(data) != 0 {
+		if err := p.waitWritable(); err != nil {
+			return 0, err
+		}
+		// Waiting can span a renewal or revocation. Retain the same single
+		// datagram write and recheck its grant before using the socket.
+		if !s.allowed(remote) {
+			s.stop()
+			return 0, net.ErrClosed
+		}
 	}
 	var n int
 	if udp, ok := s.packet.(*net.UDPConn); ok {

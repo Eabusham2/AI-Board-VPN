@@ -73,13 +73,36 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		}
 	}
 	if meta.Kind == "node" && (meta.StartLayer == "" || meta.StartLayer == "off" || meta.StartLayer == "aes-256-gcm" || meta.StartLayer == "direct-aes-256-gcm") {
-		switch meta.Mode {
-		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg":
+		transport := meta.Mode
+		if meta.Mode == "custom" {
+			if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
+				transport = node.LinuxPhysicalTransportFor(config)
+			}
+		}
+		switch transport {
+		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg", "shadowsocks", "ss-v2ray", "split", "max":
 			options.BufferTunnelUDP = true
-			options.PQWireGuardUDP = meta.Mode == "wg-pq"
-			options.AWGPQPressure = meta.Mode == "awg2-pq"
-			options.NaiveH3UDP = meta.Mode == "naive-h3"
+			switch transport {
+			case "shadowsocks", "ss-v2ray", "split", "max":
+				options.PeerOnlyBuffer = true
+			}
+			options.PQWireGuardUDP = transport == "wg-pq"
+			options.AWGPQPressure = transport == "awg2-pq"
+			options.NaiveH3UDP = transport == "naive-h3"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
+			// A proxy with a separate TCP lane may have two physical roots.
+			// Only its unique UDP carrier gets the burst policy.
+			if options.UnwrappedTunnelUDP {
+				switch transport {
+				case "hysteria2", "ss-v2ray", "split", "max", "max-quic-wg", "max-quic-awg":
+					options.PressurePeer = linuxProxyDataPeer(captured.PhysicalRoots, "hysteria2")
+				case "shadowsocks":
+					options.PressurePeer = linuxProxyDataPeer(captured.PhysicalRoots, "shadowsocks")
+				}
+			}
+			if meta.StartLayer == "aes-256-gcm" {
+				options.PressurePeer = linuxProxyDataPeer(captured.PhysicalRoots, "shadowsocks")
+			}
 			// Restrict the pressure sampler to one captured, connected
 			// UDP peer. Literal WG and Naive H3 endpoints use the same broker
 			// without a relay. Never infer a peer from a PQ or DNS tuple.
@@ -87,21 +110,21 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 				outer := captured.PhysicalRoots[0]
 				aes := meta.StartLayer == "direct-aes-256-gcm" && outer.Type == "routervpn-direct-aes"
 				h3 := options.UnwrappedTunnelUDP && options.NaiveH3UDP && outer.Type == "naive"
-				wg := options.UnwrappedTunnelUDP && meta.Mode == "wg" && outer.Family == "endpoints" && outer.Type == "wireguard"
+				wg := options.UnwrappedTunnelUDP && transport == "wg" && outer.Family == "endpoints" && outer.Type == "wireguard"
 				if (aes || h3 || wg) && len(outer.Destinations) == 1 {
 					dst := outer.Destinations[0]
 					if addr, e := netip.ParseAddr(dst.Host); e == nil && dst.Network == "udp" && dst.Port > 0 && dst.Port <= 65535 {
 						options.PressurePeer = netip.AddrPortFrom(addr, uint16(dst.Port))
 					}
 				} else if options.UnwrappedTunnelUDP && outer.Type == mobilemultihop.PQType {
-					options.PressurePeer = linuxPQDataPeer(config, meta.Mode, outer)
+					options.PressurePeer = linuxPQDataPeer(config, transport, outer)
 				}
 			}
-			fast := meta.Mode == "awg2-fast"
-			strong := meta.Mode == "awg2-strong"
-			wrappedPQ := meta.Mode == "awg2-pq" && meta.StartLayer == "direct-aes-256-gcm"
+			fast := transport == "awg2-fast"
+			strong := transport == "awg2-strong"
+			wrappedPQ := transport == "awg2-pq" && meta.StartLayer == "direct-aes-256-gcm"
 			unwrappedAWG := options.UnwrappedTunnelUDP && (fast || strong)
-			direct := meta.StartLayer == "direct-aes-256-gcm" && (strong || fast || wrappedPQ || meta.Mode == "hysteria2" || meta.Mode == "wg")
+			direct := meta.StartLayer == "direct-aes-256-gcm" && (strong || fast || wrappedPQ || transport == "hysteria2" || transport == "wg")
 			if (unwrappedAWG || direct) && len(captured.PhysicalRoots) == 1 {
 				root := captured.PhysicalRoots[0]
 				expected := unwrappedAWG && root.Type == mobilemultihop.AmneziaType || direct && root.Type == "routervpn-direct-aes"
@@ -109,14 +132,14 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 					dst := root.Destinations[0]
 					if addr, err := netip.ParseAddr(dst.Host); err == nil && dst.Network == "udp" && dst.Port > 0 && dst.Port <= 65535 {
 						options.BurstDataPeer = netip.AddrPortFrom(addr, uint16(dst.Port))
+						options.PressurePeer = options.BurstDataPeer
 						options.AWGFastUDP = fast
 						if strong {
 							// The ordinary and Direct AES data sockets share this exact
 							// captured peer. Never expand the grant to DNS or another role.
 							options.AWGStrongUDP = true
-							options.PressurePeer = options.BurstDataPeer
 						}
-						options.PeakDirectUDP = direct && (meta.Mode == "wg" || wrappedPQ)
+						options.PeakDirectUDP = direct && (transport == "wg" || wrappedPQ)
 					}
 				}
 			}
@@ -336,6 +359,29 @@ func linuxAppInode(ctx context.Context, network string, source, destination neti
 		}
 	}
 	return inode
+}
+
+// Match a real transport from the sealed node. TCP siblings never name a
+// datagram peer. Ambiguous roots, names and resolver ports stay untuned.
+func linuxProxyDataPeer(roots []mobilemultihop.ExternalDesktopPhysicalRoot, kind string) netip.AddrPort {
+	var peer netip.AddrPort
+	for _, root := range roots {
+		if root.Family != "outbounds" || root.Type != kind || root.Tag == "" || root.DynamicSOCKSUDP {
+			continue
+		}
+		for _, dst := range root.Destinations {
+			if dst.Network == "tcp" {
+				continue
+			}
+			ip, err := netip.ParseAddr(dst.Host)
+			if dst.Network != "udp" || peer.IsValid() || err != nil || ip.Is4In6() || ip.Zone() != "" ||
+				!ip.IsGlobalUnicast() || dst.Port < 1 || dst.Port > 65535 || dst.Port == 53 || dst.Port == 853 {
+				return netip.AddrPort{}
+			}
+			peer = netip.AddrPortFrom(ip, uint16(dst.Port))
+		}
+	}
+	return peer
 }
 
 // Resolve only the data peer of an already validated PQ endpoint. The

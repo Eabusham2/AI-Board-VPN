@@ -245,7 +245,7 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 	if !e.started.Load() || e.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	return e.stack.inject(packets)
+	return e.stack.inject(packets, e.ctx.Done())
 }
 func (e *Endpoint) PreMatchFlow(string, netip.Addr) adapter.PreMatchAction {
 	if !e.started.Load() {

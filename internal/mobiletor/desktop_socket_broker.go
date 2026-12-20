@@ -662,6 +662,11 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 		}); ok {
 			out.pressure = policy.receivePressure(remote, control)
 		}
+		if policy, ok := s.policy().(interface {
+			sendReadiness(netip.AddrPort, syscall.RawConn) func() error
+		}); ok {
+			out.waitWritable = policy.sendReadiness(remote, control)
+		}
 	}
 	return out, nil
 }

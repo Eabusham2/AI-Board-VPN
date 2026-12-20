@@ -54,6 +54,9 @@ func (c *Controller) planFor(config string, actual int) (*Plan, error) {
 }
 
 func (p *Plan) captureDigest() [32]byte {
+	if p.packetProbe != 0 {
+		return sha256.Sum256([]byte(fmt.Sprintf("routervpn-mtu-plan-v2\x00%d\x00%d\x00%d\x00%s\x00%s", p.Original, p.Ceiling, p.packetProbe, p.TunTag, p.source)))
+	}
 	return sha256.Sum256([]byte(fmt.Sprintf("routervpn-mtu-plan-v1\x00%d\x00%d\x00%s\x00%s", p.Original, p.Ceiling, p.TunTag, p.source)))
 }
 

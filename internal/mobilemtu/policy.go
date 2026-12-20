@@ -11,12 +11,14 @@ import (
 	"regexp"
 	"router-vpn/internal/awgpolicy"
 	"router-vpn/internal/nativeopenvpn"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
 const MinMTU = 1280
 const MaxMTU = 9000
+
 // AutoPacketCeiling is the existing upper bound for an unmeasured packet
 // carrier. Fixed or measured paths have their own admission checks.
 const AutoPacketCeiling = 1500
@@ -104,12 +106,13 @@ func ReadProfile(raw string) (Profile, error) {
 }
 
 type Plan struct {
-	Original  int
-	Ceiling   int
-	TunTag    string
-	source    string
-	captured  [32]byte
-	wireGuard wireGuardPlanner
+	Original    int
+	Ceiling     int
+	TunTag      string
+	source      string
+	captured    [32]byte
+	wireGuard   wireGuardPlanner
+	packetProbe int
 }
 
 // Raw WireGuardKit changes its single existing utun, without a Libbox graph.
@@ -383,8 +386,48 @@ func planForParsedGraphWithHostnameFamilies(object map[string]any, config string
 	if ceiling < MinMTU || actual > ceiling {
 		return nil, errors.New("current TUN MTU exceeds its captured safe envelope")
 	}
-	return capturePlan(&Plan{Original: actual, Ceiling: ceiling, TunTag: tag, source: config}), nil
+	plan := &Plan{Original: actual, Ceiling: ceiling, TunTag: tag, source: config}
+	if runtime.GOOS == "linux" && !fixed {
+		plan.packetProbe = linuxAlignedProbe(packet, ceiling)
+	}
+	return capturePlan(plan), nil
 }
+
+// The measured IPv4 Ethernet candidates were 1440 for WG and 1408 for
+// AWG with S4=32. Derive the alignment from the captured peer instead of
+// assuming either its address family or its padding. This is a probe only.
+// Never enlarge the peer MTU, bypass a lower carrier, or force a lab MTU.
+func linuxAlignedProbe(packet map[string]any, ceiling int) int {
+	if next, err := stringField(packet, "detour", ""); err != nil ||
+		(next != "" && next != "routervpn-node-physical-egress") {
+		return 0
+	}
+	if packet["type"] == "routervpn-pq" {
+		base := make(map[string]any, len(packet))
+		for k, v := range packet {
+			base[k] = v
+		}
+		switch base["mode"] {
+		case "wg-pq":
+			base["type"] = "wireguard"
+		case "awg2-pq":
+			base["type"] = awgpolicy.Type
+		default:
+			return 0
+		}
+		packet = base
+	}
+	envelope, err := awgpolicy.EndpointEnvelope(packet, nil)
+	if err != nil {
+		return 0
+	}
+	bound, err := envelope.Capacity(AutoPacketCeiling, ceiling, false)
+	if err != nil {
+		return 0
+	}
+	return bound / 16 * 16
+}
+
 func (p *Plan) Candidates(cached int) []int {
 	values := []int{p.Original}
 	add := func(n int) {
@@ -401,6 +444,7 @@ func (p *Plan) Candidates(cached int) []int {
 	add(cached)
 	add(p.Ceiling)
 	add(MinMTU)
+	add(p.packetProbe)
 	add((p.Ceiling + MinMTU) / 40 * 20)
 	return values
 }

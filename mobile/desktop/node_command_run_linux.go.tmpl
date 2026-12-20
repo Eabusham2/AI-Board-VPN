@@ -17,8 +17,8 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
-	"github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
+	"github.com/sagernet/sing-box/transport/wireguard"
 	tun "github.com/sagernet/sing-tun"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
@@ -373,15 +373,20 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 		if err != nil || sealed != string(parsed.RawMessage) {
 			return routerVPNExternalFailure
 		}
-		// Bind both hints to the original protected node, never to an
-		// interface name, address, port or user-supplied outbound tag.
+		// Stream grouping uses the original authenticated association. It
+		// does not install routes or depend on the host kill-switch setting.
+		hints := node.LinuxLayerFeedbackFor(sealed)
+		if hints.StreamParent != "" && len(meta.Roots) == 1 {
+			graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
+		}
+		if hints.PacketStream {
+			graph = wireguard.RouterVPNWithReadyPackets(graph)
+		}
+		// Keep operating-system routing and offload changes restricted to
+		// the captured protected node, as before.
 		if meta.TargetOS == "linux" && meta.Mode == capture.Mode &&
 			(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
 			!meta.AppTCP && meta.FinalTag == "proxy" && len(capture.PhysicalRoots) > 0 {
-			hints := node.LinuxLayerFeedbackFor(sealed)
-			if hints.StreamParent != "" && len(meta.Roots) == 1 {
-				graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
-			}
 			if !hints.PacketExit {
 				graph = tun.RouterVPNWithStreamReplies(graph, meta.Mode, meta.StartLayer)
 				// Only the sealed bare Naive node's single system TUN may
@@ -394,9 +399,6 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 						graph = tun.RouterVPNWithNaiveTCP(graph, meta.Mode, meta.StartLayer)
 					}
 				}
-			}
-			if hints.PacketStream {
-				graph = wireguard.RouterVPNWithReadyPackets(graph)
 			}
 			if hints.PacketStream && capture.LinuxMAXTCPFeedback {
 				graph = tun.RouterVPNWithMAXRouteWindow(graph)

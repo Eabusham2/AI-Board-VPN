@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,7 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
+	PeerOnlyBuffer     bool           `json:"-"`
 	PressurePeer       netip.AddrPort `json:"-"`
 	BurstDataPeer      netip.AddrPort `json:"-"`
 	AWGStrongUDP       bool           `json:"-"`
@@ -292,6 +294,47 @@ func (p *DesktopLinuxSocketPolicy) CreateSocket(ctx context.Context, c DesktopSo
 	return DesktopSocketCreated{Creation: reply.Creation, File: file}, err
 }
 
+// Keep the readiness probe on the broker's original pollable socket. An
+// unsupported poll falls through to the ordinary protected write. An actual
+// wait observes the same write deadline and Close as the original socket.
+func (p *DesktopLinuxSocketPolicy) sendReadiness(peer netip.AddrPort, raw syscall.RawConn) func() error {
+	if !p.options.BufferTunnelUDP || raw == nil || !peer.IsValid() || !peer.Addr().IsGlobalUnicast() ||
+		peer.Port() == 0 || peer.Port() == 53 || peer.Port() == 853 || peer != p.options.PressurePeer {
+		return nil
+	}
+	return func() error {
+		return raw.Write(func(fd uintptr) bool {
+			events := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			ready, err := unix.Poll(events[:], 0)
+			return err != nil || ready != 0
+		})
+	}
+}
+
+// Linux doubles receive requests for accounting. If a privileged grant is
+// unavailable, use the normal per-socket limit only when it can grow this
+// socket. Never change a host limit, a different socket or a larger grant.
+func growTunnelReceive(fd, current, request int) bool {
+	if current <= 0 || current >= 2*request {
+		return false
+	}
+	if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request) == nil {
+		return true
+	}
+	raw, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if err != nil {
+		return false
+	}
+	ceiling, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || ceiling <= 0 {
+		return false
+	}
+	grant := min(request, ceiling)
+	now, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	return err == nil && now == current && 2*grant > now &&
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, grant) == nil
+}
+
 // The broker has already bound and granted this concrete UDP socket. Sample
 // the first SO_MEMINFO field, SK_MEMINFO_RMEM_ALLOC, through its poller.
 // The callback is serialized by the packet read lock and lives only as long
@@ -343,7 +386,7 @@ func watchReceivePressure(raw syscall.RawConn, maximum int) func() {
 		// Linux reports twice the requested amount. Grow once per pressure
 		// sample, using the same permission as the initial protected bind.
 		request := min(limit, maximum/2)
-		if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request) != nil {
+		if !growTunnelReceive(fd, size, request) {
 			disabled = true
 			return
 		}
@@ -380,7 +423,9 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 			failed = errors.New("Linux physical descriptor has another kernel creator")
 			return
 		}
-		if p.options.BufferTunnelUDP && (network == "udp4" || network == "udp6") {
+		peer, connected := ctx.Value(desktopDialedUDPPeer{}).(netip.AddrPort)
+		matched := connected && peer.IsValid() && peer == p.options.PressurePeer
+		if p.options.BufferTunnelUDP && (!p.options.PeerOnlyBuffer || matched) && (network == "udp4" || network == "udp6") {
 			// Keep receive bursts on this protected tunnel socket. Linux reports
 			// twice the requested bytes, including the kernel packet metadata.
 			// Use existing privileges only on our tunnel. Other processes
@@ -403,7 +448,7 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 			}
 			// Match the unwrapped receive budget on the exact Direct AES
 			// data peer. Linux accounts twice the requested bytes.
-			if peer, ok := ctx.Value(desktopDialedUDPPeer{}).(netip.AddrPort); ok && peer.IsValid() && peer == p.options.BurstDataPeer {
+			if connected && peer.IsValid() && peer == p.options.BurstDataPeer {
 				request = 2 << 20
 				if p.options.PeakDirectUDP || p.options.AWGStrongUDP {
 					// The dedicated WG and AWG queues can fill while
@@ -416,12 +461,9 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 					request += 128 << 10
 				}
 			}
-			const fallback = 256 << 10
 			fd := int(handle)
-			if n, e := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF); e == nil && n < 2*request {
-				if e = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request); e != nil && n < fallback {
-					_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, fallback)
-				}
+			if n, e := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF); e == nil {
+				growTunnelReceive(fd, n, request)
 			}
 		}
 		fd, e := syscall.Dup(int(handle))

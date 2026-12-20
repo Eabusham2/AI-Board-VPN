@@ -160,16 +160,22 @@ func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 }''',
   '''func (w *stackDevice) BatchSize() int {
 	if w.readyPackets {
-		return 4
+		return 8
 	}
 	return 1
 }'''),
 ]
 
+# The previous complete projection drained four ready packets at a time.
+# Accept it as an upgrade input while still refusing any partial projection.
+PREVIOUS_SIZE = BATCH_EDITS[-1][1].replace('return 8', 'return 4', 1)
+
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
+ if original.count(PREVIOUS_SIZE)==1:original=original.replace(PREVIOUS_SIZE,BATCH_EDITS[-1][0],1)
  for old,new in reversed(REPLACEMENTS + BATCH_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  if blobsha(original.encode())!=SOURCE_SHA or any(original.count(old)!=1 for old,new in REPLACEMENTS + BATCH_EDITS):raise ValueError('Pinned WireGuard stack changed; delivery drain refused')
@@ -177,7 +183,8 @@ def patch(source):
  for old,new in REPLACEMENTS:fixed=fixed.replace(old,new,1)
  prior=fixed
  for old,new in BATCH_EDITS:fixed=fixed.replace(old,new,1)
- if source not in (original,prior,fixed):raise ValueError('Partial WireGuard stack delivery drain')
+ previous_full=fixed.replace(BATCH_EDITS[-1][1], PREVIOUS_SIZE, 1)
+ if source not in (original,prior,previous_full,fixed):raise ValueError('Partial WireGuard stack delivery drain')
  return fixed
 
 def prepare(vendor):
