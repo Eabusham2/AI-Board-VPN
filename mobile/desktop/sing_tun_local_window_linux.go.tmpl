@@ -45,7 +45,14 @@ type routervpnStreamReplyKey struct{}
 // RouterVPNWithStreamReplies is called only after the desktop node and its
 // capture agree. An outer start layer retains the ordinary system stack.
 func RouterVPNWithStreamReplies(ctx context.Context, mode, start string) context.Context {
-	if mode == "hysteria2" && (start == "" || start == "off") {
+	if start != "" && start != "off" {
+		return ctx
+	}
+	// Only captured local TCP forwarders use the scalar NAT loop. A
+	// packet endpoint, offloaded reader or foreign TUN cannot opt in.
+	switch mode {
+	case "hysteria2", "shadowsocks", "ss-v2ray", "split", "max", "custom",
+		"reality-vision", "reality-pq-vision", "reality-xhttp":
 		return context.WithValue(ctx, routervpnStreamReplyKey{}, true)
 	}
 	return ctx
