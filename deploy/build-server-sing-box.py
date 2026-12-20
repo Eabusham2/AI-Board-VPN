@@ -54,6 +54,24 @@ HY2 = {
     'patches': {POLICY.SALAMANDER: POLICY.SALAMANDER_READ_CAPACITY_PATCHES},
     'extra': {'hysteria2/routervpn_salamander_transform.go': 'salamander_packet_transform.go.tmpl'},
 }
+# In the Linux server, let the original Go descriptor poller handle
+# pressure before entering the kernel send path. The callback retains
+# its close, deadline, EAGAIN, EINTR, GSO and ECN semantics.
+QUIC['patches'] = dict(QUIC['patches'])
+QUIC['patches']['sys_conn_oob.go'] += ((
+    '''	err := c.sysConn.Write(func(fd uintptr) bool {
+		for {
+			n, sendErr = unix.SendmsgN(int(fd), b, oob, sockaddr, 0)''',
+    '''	err := c.sysConn.Write(func(fd uintptr) bool {
+		if len(b) != 0 && !remoteUDPAddr.IP.IsLoopback() {
+			events := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			if nReady, pollErr := unix.Poll(events[:], 0); pollErr == nil && nReady == 0 {
+				return false
+			}
+		}
+		for {
+			n, sendErr = unix.SendmsgN(int(fd), b, oob, sockaddr, 0)''',
+),)
 MODULES = (QUIC, HY2)
 
 # Keep the tracked socket owner, original UoT framing and SS writer.
