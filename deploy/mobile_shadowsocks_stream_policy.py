@@ -11,6 +11,11 @@ LEGACY='return routerVPNGuardStream(outConn, h.method.DialEarlyConn(outConn, des
 NEW='return routerVPNDialStream(ctx, outConn, h.method, destination)'
 PACKET_OLD='h.method.DialPacketConn(outConn)'
 PACKET_NEW='routerVPNGuardPacket(outConn, h.method)'
+BIND_OLD='return bufio.NewBindPacketConn('+PACKET_NEW+', destination), nil'
+BIND_NEW='''if bound := h.routerVPNPhysicalInput(ctx, outConn, destination); bound != nil {
+			return bound, nil
+		}
+		'''+BIND_OLD
 ORIGINAL_PEER_BINDING = '''	if options.RouterVPNOriginalPeerExclusions != nil {
 		if options.Detour == "" || options.DomainResolver == nil {
 			return nil, E.New("ordered hostname requires its saved detour and resolver")
@@ -47,14 +52,17 @@ def patch(text):
     if bound:
         text = text.replace(attached, ORIGINAL_PEER_ANCHOR, 1)
     original=text
-    if text.count(PACKET_NEW)==2:original=text.replace(PACKET_NEW,PACKET_OLD)
+    if text.count(BIND_NEW)==1:original=text.replace(BIND_NEW,BIND_OLD,1)
+    if text.count(PACKET_NEW)==2:original=original.replace(PACKET_NEW,PACKET_OLD)
     elif text.count(PACKET_NEW)!=0:raise ValueError('Partial Shadowsocks packet lifecycle patch')
     if original.count(NEW)==1:original=original.replace(NEW,OLD,1)
     elif original.count(LEGACY)==1:original=original.replace(LEGACY,OLD,1)
     if original.count(OLD)!=1 or original.count(PACKET_OLD)!=2 or blobsha(original.encode())!=SOURCE_SHA:raise ValueError('Pinned Shadowsocks outbound differs; lifecycle patch refused')
     previous=original.replace(OLD,NEW,1)
-    output=previous.replace(PACKET_OLD,PACKET_NEW)
-    if text not in (original,output,previous,original.replace(OLD,LEGACY,1)):raise ValueError('Partial Shadowsocks lifecycle patch')
+    scalar=previous.replace(PACKET_OLD,PACKET_NEW)
+    if scalar.count(BIND_OLD)!=1:raise ValueError('Changed bound packet constructor')
+    output=scalar.replace(BIND_OLD,BIND_NEW,1)
+    if text not in (original,output,scalar,previous,original.replace(OLD,LEGACY,1)):raise ValueError('Partial Shadowsocks lifecycle patch')
     return bind_original_peer(output) if bound else output
 
 def patch_inbound(text):

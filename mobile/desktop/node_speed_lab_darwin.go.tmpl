@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
+	"github.com/sagernet/sing-box/protocol/shadowsocks"
 	"github.com/sagernet/sing-box/routervpn/mobiletor"
 	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
@@ -82,6 +83,7 @@ type routerVPNLabUplink struct {
 	ports   map[uint16]uint8
 	mu      sync.Mutex
 	stats   *routerVPNLabStats
+	burst   context.Context
 	packets bool
 	liveTCP map[*net.TCPConn]struct{}
 }
@@ -206,8 +208,12 @@ func (u *routerVPNLabUplink) DialContext(ctx context.Context, network string, ds
 	}
 	u.used.Store(true)
 	admitted := u.observe(conn)
-	if udp, ok := conn.(*net.UDPConn); ok && u.packets {
-		return &routerVPNLabDatagrams{admitted, udp, u, dst.AddrPort()}, nil
+	if udp, ok := conn.(*net.UDPConn); ok && (u.packets || u.burst != nil) {
+		fixed := &routerVPNLabDatagrams{admitted, udp, u, dst.AddrPort()}
+		if u.burst != nil {
+			return mobiletor.DarwinQUICReader(fixed, fixed.RouterVPNFixedDatagrams(u.burst, fixed, dst.AddrPort()), u.enabled.Load), nil
+		}
+		return fixed, nil
 	}
 	return admitted, nil
 }
@@ -351,7 +357,15 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		r.Fail("options")
 		return
 	}
-	if plan.Feedback.PacketExit && plan.Root == "proxy" {
+	for _, row := range parsed.Outbounds {
+		if plan.Root != "" && row.Tag == plan.Root && row.Type == "hysteria2" {
+			u.burst = ctx
+		}
+	}
+	if h := plan.Feedback; h.DatagramRoot != "" && h.DatagramRoot == plan.Root {
+		graph = shadowsocks.RouterVPNWithBoundServer(graph, h.DatagramRoot)
+	}
+	if (plan.Feedback.PacketExit && plan.Root == "proxy") || (plan.Root != "" && plan.Root == plan.Feedback.DatagramRoot) {
 		u.packets = true
 		graph = wireguard.RouterVPNWithPhysicalPackets(graph)
 		graph = routervpnamnezia.WithReadyReceive(graph)

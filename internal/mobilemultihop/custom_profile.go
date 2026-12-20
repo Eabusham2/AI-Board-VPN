@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"router-vpn/internal/applexray"
+	"router-vpn/internal/awgpolicy"
 	"router-vpn/internal/common"
 	"router-vpn/internal/mobilepq"
 	"router-vpn/internal/multihoprelay"
@@ -376,10 +377,6 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 		rows, _ := graph["outbounds"].([]any)
 		graph["outbounds"] = append(rows, outer)
 	}
-	encoded, err := json.Marshal(graph)
-	if err != nil || len(encoded) > 4<<20 {
-		return "", customTransportError
-	}
 	// Validate each reconstructed protocol family and every exact carrier edge
 	// before device/DNS policy is attached by NewNodeProfile.
 	checker := &externalPredecessor{graph: graph, nodes: map[string]map[string]any{}, resolvers: map[string]map[string]any{}, finalTag: "proxy"}
@@ -393,6 +390,15 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 	checker.final = checker.nodes["proxy"]
 	if err := checker.validateCustomFamily(profile); err != nil {
 		return "", err
+	}
+	// Reject a repeated identity before deriving Auto sizing. NewNodeProfile
+	// independently validates the resulting transport again.
+	if err := fitCustomPacketRoot(graph, profile); err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(graph)
+	if err != nil || len(encoded) > 4<<20 {
+		return "", customTransportError
 	}
 	return string(encoded), nil
 }
@@ -660,4 +666,80 @@ func customPQClientIdentity(endpoint map[string]any) (string, error) {
 		return "", customTransportError
 	}
 	return mobilepq.ClientIdentity(runtime.PQ)
+}
+
+// fitCustomPacketRoot sizes only the application-facing endpoint in a
+// derived CUSTOM graph. The next packet interface must carry its encrypted
+// datagrams as well as every control message. Preserve the outer interface,
+// manual sizes, and the original captured files. The full graph validator
+// still checks every endpoint and both protocol lanes after this projection.
+func fitCustomPacketRoot(graph, profile map[string]any) error {
+	policy, err := externalOptionalString(profile, "mtu_policy")
+	if err != nil {
+		return err
+	}
+	jumbo, err := externalJumboPreference(profile)
+	if err != nil {
+		return err
+	}
+	if jumbo || policy != "" && policy != "auto" {
+		return nil
+	}
+	var root, entry map[string]any
+	next := customUnitTag(1, "proxy")
+	items, _ := graph["endpoints"].([]any)
+	for _, item := range items {
+		r, _ := item.(map[string]any)
+		switch r["tag"] {
+		case "proxy":
+			if root != nil {
+				return customTransportError
+			}
+			root = r
+		case next:
+			if entry != nil {
+				return customTransportError
+			}
+			entry = r
+		}
+	}
+	if root == nil || entry == nil || root["detour"] != next {
+		return nil
+	}
+	switch entry["type"] {
+	case "wireguard", AmneziaType, PQType:
+	default:
+		return nil
+	}
+	packet := root
+	switch root["type"] {
+	case "wireguard", AmneziaType:
+	case PQType:
+		packet, err = nodePQBase(root, predecessorText(root, "mode"))
+		if err != nil {
+			return err
+		}
+	default:
+		return nil
+	}
+	requested, err := mtuNumber(root["mtu"])
+	if err != nil {
+		return err
+	}
+	bound, err := mtuNumber(entry["mtu"])
+	if err != nil {
+		return err
+	}
+	envelope, err := awgpolicy.EndpointEnvelope(packet, nil)
+	if err != nil {
+		return err
+	}
+	fit, err := envelope.Capacity(bound, requested, false)
+	if err != nil {
+		return fmt.Errorf("CUSTOM packet pair cannot fit the outer MTU: %w", err)
+	}
+	if fit < requested {
+		root["mtu"] = float64(fit)
+	}
+	return nil
 }

@@ -3,7 +3,10 @@ package shadowsocks
 import (
 	"bufio"
 	"context"
+	singbufio "github.com/sagernet/sing/common/bufio"
+	"io"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/startwhitening"
@@ -208,4 +211,198 @@ func (w *routerVPNPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, 
 	}
 	w.options.PostReturn(buffer)
 	return buffer, destination, nil
+}
+
+// This marker enables a reader on the selected desktop graph only. It never
+// authorizes a socket or a peer. The socket owner rechecks the exact tuple
+// before every physical read and the original SS session authenticates each
+// record under its existing read lock.
+type routerVPNBoundServerKey struct{}
+
+func RouterVPNWithBoundServer(ctx context.Context, server string) context.Context {
+	if server == "" || server == "proxy" {
+		return ctx
+	}
+	return context.WithValue(ctx, routerVPNBoundServerKey{}, server)
+}
+
+type routerVPNReadySource interface {
+	RouterVPNFixedDatagrams(context.Context, net.Conn, netip.AddrPort) func([][]byte, []int) (int, error)
+}
+
+// Supply exactly one ready ciphertext to the ordinary decoder. When no batch
+// is selected the decoder continues to use its normal net.Conn read.
+type routerVPNPacketInput struct {
+	net.Conn
+	frames    [4][]byte
+	lengths   [4]int
+	next, end int
+	pending   error
+	inPlace   bool
+}
+
+// GuardAuthenticatedPacket serializes scalar reads and whole groups. A
+// rejected frame consumes only its own slot. Keep the still-encrypted
+// suffix for the next read on the same session, including a scalar read.
+func (s *routerVPNPacketInput) Read(p []byte) (int, error) {
+	if err := s.pending; err != nil {
+		s.pending = nil
+		return 0, err
+	}
+	if s.next == s.end {
+		if s.inPlace {
+			return 0, io.ErrNoProgress
+		}
+		return s.Conn.Read(p)
+	}
+	i := s.next
+	s.next++
+	body := s.frames[i][:s.lengths[i]]
+	if !s.inPlace {
+		defer clear(body)
+	}
+	if len(p) < len(body) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(p, body), nil
+}
+
+type routerVPNBoundPackets struct {
+	singbufio.BindPacketConn
+	source    *routerVPNPacketInput
+	guard     *routerVPNPacketGuard
+	target    netip.AddrPort
+	read      func([][]byte, []int) (int, error)
+	clearOnce sync.Once
+}
+
+func (c *routerVPNBoundPackets) Close() error {
+	// The guard first interrupts the physical socket and joins both
+	// directions. No further decoder may touch a retained suffix.
+	err := c.guard.Close()
+	c.clearOnce.Do(func() {
+		for i, b := range c.source.frames {
+			clear(b)
+			c.source.frames[i] = nil
+		}
+		c.source.next, c.source.end, c.source.pending = 0, 0, nil
+	})
+	return err
+}
+
+func (h *shadowsocksDialer) routerVPNPhysicalInput(ctx context.Context, raw net.Conn, destination M.Socksaddr) net.Conn {
+	root, _ := ctx.Value(routerVPNBoundServerKey{}).(string)
+	if root == "" || root != h.Tag() || ctx.Err() != nil || h.uotClient != nil || h.plugin != nil || h.multiplexDialer != nil ||
+		!h.serverAddr.IsIP() || h.serverAddr.Port == 0 || !destination.IsIP() || destination.Port == 0 ||
+		!(destination.Addr.IsPrivate() || destination.Addr.IsLoopback()) {
+		return nil
+	}
+	owner, ok := raw.(routerVPNReadySource)
+	if !ok {
+		return nil
+	}
+	read := owner.RouterVPNFixedDatagrams(ctx, raw, h.serverAddr.AddrPort())
+	if read == nil {
+		return nil
+	}
+	s := &routerVPNPacketInput{Conn: raw}
+	guard := routerVPNGuardPacket(s, h.method).(*routerVPNPacketGuard)
+	return &routerVPNBoundPackets{BindPacketConn: singbufio.NewBindPacketConn(guard, destination), source: s, guard: guard, target: destination.AddrPort(), read: read}
+}
+
+func (c *routerVPNBoundPackets) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, []int) (int, error) {
+	if c == nil || ctx == nil || ctx.Err() != nil || exact != c || peer != c.target || !peer.IsValid() || c.read == nil {
+		return nil
+	}
+	return func(packets [][]byte, sizes []int) (int, error) {
+		if ctx.Err() != nil {
+			return 0, net.ErrClosed
+		}
+		if len(packets) == 0 || len(packets) > len(c.source.frames) || len(sizes) < len(packets) {
+			return 0, io.ErrShortBuffer
+		}
+		count := 0
+		err := c.guard.ReadAuthenticatedPacket(func(cipher net.PacketConn) error {
+			if ctx.Err() != nil {
+				return net.ErrClosed
+			}
+			s := c.source
+			if s.pending != nil {
+				err := s.pending
+				s.pending = nil
+				return err
+			}
+			if s.next == s.end {
+				for i := range packets {
+					if s.frames[i] == nil {
+						s.frames[i] = make([]byte, 65535)
+					}
+					s.lengths[i] = 0
+				}
+				n, e := c.read(s.frames[:len(packets)], s.lengths[:len(packets)])
+				if e != nil {
+					return e
+				}
+				if n < 1 || n > len(packets) {
+					return io.ErrUnexpectedEOF
+				}
+				for i := 0; i < n; i++ {
+					if s.lengths[i] < 0 || s.lengths[i] > len(s.frames[i]) {
+						return io.ErrShortBuffer
+					}
+				}
+				s.next, s.end = 0, n
+			}
+			for s.next < s.end && count < len(packets) {
+				if ctx.Err() != nil {
+					return net.ErrClosed
+				}
+				err := c.decode(cipher.(N.NetPacketConn), packets[count], &sizes[count])
+				if err != nil {
+					// Match scalar reads: first publish a valid prefix, then
+					// report the original failure before another socket read.
+					if count == 0 {
+						return err
+					}
+					s.pending = err
+					break
+				}
+				count++
+			}
+			return nil
+		})
+		if ctx.Err() != nil {
+			err = net.ErrClosed
+		}
+		if err != nil {
+			for i := 0; i < count; i++ {
+				clear(packets[i][:sizes[i]])
+				sizes[i] = 0
+			}
+			return 0, err
+		}
+		return count, nil
+	}
+}
+
+func (c *routerVPNBoundPackets) decode(packet N.NetPacketConn, dst []byte, size *int) error {
+	s := c.source
+	i := s.next
+	s.inPlace = true
+	defer func() { s.inPlace = false; clear(s.frames[i][:s.lengths[i]]) }()
+	// The cipher reads the exact same backing storage. Its original
+	// decoder owns replay checks, padding and authentication.
+	data := buf.With(s.frames[i])
+	from, err := packet.ReadPacket(data)
+	if err != nil {
+		return err
+	}
+	if s.next != i+1 || !from.IsIP() || from.Unwrap().AddrPort() != c.target {
+		return io.ErrUnexpectedEOF
+	}
+	if len(dst) < data.Len() {
+		return io.ErrShortBuffer
+	}
+	*size = copy(dst, data.Bytes())
+	return nil
 }

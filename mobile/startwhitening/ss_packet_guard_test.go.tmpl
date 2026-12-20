@@ -7,12 +7,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	shadowsocks "github.com/sagernet/sing-shadowsocks2"
@@ -26,6 +28,7 @@ import (
 // points below are the actual patched shipping shadowsocksDialer methods;
 // only the already-captured physical dialer is a private loopback fixture.
 type routerVPNSSPacketPeer struct {
+	target      string
 	listener    net.PacketConn
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -59,7 +62,7 @@ func (p *routerVPNSSPacketPeer) NewPacketConnection(_ context.Context, connectio
 	}()
 	stop := context.AfterFunc(p.ctx, func() { _ = connection.Close() })
 	defer stop()
-	if metadata.Destination.String() != "192.0.2.99:9999" {
+	if metadata.Destination.String() != p.target {
 		return errors.New("packet reference rejected another destination")
 	}
 	for {
@@ -83,6 +86,9 @@ func (p *routerVPNSSPacketPeer) NewPacketConnection(_ context.Context, connectio
 }
 
 func routerVPNStartSSPacketPeer(t *testing.T) (*routerVPNSSPacketPeer, string) {
+	return routerVPNStartSSPacketPeerFor(t, "192.0.2.99:9999")
+}
+func routerVPNStartSSPacketPeerFor(t *testing.T, target string) (*routerVPNSSPacketPeer, string) {
 	t.Helper()
 	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -96,7 +102,7 @@ func routerVPNStartSSPacketPeer(t *testing.T) (*routerVPNSSPacketPeer, string) {
 		t.Fatal("packet reference UDP send reserve", errors.Join(err, listener.Close()))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &routerVPNSSPacketPeer{listener: listener, ctx: ctx, cancel: cancel, connections: make(map[N.PacketConn]bool), processed: make(chan struct{}, 16)}
+	p := &routerVPNSSPacketPeer{target: target, listener: listener, ctx: ctx, cancel: cancel, connections: make(map[N.PacketConn]bool), processed: make(chan struct{}, 16)}
 	password := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{19}, 32))
 	service, err := shadowaead_2022.NewServiceWithPassword("2022-blake3-aes-256-gcm", password, 10, p, nil)
 	if err != nil {
@@ -601,5 +607,174 @@ func TestRouterVPNShadowsocksPacketWrongKey(t *testing.T) {
 	var timeout net.Error
 	if n != 0 || !errors.As(err, &timeout) || !timeout.Timeout() || peer.raw.Load() != 1 || peer.plain.Load() != 0 {
 		t.Fatal("wrong SS key escaped actual authentication", n, err, peer.raw.Load(), peer.plain.Load())
+	}
+}
+
+// The fixture returns an exact known batch to avoid timing-dependent
+// socket reads. The deployed reader drains only ready UDP records.
+type routerVPNSSFixtureDrain struct {
+	net.Conn
+	peer  netip.AddrPort
+	calls atomic.Int32
+	alter int
+}
+
+func (d *routerVPNSSFixtureDrain) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, []int) (int, error) {
+	if d != exact || d.peer != peer {
+		return nil
+	}
+	return func(b [][]byte, l []int) (int, error) {
+		d.calls.Add(1)
+		for i := range b {
+			n, err := d.Read(b[i])
+			if err != nil {
+				return 0, err
+			}
+			if d.alter == i+1 && n > 0 {
+				b[i][n-1] ^= 1
+			}
+			l[i] = n
+		}
+		return len(b), nil
+	}
+}
+func routerVPNSSFixtureReceive(t *testing.T, alter int) (net.Conn, *routerVPNSSFixtureDrain, func([][]byte, []int) (int, error)) {
+	t.Helper()
+	peer, password := routerVPNStartSSPacketPeerFor(t, "192.168.9.99:9999")
+	m, err := shadowsocks.CreateMethod(context.Background(), "2022-blake3-aes-256-gcm", shadowsocks.MethodOptions{Password: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lower := routerVPNSSPacketLower{peer.listener.LocalAddr().String()}
+	addr := M.ParseSocksaddr(lower.address)
+	c, err := lower.DialContext(context.Background(), "udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := &routerVPNSSFixtureDrain{Conn: c, peer: addr.AddrPort(), alter: alter}
+	t.Cleanup(func() { _ = c.Close() })
+	if e := c.SetDeadline(time.Now().Add(3 * time.Second)); e != nil {
+		t.Fatal(e)
+	}
+	h := &shadowsocksDialer{Adapter: outbound.NewAdapter("shadowsocks", "edge", []string{"udp"}, nil), method: m, dialer: lower, serverAddr: addr}
+	dest := M.ParseSocksaddr("192.0.2.99:9999")
+	mark := RouterVPNWithBoundServer(context.Background(), "edge")
+	if h.routerVPNPhysicalInput(context.Background(), raw, dest) != nil || h.routerVPNPhysicalInput(mark, raw, dest) != nil {
+		t.Fatal("permitted a public or unmarked path")
+	}
+	local := M.ParseSocksaddr("192.168.9.99:9999")
+	if h.routerVPNPhysicalInput(context.Background(), raw, local) != nil || h.routerVPNPhysicalInput(RouterVPNWithBoundServer(context.Background(), "other"), raw, local) != nil ||
+		h.routerVPNPhysicalInput(mark, c, local) != nil {
+		t.Fatal("missing peer ownership")
+	}
+	bound, ok := h.routerVPNPhysicalInput(mark, raw, local).(*routerVPNBoundPackets)
+	if !ok {
+		t.Fatal("missing fixed batch reader")
+	}
+	t.Cleanup(func() { _ = bound.Close() })
+	if bound.RouterVPNFixedDatagrams(mark, raw, local.AddrPort()) != nil || bound.RouterVPNFixedDatagrams(mark, bound, dest.AddrPort()) != nil {
+		t.Fatal("incorrect owner or address")
+	}
+	cancelled, cancel := context.WithCancel(mark)
+	cancel()
+	if bound.RouterVPNFixedDatagrams(cancelled, bound, local.AddrPort()) != nil {
+		t.Fatal("cancelled reader")
+	}
+	return bound, raw, bound.RouterVPNFixedDatagrams(mark, bound, local.AddrPort())
+}
+
+func TestRouterVPNShadowsocksBoundBatch(t *testing.T) {
+	for _, alter := range []int{0, 1, 2, 3, 4} {
+		c, raw, receive := routerVPNSSFixtureReceive(t, alter)
+		if receive == nil {
+			t.Fatal("no receiver")
+		}
+		parts := [][]byte{bytes.Repeat([]byte("a"), 1312), {1, 2, 3}, bytes.Repeat([]byte("b"), 1192), bytes.Repeat([]byte("c"), 112)}
+		bufs := make([][]byte, len(parts))
+		sizes := make([]int, len(parts))
+		for i, p := range parts {
+			n, e := c.Write(p)
+			if e != nil || n != len(p) {
+				t.Fatalf("send %d %v", n, e)
+			}
+			bufs[i] = make([]byte, len(p))
+		}
+		if _, e := receive(bufs, sizes[:2]); e == nil || raw.calls.Load() != 0 {
+			t.Fatal("read into short size list")
+		}
+		n, e := receive(bufs, sizes)
+		want := 4
+		if alter > 0 {
+			want = alter - 1
+		}
+		if n != want || (alter == 1) != (e != nil) {
+			t.Fatalf("alter %d: got %d, %v", alter, n, e)
+		}
+		for i := 0; i < n; i++ {
+			if sizes[i] != len(parts[i]) || !bytes.Equal(bufs[i], parts[i]) {
+				t.Fatal("reordered or modified response")
+			}
+		}
+		for i := n; i < len(bufs); i++ {
+			if !bytes.Equal(bufs[i], make([]byte, len(bufs[i]))) {
+				t.Fatal("unauthenticated suffix")
+			}
+		}
+		if alter > 1 {
+			if n, e := receive(bufs, sizes); e == nil || n != 0 {
+				t.Fatal("missing delayed error")
+			}
+		}
+		if alter > 0 && alter < len(parts) {
+			k := alter
+			if alter == 2 {
+				n, err := c.Read(bufs[k])
+				if err != nil || n != len(parts[k]) || !bytes.Equal(bufs[k], parts[k]) {
+					t.Fatal("scalar tail lost", n, err)
+				}
+				k++
+			}
+			n, err := receive(bufs[k:], sizes[k:])
+			if err != nil || n != len(parts)-k {
+				t.Fatal("valid suffix lost", alter, n, err)
+			}
+			for j := k; j < len(parts); j++ {
+				if sizes[j] != len(parts[j]) || !bytes.Equal(bufs[j], parts[j]) {
+					t.Fatal("suffix order", j)
+				}
+			}
+		}
+		if raw.calls.Load() != 1 {
+			t.Fatal("extra read")
+		}
+		if e := c.Close(); e != nil {
+			t.Fatal(e)
+		}
+		if n, e := receive(bufs, sizes); !errors.Is(e, net.ErrClosed) || n != 0 {
+			t.Fatal("retired batch")
+		}
+	}
+}
+
+func TestRouterVPNShadowsocksReleaseBadFrameTail(t *testing.T) {
+	c, _, receive := routerVPNSSFixtureReceive(t, 2)
+	for i := 0; i < 4; i++ {
+		if _, err := c.Write([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bufs := [][]byte{{0}, {0}, {0}, {0}}
+	if n, e := receive(bufs, make([]int, 4)); n != 1 || e != nil {
+		t.Fatal(n, e)
+	}
+	b := c.(*routerVPNBoundPackets)
+	if b.source.end-b.source.next != 2 || b.source.pending == nil {
+		t.Fatal("missing encrypted suffix")
+	}
+	if e := c.Close(); e != nil {
+		t.Fatal(e)
+	}
+	if b.source.end != 0 || b.source.pending != nil || b.source.frames[0] != nil {
+		t.Fatal("retired ciphertext")
 	}
 }

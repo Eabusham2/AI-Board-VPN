@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +33,7 @@ type TransportResult struct {
 	Mode          string    `json:"mode"`
 	Phase         string    `json:"phase"`
 	Failure       string    `json:"failure,omitempty"`
+	FailureKind   string    `json:"failure_kind,omitempty"`
 	TUN           bool      `json:"client_tun"`
 	Uplink        bool      `json:"used_enrolled_transport"`
 	Streams       int       `json:"streams"`
@@ -53,6 +55,43 @@ type TransportResult struct {
 func (r *TransportResult) Fail(stage string) {
 	r.OK = false
 	r.Failure = stage
+}
+
+var (
+	errTransportDigest   = errors.New("fixed response did not match")
+	errTransportResponse = errors.New("unexpected response metadata")
+)
+
+// An explicit lab failure may report a narrow reason, never the underlying
+// network error string. Those strings can contain an address or a URL.
+func transportFailureKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, errTransportResponse):
+		return "response"
+	case errors.Is(err, errTransportDigest):
+		return "integrity"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.Is(err, syscall.EPIPE):
+		return "broken-pipe"
+	case errors.Is(err, syscall.ENOBUFS):
+		return "buffer"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+		return "closed"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return "partial"
+	case errors.Is(err, io.ErrNoProgress):
+		return "no-data"
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return "timeout"
+	}
+	return "transport"
 }
 
 type transportSession struct {
@@ -99,7 +138,11 @@ func (m TransportMeasurement) connect(ctx context.Context, dial TransportDial, c
 const transportBodySize = 16 << 20
 
 func (s *transportSession) request(path string, size int64) (*http.Response, error) {
-	if _, err := fmt.Fprintf(s.Conn, "GET %s HTTP/1.1\r\nHost: %s:18086\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n", path, s.host); err != nil {
+	connection := "keep-alive"
+	if path == "/healthz?complete" {
+		connection = "close"
+	}
+	if _, err := fmt.Fprintf(s.Conn, "GET %s HTTP/1.1\r\nHost: %s:18086\r\nAccept-Encoding: identity\r\nConnection: %s\r\n\r\n", path, s.host, connection); err != nil {
 		return nil, err
 	}
 	res, err := http.ReadResponse(s.reader, &http.Request{Method: "GET"})
@@ -107,10 +150,10 @@ func (s *transportSession) request(path string, size int64) (*http.Response, err
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK || len(res.Header.Values("X-AI-Board-Benchmark")) != 1 ||
-		res.Header.Get("X-AI-Board-Benchmark") != s.nonce || res.ContentLength != size || res.Close || len(res.TransferEncoding) != 0 {
+		res.Header.Get("X-AI-Board-Benchmark") != s.nonce || res.ContentLength != size || (res.Close && connection != "close") || len(res.TransferEncoding) != 0 {
 		_ = s.Conn.Close()
 		_ = res.Body.Close()
-		return nil, ErrTransportMeasurement
+		return nil, errTransportResponse
 	}
 	return res, nil
 }
@@ -133,6 +176,28 @@ func (s *transportSession) probe(path string) (float64, error) {
 	return elapsed, nil
 }
 
+// Finish an already authenticated request before retiring its graph. A
+// successful last body alone does not mean that the peer's FIN made it
+// back through the tunnel. A failed or incomplete final request remains a
+// failure. This is outside the transfer window and takes no socket samples.
+func (s *transportSession) finish() error {
+	if err := s.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := s.probe("/healthz?complete"); err != nil {
+		return err
+	}
+	_, err := s.reader.ReadByte()
+	switch err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errTransportResponse
+	default:
+		return err
+	}
+}
+
 func (s *transportSession) fixed(i int, buf []byte) (int64, error) {
 	res, err := s.request(fmt.Sprintf("/fixed/%d", i), transportBodySize)
 	if err != nil {
@@ -141,8 +206,14 @@ func (s *transportSession) fixed(i int, buf []byte) (int64, error) {
 	defer res.Body.Close()
 	dig := sha256.New()
 	n, err := io.CopyBuffer(dig, res.Body, buf)
-	if err != nil || n != transportBodySize || res.Header.Get("X-AI-Board-Body-SHA256") != hex.EncodeToString(dig.Sum(nil)) {
-		return n, ErrTransportMeasurement
+	if err != nil {
+		return n, err
+	}
+	if n != transportBodySize {
+		return n, io.ErrUnexpectedEOF
+	}
+	if res.Header.Get("X-AI-Board-Body-SHA256") != hex.EncodeToString(dig.Sum(nil)) {
+		return n, errTransportDigest
 	}
 	return n, nil
 }
@@ -177,8 +248,11 @@ func (s *transportSession) transfer(begin, end time.Time, stability bool) (int64
 			}
 			break
 		}
-		if err != nil || n == 0 {
-			return total, io.ErrUnexpectedEOF
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrNoProgress
 		}
 		if !now.Before(begin) {
 			total += int64(n)
@@ -334,14 +408,20 @@ func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Contex
 	begin := time.Now().Add(250 * time.Millisecond)
 	end := begin.Add(time.Duration(m.Seconds) * time.Second)
 	r.Bytes = make([]int64, m.Streams)
-	failures := make([]error, m.Streams)
+	// Keep the first error that initiated shutdown. The other transfers
+	// and probes can all see a secondary close at the same time.
+	var first sync.Once
+	var transferErr error
+	var loadedSum float64
 	var wg sync.WaitGroup
 	for i, s := range streams {
 		wg.Add(1)
 		go func(i int, s *transportSession) {
 			defer wg.Done()
-			r.Bytes[i], failures[i] = s.transfer(begin, end, stability)
-			if failures[i] != nil {
+			n, err := s.transfer(begin, end, stability)
+			r.Bytes[i] = n
+			if err != nil {
+				first.Do(func() { transferErr = err })
 				cancel()
 			}
 		}(i, s)
@@ -357,12 +437,12 @@ func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Contex
 			}
 			ms, err := control.health()
 			if err != nil {
-				r.Fail("loaded")
+				first.Do(func() { r.Fail("loaded"); r.FailureKind = transportFailureKind(err) })
 				cancel()
 				break
 			}
 			r.Loaded = append(r.Loaded, ms)
-			r.LoadedMS += ms
+			loadedSum += ms
 			at = at.Add(100 * time.Millisecond)
 			if at.Before(time.Now()) {
 				at = time.Now().Add(20 * time.Millisecond)
@@ -370,11 +450,10 @@ func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Contex
 		}
 	}
 	wg.Wait()
-	for _, err := range failures {
-		if err != nil {
-			r.Fail("transfer")
-			return
-		}
+	if transferErr != nil {
+		r.Fail("transfer")
+		r.FailureKind = transportFailureKind(transferErr)
+		return
 	}
 	if r.Failure != "" || ctx.Err() != nil {
 		if r.Failure == "" {
@@ -386,9 +465,10 @@ func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Contex
 		// Confirm consumption on every existing stream before shutdown.
 		// An observation taken on the next request includes ACK completion
 		// for the final body even if a close notification arrives late.
-		for _, s := range append(streams, control) {
-			if _, err := s.probe("/healthz?complete"); err != nil {
+		for _, s := range streams {
+			if err := s.finish(); err != nil {
 				r.Fail("completion")
+				r.FailureKind = transportFailureKind(err)
 				return
 			}
 		}
@@ -399,10 +479,18 @@ func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Contex
 			return
 		}
 		r.Seconds = end.Sub(begin).Seconds()
-		r.LoadedMS /= float64(len(r.Loaded))
+		r.LoadedMS = loadedSum / float64(len(r.Loaded))
 		for _, n := range r.Bytes {
 			r.Mbps += float64(n) * 8 / (1e6 * r.Seconds)
 		}
+	}
+	// The existing control stream is the last exchange on the path.
+	// A materialized mean and rate require successful completion.
+	if err := control.finish(); err != nil {
+		r.Fail("completion")
+		r.FailureKind = transportFailureKind(err)
+		r.Mbps, r.LoadedMS = 0, 0
+		return
 	}
 	r.OK = true
 }

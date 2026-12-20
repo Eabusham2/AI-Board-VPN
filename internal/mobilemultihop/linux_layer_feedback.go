@@ -11,6 +11,7 @@ import (
 // It never authorizes a network dial, changes the layer order, or selects a peer.
 type LinuxLayerFeedback struct {
 	PacketExit       bool
+	DatagramRoot     string
 	PacketStream     bool
 	ReadyOwners      [common.CustomTransportMaximum]string
 	LayeredTCP       [common.CustomTransportMaximum]string
@@ -21,17 +22,18 @@ type LinuxLayerFeedback struct {
 }
 
 type linuxLayer struct {
-	Tag           string `json:"tag"`
-	Type          string `json:"type"`
-	Mode          string `json:"mode"`
-	Detour        string `json:"detour"`
-	QUIC          bool   `json:"quic"`
-	TCP           string `json:"tcp"`
-	UDP           string `json:"udp"`
-	Method        string `json:"method"`
-	Server        string `json:"server"`
-	Plugin        string `json:"plugin"`
-	PluginOptions string `json:"plugin_opts"`
+	Tag           string          `json:"tag"`
+	Type          string          `json:"type"`
+	Mode          string          `json:"mode"`
+	Detour        string          `json:"detour"`
+	QUIC          bool            `json:"quic"`
+	TCP           string          `json:"tcp"`
+	UDP           string          `json:"udp"`
+	Method        string          `json:"method"`
+	Server        string          `json:"server"`
+	Plugin        string          `json:"plugin"`
+	PluginOptions string          `json:"plugin_opts"`
+	Multiplex     json.RawMessage `json:"multiplex"`
 	UDPOverTCP    *struct {
 		Enabled bool `json:"enabled"`
 		Version int  `json:"version"`
@@ -138,6 +140,15 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			}
 		case "wireguard", AmneziaType, PQType:
 			packet = true
+			// Any packet endpoint on the validated path can use its adjacent
+			// physical Shadowsocks reader. Keep streams, multiplexed,
+			// and further nested carriers independent of this hint.
+			if raw, found := nodes[next]; found && next != "" && next != "proxy" &&
+				(n.Type != PQType || IsPQMode(n.Mode)) && raw.Type == "shadowsocks" && raw.Detour == "" &&
+				raw.Method == "2022-blake3-aes-256-gcm" && raw.Plugin == "" &&
+				raw.PluginOptions == "" && raw.UDPOverTCP == nil && raw.Multiplex == nil {
+				hints.DatagramRoot = next
+			}
 			// Apply round-trip feedback to the packet owner's own TCP
 			// connections, including UDP Shadowsocks and custom carriers.
 			// Fast frame I/O below remains restricted to connected UoT.

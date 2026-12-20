@@ -20,6 +20,14 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+type nodeQUICReaderKey struct{}
+
+// WithNodeQUICReader marks a verified primary Hysteria2 physical owner.
+// It creates no route and cannot grant a new file descriptor.
+func WithNodeQUICReader(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nodeQUICReaderKey{}, true)
+}
+
 type NodePhysicalOutbound struct {
 	outbound.Adapter
 	mu      sync.Mutex
@@ -121,7 +129,13 @@ func (o *NodePhysicalOutbound) DialContext(ctx context.Context, network string, 
 	if err != nil {
 		return nil, err
 	}
-	return broker.DialContext(ctx, network, destination.String())
+	conn, err := broker.DialContext(ctx, network, destination.String())
+	if err == nil && runtime.GOOS == "darwin" && o.ctx.Value(nodeQUICReaderKey{}) == true && network == "udp" {
+		if owner, ok := conn.(interface{ RouterVPNQUICReader(netip.AddrPort) net.Conn }); ok {
+			return owner.RouterVPNQUICReader(destination.AddrPort()), nil
+		}
+	}
+	return conn, err
 }
 
 func (o *NodePhysicalOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

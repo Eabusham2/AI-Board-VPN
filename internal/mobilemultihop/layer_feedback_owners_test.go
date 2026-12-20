@@ -67,3 +67,44 @@ func TestFlowHintsFollowAuthenticatedEdgeAcrossPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestPhysicalShadowsocksOwnerAdmission(t *testing.T) {
+	for _, mode := range []string{"wg-pq", "awg2-pq", "wireguard", AmneziaType} {
+		ep := map[string]any{"type": mode, "tag": "proxy", "detour": "inner"}
+		if IsPQMode(mode) {
+			ep["type"] = PQType
+			ep["mode"] = mode
+		}
+		mid := map[string]any{"tag": "inner", "type": "shadowsocks", "method": "2022-blake3-aes-256-gcm"}
+		graph := map[string]any{"route": map[string]string{"final": "proxy"}, "endpoints": []any{ep}, "outbounds": []any{mid}}
+		read := func() LinuxLayerFeedback {
+			raw, _ := json.Marshal(graph)
+			return linuxLayerFeedback(string(raw), "custom")
+		}
+		if h := read(); h.DatagramRoot != "inner" || h.PacketStream || !h.PacketExit {
+			t.Fatalf("missing physical edge for %s: %+v", mode, h)
+		}
+		for k, v := range map[string]any{"method": "other", "plugin": "v2ray-plugin", "plugin_opts": "tls", "udp_over_tcp": map[string]any{"enabled": true, "version": 2}, "detour": "missing", "multiplex": map[string]any{"enabled": true}} {
+			old, present := mid[k]
+			mid[k] = v
+			if read().DatagramRoot != "" {
+				t.Fatalf("unexpected physical grant on %s through %s", mode, k)
+			}
+			if present {
+				mid[k] = old
+			} else {
+				delete(mid, k)
+			}
+		}
+		ep["tag"] = "unit"
+		pre := map[string]any{"type": "routervpn-xray", "tag": "proxy", "detour": "unit"}
+		graph["outbounds"] = []any{mid, pre}
+		if h := read(); h.DatagramRoot != "inner" || h.PacketExit {
+			t.Fatal("missing raw physical edge after a separate proxy")
+		}
+		ep["type"] = "naive"
+		if read().DatagramRoot != "" {
+			t.Fatal("no packet endpoint")
+		}
+	}
+}
