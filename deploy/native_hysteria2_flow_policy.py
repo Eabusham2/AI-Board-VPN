@@ -17,7 +17,8 @@ _spec.loader.exec_module(OWNER)
 
 OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
-PREPARED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
+PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
+PREPARED = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
@@ -204,6 +205,183 @@ func routerVPNParallelOptions(o option.Hysteria2OutboundOptions) bool {
 ORDERED_PATCH = {'guards': {OUTBOUND: 'f13e73810d3eeca55851fcb29fd76d3bdf704164'}, 'patches': {OUTBOUND: ORDERED_EDITS}}
 
 
+EDGE_PATCH = {'guards': {OUTBOUND: '2c4b6d28e6a41cd8d6f6b91706164664f63bcad8'}, 'patches': {OUTBOUND: (
+    ('''type Outbound struct {
+	outbound.Adapter
+	logger      logger.ContextLogger
+	client      *hysteria2.Client
+	flows       *hysteria2.RouterVPNFlowPair
+	orderedPeer M.Socksaddr
+}
+
+''',
+     '''type Outbound struct {
+	outbound.Adapter
+	logger        logger.ContextLogger
+	client        *hysteria2.Client
+	flows         *hysteria2.RouterVPNFlowPair
+	orderedPeer   M.Socksaddr
+	orderedParent string
+}
+
+'''),
+    ('''	var flows *hysteria2.RouterVPNFlowPair
+	orderedPeer := routerVPNOrderedPeer(ctx, tag, options)
+	if (routerVPNParallelTCP(tag, options) || orderedPeer.IsValid()) && common.Contains(networkList, N.NetworkTCP) {
+		flows, err = hysteria2.NewRouterVPNFlowPair(client, clientOptions, !orderedPeer.IsValid() && !clientOptions.UDPDisabled)
+''',
+     '''	var flows *hysteria2.RouterVPNFlowPair
+	orderedPeer := routerVPNOrderedPeer(ctx, tag, options)
+	var orderedParent string
+	if orderedPeer.IsValid() {
+		orderedParent = ctx.Value(routerVPNChildKey{}).(routerVPNChild).parent
+	}
+	if (routerVPNParallelTCP(tag, options) || orderedPeer.IsValid()) && common.Contains(networkList, N.NetworkTCP) {
+		flows, err = hysteria2.NewRouterVPNFlowPair(client, clientOptions, !orderedPeer.IsValid() && !clientOptions.UDPDisabled)
+'''),
+    ('''	}
+	return &Outbound{
+		Adapter:     outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		logger:      logger,
+		client:      client,
+		flows:       flows,
+		orderedPeer: orderedPeer,
+	}, nil
+}
+''',
+     '''	}
+	return &Outbound{
+		Adapter:       outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		logger:        logger,
+		client:        client,
+		flows:         flows,
+		orderedPeer:   orderedPeer,
+		orderedParent: orderedParent,
+	}, nil
+}
+'''),
+    ('''type routerVPNChildKey struct{}
+type routerVPNChild struct {
+	tls          *option.OutboundTLSOptions
+	target, peer M.Socksaddr
+	detour       string
+}
+
+''',
+     '''type routerVPNChildKey struct{}
+type routerVPNChild struct {
+	parent, carrier string
+	tls             *option.OutboundTLSOptions
+	target, peer    M.Socksaddr
+	detour          string
+}
+
+'''),
+    ('''	return context.WithValue(ctx, routerVPNChildKey{}, routerVPNChild{
+		tls: child.TLS, target: child.ServerOptions.Build(), peer: ss.ServerOptions.Build(), detour: child.Detour,
+	})
+}
+
+func routerVPNOrderedPeer(ctx context.Context, tag string, o option.Hysteria2OutboundOptions) M.Socksaddr {
+	if tag == routerVPNChildTag && routerVPNParallelOptions(o) {
+		c, ok := ctx.Value(routerVPNChildKey{}).(routerVPNChild)
+		if ok && c.tls == o.TLS && c.target == o.ServerOptions.Build() && c.detour == o.Detour {
+			return c.peer
+		}
+''',
+     '''	return context.WithValue(ctx, routerVPNChildKey{}, routerVPNChild{
+		tls: child.TLS, target: child.ServerOptions.Build(), peer: ss.ServerOptions.Build(), detour: child.Detour,
+		parent: "proxy", carrier: routerVPNChildTag,
+	})
+}
+
+// Bind a verified Shadowsocks -> Hysteria2 edge to the exact protected
+// carrier. The two tags come from the retained graph's application path.
+func RouterVPNWithStreamEdge(ctx context.Context, graph option.Options, layer, root, parent, carrier string) context.Context {
+	const physical = "routervpn-node-physical-egress"
+	if ctx == nil || ctx.Err() != nil || graph.Route == nil || graph.Route.Final != "proxy" ||
+		parent == "" || carrier == "" || parent == carrier || parent == physical || carrier == physical {
+		return ctx
+	}
+	var ss *option.ShadowsocksOutboundOptions
+	var child *option.Hysteria2OutboundOptions
+	var found, start bool
+	for _, row := range graph.Outbounds {
+		switch row.Tag {
+		case parent:
+			if ss != nil || row.Type != "shadowsocks" {
+				return ctx
+			}
+			ss, _ = row.Options.(*option.ShadowsocksOutboundOptions)
+			if ss == nil {
+				return ctx
+			}
+		case carrier:
+			if child != nil || row.Type != "hysteria2" {
+				return ctx
+			}
+			child, _ = row.Options.(*option.Hysteria2OutboundOptions)
+			if child == nil {
+				return ctx
+			}
+		case "start-layer-aes":
+			if start || row.Type != "routervpn-direct-aes" {
+				return ctx
+			}
+			start = true
+		case physical:
+			if found || row.Type != "routervpn-desktop-node-physical" {
+				return ctx
+			}
+			found = true
+		}
+	}
+	if !found || ss == nil || child == nil || ss.Detour != carrier || ss.Method != "2022-blake3-aes-256-gcm" ||
+		ss.Password == "" || ss.ServerPort == 0 || !ss.ServerOptions.Build().IsIP() ||
+		ss.Plugin != "" || ss.PluginOptions != "" || ss.Multiplex != nil || ss.UDPOverTCP != nil || ss.Network != "" ||
+		!routerVPNParallelOptions(*child) || child.ServerPort == 0 || !child.ServerOptions.Build().IsIP() ||
+		child.Network != "" || child.DomainResolver != nil {
+		return ctx
+	}
+	switch layer {
+	case "", "off":
+		if start || root != carrier || child.Detour != physical {
+			return ctx
+		}
+	case "direct-aes-256-gcm":
+		if !start || root != "start-layer-aes" || child.Detour != root || child.Server != "127.0.0.1" {
+			return ctx
+		}
+	default:
+		return ctx
+	}
+	return context.WithValue(ctx, routerVPNChildKey{}, routerVPNChild{
+		tls: child.TLS, target: child.ServerOptions.Build(), peer: ss.ServerOptions.Build(), detour: child.Detour,
+		parent: parent, carrier: carrier,
+	})
+}
+
+func routerVPNOrderedPeer(ctx context.Context, tag string, o option.Hysteria2OutboundOptions) M.Socksaddr {
+	if ctx != nil && ctx.Err() == nil && routerVPNParallelOptions(o) {
+		c, ok := ctx.Value(routerVPNChildKey{}).(routerVPNChild)
+		if ok && c.carrier == tag && c.parent != "" && c.tls == o.TLS && c.target == o.ServerOptions.Build() && c.detour == o.Detour {
+			return c.peer
+		}
+'''),
+    ('''	}
+	meta := adapter.ContextFrom(ctx)
+	return destination == h.orderedPeer && meta != nil && meta.Outbound == "proxy" &&
+		meta.Destination.IsValid() && meta.Destination.Port != 0 &&
+		meta.Destination.Port != 53 && meta.Destination.Port != 853
+''',
+     '''	}
+	meta := adapter.ContextFrom(ctx)
+	return destination == h.orderedPeer && meta != nil && meta.Outbound == h.orderedParent &&
+		meta.Destination.IsValid() && meta.Destination.Port != 0 &&
+		meta.Destination.Port != 53 && meta.Destination.Port != 853
+'''),
+)}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -235,9 +413,13 @@ def plan(vendor):
     path = owned(vendor, OUTBOUND)
     raw = path.read_bytes()
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
+    supplied = raw
+    if prepared:
+        raw = OWNER.transform(EDGE_PATCH, OUTBOUND, raw, reverse=True)
+    ordered = hashlib.sha256(raw).hexdigest() == PRIOR_ORDERED
     if hashlib.sha256(raw).hexdigest() == SHARED:
         raw = OWNER.transform(dict(ORDERED_PATCH, patches={OUTBOUND: ORDERED_EDITS[1:]}), OUTBOUND, raw, reverse=True)
-    previous = OWNER.transform(ORDERED_PATCH, OUTBOUND, raw, reverse=True) if prepared else raw
+    previous = OWNER.transform(ORDERED_PATCH, OUTBOUND, raw, reverse=True) if ordered else raw
     upgrading = hashlib.sha256(previous).hexdigest() == PREVIOUS
     original = OWNER.transform(CORE_PATCH, OUTBOUND, previous, reverse=True) if upgrading else previous
     if hashlib.sha256(original).hexdigest() != ORIGINAL:
@@ -246,7 +428,10 @@ def plan(vendor):
     if hashlib.sha256(standard).hexdigest() != PREVIOUS:
         raise ValueError('Native Hysteria2 primary policy changed')
     expected = OWNER.transform(ORDERED_PATCH, OUTBOUND, standard)
-    if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != raw:
+    if hashlib.sha256(expected).hexdigest() != PRIOR_ORDERED:
+        raise ValueError('Native Hysteria2 ordered baseline changed')
+    expected = OWNER.transform(EDGE_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
 
@@ -267,6 +452,14 @@ def upgrade_pair(vendor, spec):
     before = path.read_bytes()
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
+    if hashlib.sha256(before).hexdigest() == PRIOR_ORDERED:
+        if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
+            raise ValueError('Wrong Hysteria2 ownership helper for this revision')
+        OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
+        if path.read_bytes() != before:
+            raise ValueError('Hysteria2 outbound changed during upgrade')
+        path.write_bytes(expected)
+        return True
     if hashlib.sha256(old).hexdigest() != SHARED_HELPER_SHA256:
         raise ValueError('Unexpected previous Hysteria2 flow helper')
     helper.write_bytes(template)

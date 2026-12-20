@@ -1,0 +1,147 @@
+package mobilemultihop
+
+import (
+	"encoding/json"
+	"router-vpn/internal/common"
+	"router-vpn/internal/nativecomposite"
+)
+
+// LinuxLayerFeedback describes performance hints on the selected application path.
+// It never authorizes a network dial, changes the layer order, or selects a peer.
+type LinuxLayerFeedback struct {
+	PacketExit       bool
+	PacketStream     bool
+	DirectPacketMode string
+	StreamParent     string
+	StreamCarrier    string
+}
+
+type linuxLayer struct {
+	Tag        string `json:"tag"`
+	Type       string `json:"type"`
+	Mode       string `json:"mode"`
+	Detour     string `json:"detour"`
+	QUIC       bool   `json:"quic"`
+	TCP        string `json:"tcp"`
+	UDP        string `json:"udp"`
+	UDPOverTCP *struct {
+		Enabled bool `json:"enabled"`
+		Version int  `json:"version"`
+	} `json:"udp_over_tcp"`
+}
+
+// Use the original sealed node only. The desktop graph can also contain
+// imported proxies or a platform dialer. Neither can authorize a hint by tag.
+func (p *DesktopNodePolicy) LinuxLayerFeedbackFor(sealed string) LinuxLayerFeedback {
+	raw, meta, capture, err := p.ReadValidated()
+	if err != nil || raw != sealed || meta.TargetOS != "linux" || meta.Mode != capture.Mode ||
+		(meta.KillSwitchPolicy != "on-connect" && meta.KillSwitchPolicy != "always") ||
+		meta.AppTCP || meta.FinalTag != "proxy" || len(capture.PhysicalRoots) == 0 || p.original == nil {
+		return LinuxLayerFeedback{}
+	}
+	// Fast and Strong use the same endpoint type. Only the captured unit can
+	// distinguish them, since all padding and header options are user specific.
+	first := p.original.mode
+	if order, ok := p.original.profile["custom_transports"].([]any); p.original.mode == "custom" && ok && len(order) > 0 {
+		first, _ = order[0].(string)
+	}
+	return linuxLayerFeedback(p.original.config, first)
+}
+
+func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
+	var g struct {
+		Route struct {
+			Final string `json:"final"`
+		} `json:"route"`
+		Endpoints []linuxLayer `json:"endpoints"`
+		Outbounds []linuxLayer `json:"outbounds"`
+	}
+	if json.Unmarshal([]byte(config), &g) != nil || g.Route.Final == "" || len(g.Endpoints) > 32 || len(g.Outbounds) > 32 {
+		return LinuxLayerFeedback{}
+	}
+	nodes := make(map[string]linuxLayer, len(g.Endpoints)+len(g.Outbounds))
+	for _, items := range [][]linuxLayer{g.Endpoints, g.Outbounds} {
+		for _, n := range items {
+			if _, seen := nodes[n.Tag]; seen || n.Tag == "" {
+				return LinuxLayerFeedback{}
+			}
+			nodes[n.Tag] = n
+		}
+	}
+	n, ok := nodes[g.Route.Final]
+	if !ok {
+		return LinuxLayerFeedback{}
+	}
+	var hints LinuxLayerFeedback
+	// The interface can offer ECN to forwarded application packets. A
+	// packet carrier below a terminating proxy does not own the inner TCP.
+	switch n.Type {
+	case "wireguard", AmneziaType:
+		hints.PacketExit = true
+	case PQType:
+		if !IsPQMode(n.Mode) {
+			return LinuxLayerFeedback{}
+		}
+		hints.PacketExit = true
+	}
+	packet := false // Begin at the application's TCP side of the graph.
+	for i := 0; ; i++ {
+		if i >= len(nodes) {
+			return LinuxLayerFeedback{}
+		}
+		next := n.Detour
+		switch n.Type {
+		case nativecomposite.Type:
+			if packet {
+				next = n.UDP
+			} else {
+				next = n.TCP
+			}
+			if next == "" {
+				return LinuxLayerFeedback{}
+			}
+		case "wireguard", AmneziaType, PQType:
+			packet = true
+			if i == 0 && next != "" && nodes[next].Type == common.DirectAESOutbound && nodes[next].Detour == "" {
+				switch n.Type {
+				case "wireguard":
+					hints.DirectPacketMode = "wg"
+				case PQType:
+					hints.DirectPacketMode = n.Mode
+				case AmneziaType:
+					if first == "awg2-fast" || first == "awg2-strong" {
+						hints.DirectPacketMode = first
+					}
+				}
+			}
+		case "shadowsocks", "naive":
+			versioned := n.UDPOverTCP != nil && n.UDPOverTCP.Enabled && n.UDPOverTCP.Version == 2
+			if packet && versioned {
+				hints.PacketStream = hints.PacketExit
+				packet = false
+			}
+			if n.Type == "naive" {
+				packet = n.QUIC
+			}
+			// An ordinary Shadowsocks TCP receiver can own parallel transfers.
+			// A packet stream already has one ordered authenticated association.
+			if n.Type == "shadowsocks" && !packet && !versioned && next != "" && nodes[next].Type == "hysteria2" {
+				hints.StreamParent = n.Tag
+				hints.StreamCarrier = next
+			}
+		case "hysteria2":
+			packet = true
+		case "routervpn-xray":
+			packet = false
+		}
+		if next == "" {
+			break
+		}
+		child, exists := nodes[next]
+		if !exists {
+			return LinuxLayerFeedback{}
+		}
+		n = child
+	}
+	return hints
+}

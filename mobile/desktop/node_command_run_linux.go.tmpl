@@ -364,41 +364,36 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 	if err != nil {
 		return err
 	}
-	// The generated CUSTOM tag is insufficient on its own. Bind the child
-	// only to this authenticated parent's exact, freshly validated node.
-	if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok && len(parsed.Outbounds) >= 2 &&
-		parsed.Outbounds[1].Tag == "routervpn-custom-1-proxy" {
-		sealed, meta, _, readErr := node.ReadValidated()
-		if readErr != nil || sealed != string(parsed.RawMessage) {
-			return routerVPNExternalFailure
-		}
-		if meta.Mode == "custom" && meta.TargetOS == "linux" && meta.FinalTag == "proxy" && len(meta.Roots) == 1 {
-			graph = hysteria2.RouterVPNWithOrderedShadowsocks(graph, parsed, meta.StartLayer, meta.Roots[0].Tag)
-		}
-	}
 	// Imported graphs may also name their interface router-vpn. Only the
 	// captured single-node family opts its own Linux system stack in.
 	if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
 		graph = tun.RouterVPNWithLocalWindow(graph)
 		sealed, meta, capture, err := node.ReadValidated()
+		if err != nil || sealed != string(parsed.RawMessage) {
+			return routerVPNExternalFailure
+		}
 		// Bind both hints to the original protected node, never to an
 		// interface name, address, port or user-supplied outbound tag.
-		if err == nil && sealed == string(parsed.RawMessage) &&
-			meta.TargetOS == "linux" && meta.Mode == capture.Mode &&
+		if meta.TargetOS == "linux" && meta.Mode == capture.Mode &&
 			(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
 			!meta.AppTCP && meta.FinalTag == "proxy" && len(capture.PhysicalRoots) > 0 {
-			graph = tun.RouterVPNWithStreamReplies(graph, meta.Mode, meta.StartLayer)
-			maxNode := mobilemultihop.MAXMode(meta.Mode)
-			if maxNode && capture.LinuxMAXTCPFeedback {
+			hints := node.LinuxLayerFeedbackFor(sealed)
+			if hints.StreamParent != "" && len(meta.Roots) == 1 {
+				graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
+			}
+			if !hints.PacketExit {
+				graph = tun.RouterVPNWithStreamReplies(graph, meta.Mode, meta.StartLayer)
+			}
+			if hints.PacketStream && capture.LinuxMAXTCPFeedback {
 				graph = tun.RouterVPNWithMAXRouteWindow(graph)
 			}
-			// MAX (including an outer Start Layer) retains a PQ WG/AWG base.
-			if maxNode || mobilemultihop.NodeMultihopPacketExitMode(meta.Mode) {
+			// Route feedback follows the application-facing endpoint.
+			if hints.PacketExit {
 				graph = tun.RouterVPNWithRouteECN(graph)
-				// The outer data queue is shared only by this node's verified packet
-				// path. Leave imported graphs, nested stacks and other transports alone.
-				if !maxNode && meta.StartLayer == "direct-aes-256-gcm" && len(capture.PhysicalRoots) == 1 && capture.PhysicalRoots[0].Type == "routervpn-direct-aes" {
-					switch meta.Mode {
+				// Apply pressure feedback only when the packet exit directly owns
+				// the protected physical carrier. A nested gateway cannot opt in.
+				if hints.DirectPacketMode != "" && meta.StartLayer == "direct-aes-256-gcm" && len(capture.PhysicalRoots) == 1 && capture.PhysicalRoots[0].Type == "routervpn-direct-aes" {
+					switch hints.DirectPacketMode {
 					case "awg2-strong":
 						graph = directaes.WithPacketExit(graph)
 						graph = routervpnamnezia.WithReadyReceive(graph)
