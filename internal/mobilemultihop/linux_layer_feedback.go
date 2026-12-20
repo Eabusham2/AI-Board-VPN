@@ -61,7 +61,7 @@ func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) Linux
 	if order, ok := p.original.profile["custom_transports"].([]any); p.original.mode == "custom" && ok && len(order) > 0 {
 		first, _ = order[0].(string)
 	}
-	return p.original.desktopPacketHints(linuxLayerFeedback(p.original.config, first), meta.DeviceFixedMTU)
+	return p.original.desktopLaunchFeedback(first, target, meta.DeviceFixedMTU)
 }
 
 // LinuxPhysicalTransportFor returns the transport that actually owns the
@@ -187,7 +187,9 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			if n.Type == "naive" {
 				packet = n.QUIC
 			}
-			if n.Type == "shadowsocks" && !packet && (connected || !versioned) && next != "" && nodes[next].Type == "hysteria2" {
+			paired := versioned && n.Server == "127.0.0.1" && n.Method == "2022-blake3-aes-256-gcm" &&
+				n.Plugin == "" && n.PluginOptions == ""
+			if n.Type == "shadowsocks" && !packet && (connected || paired || !versioned) && next != "" && nodes[next].Type == "hysteria2" {
 				hints.StreamParent = n.Tag
 				hints.StreamCarrier = next
 			}

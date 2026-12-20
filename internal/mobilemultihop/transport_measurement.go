@@ -98,7 +98,7 @@ func (m TransportMeasurement) MeasurementGraph(targetOS string) (*MeasurementPla
 	if tun["type"] != "tun" || tun["tag"] != cap.TUNTag {
 		return nil, ErrTransportMeasurement
 	}
-	plan := &MeasurementPlan{Config: cfg, Feedback: node.desktopPacketHints(linuxLayerFeedback(node.Config(), mode), 0), ProbeTag: "proxy"}
+	plan := &MeasurementPlan{Config: cfg, Feedback: node.desktopLaunchFeedback(mode, targetOS, 0), ProbeTag: "proxy"}
 	// Optional adjacent controls address the actual carrier and wrapped
 	// middle of the already authenticated MAX instance. Always start the
 	// full node, including Rosenpass. No synthetic profile or open proxy.

@@ -19,7 +19,8 @@ OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
 PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
-PREPARED = '6af4c67794222f49169949f7084dc6fef73db1e1341ef1e93c951c4ada3a1721'
+PRIOR_STREAM = '6af4c67794222f49169949f7084dc6fef73db1e1341ef1e93c951c4ada3a1721'
+PREPARED = 'a9b9b790c8a19d58783e94699efe8e0fc3785152118e89f6182a20d84d908328'
 PRIOR_LAB = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
 PRIOR_ISOLATED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
@@ -674,6 +675,25 @@ STREAM_PATCH = {'guards': {OUTBOUND: 'bca8ea8e66c8321dbead4de3b292d491f722b54c'}
 	return meta.Destination.IsValid() && meta.Destination.Port != 0 &&'''),
 )}}
 
+# Apply only after the authenticated transport and tunnel checks.
+ASSOCIATION_PATCH = {'guards': {OUTBOUND: 'e8c1010b5ca10c6f1ddeeb9ddb68e52aa35db8de'}, 'patches': {OUTBOUND: (
+    ('''datagram := ss.Server == "127.0.0.1" && ss.Plugin == "v2ray-plugin" && ss.PluginOptions != "" &&
+		ss.UDPOverTCP''',
+     '''// Only a node-bound, already admitted stream may use the protected
+	// TCP pool. The carrier and UDP request are checked again at dial.
+	plugin := ss.Plugin == "v2ray-plugin" && ss.PluginOptions != ""
+	datagram := ss.Server == "127.0.0.1" && (plugin || (ss.Plugin == "" && ss.PluginOptions == "")) &&
+		ss.UDPOverTCP'''),
+    ('''		// Leave DNS and UDP on the original client of a direct pair.
+		isolateUDP: (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && !start && parent == "proxy" &&
+			carrier == routerVPNChildTag && len(graph.Outbounds) == 3 && len(graph.Endpoints) == 0,''',
+     '''		// Keep DNS and ordinary datagrams on their original connection.
+		// Distinct authenticated v2 associations each keep one TCP slot.
+		isolateUDP: (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && !start &&
+			(datagram || (parent == "proxy" && carrier == routerVPNChildTag &&
+				len(graph.Outbounds) == 3 && len(graph.Endpoints) == 0)),'''),
+    )}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -707,6 +727,8 @@ def plan(vendor):
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
     if prepared:
+        raw = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, raw, reverse=True)
+    if hashlib.sha256(raw).hexdigest() == PRIOR_STREAM:
         raw = OWNER.transform(STREAM_PATCH, OUTBOUND, raw, reverse=True)
     if hashlib.sha256(raw).hexdigest() == PRIOR_LAB:
         raw = OWNER.transform(LAB_PATCH, OUTBOUND, raw, reverse=True)
@@ -738,6 +760,9 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_LAB:
         raise ValueError('Native Hysteria2 captured edge baseline changed')
     expected = OWNER.transform(STREAM_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PRIOR_STREAM:
+        raise ValueError('Native Hysteria2 verified stream projection changed')
+    expected = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
