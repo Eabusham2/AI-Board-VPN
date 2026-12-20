@@ -290,6 +290,11 @@ func (d *directServer) acceptProfile(listener net.Listener, slots, pending chan 
 	}
 }
 
+// Treat these as scheduling hints only after the service map lookup.
+func (d *directServer) directWireGuardPort(port uint16) bool {
+	return port != 0 && (port == d.burstPorts[0] || port == d.burstPorts[1])
+}
+
 func (d *directServer) serveUDP(c net.Conn) {
 	defer c.Close()
 	buf := make([]byte, directaes.MaxDatagram)
@@ -305,9 +310,9 @@ func (d *directServer) serveUDP(c net.Conn) {
 	if !ok {
 		return
 	}
-	// The first entry in the validated five-service map is WireGuard.
+	// Only WireGuard and AWG use the packet relay feedback path.
 	// Never select an upstream from the scheduling hint.
-	wireguard := d.burstPorts[0] != 0 && port == d.burstPorts[0]
+	wireguard := d.directWireGuardPort(port)
 	up, err := dialPacketService(target, wireguard)
 	if err != nil {
 		return

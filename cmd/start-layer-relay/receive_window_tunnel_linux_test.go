@@ -137,3 +137,22 @@ func TestPairedRelaySource(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestDirectWireGuardPort(t *testing.T) {
+	for _, service := range []struct {
+		server   directServer
+		expected [5]bool
+	}{
+		{directServer{}, [5]bool{}},
+		{directServer{burstPorts: [4]uint16{38501, 38502, 38503, 38504}}, [5]bool{true, true}},
+	} {
+		if service.server.directWireGuardPort(0) {
+			t.Fatal("empty service")
+		}
+		for i, ok := range service.expected {
+			if service.server.directWireGuardPort(uint16(38501+i)) != ok {
+				t.Fatal("wrong service", i)
+			}
+		}
+	}
+}

@@ -1171,7 +1171,7 @@
  
 --- /dev/null
 +++ b/device/return_delay.go
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,191 @@
 +package device
 +
 +import (
@@ -1261,18 +1261,17 @@
 +// normal MAX and other local transports keep their tighter signal floor.
 +func (q *queuedFlows) acknowledgeEndpoint(b []byte, endpoint netip.Addr, now time.Duration) {
 +	if endpoint.Unmap() == netip.AddrFrom4([4]byte{127, 0, 0, 2}) {
-+		q.observeReturn(b, true, now, outboundCoDelTarget)
++		q.observeReturn(b, true, now, true)
 +		return
 +	}
 +	q.acknowledgeRelay(b, endpoint.IsLoopback(), now)
 +}
 +
 +func (q *queuedFlows) acknowledgeRelay(b []byte, local bool, now time.Duration) {
-+	q.observeReturn(b, local, now, 2*time.Millisecond)
++	q.observeReturn(b, local, now, false)
 +}
 +
-+func (q *queuedFlows) observeReturn(b []byte, local bool, now, margin time.Duration) {
-+
++func (q *queuedFlows) observeReturn(b []byte, local bool, now time.Duration, direct bool) {
 +	tab := q.loop.Load()
 +	if !local {
 +		if tab != nil {
@@ -1321,7 +1320,14 @@
 +	// Do not act on an isolated delayed ACK. A persistent LAN queue needs
 +	// two successive samples above its low-water delay. Respect active ECN
 +	// recovery and leave at least one control interval between signals.
-+	if elapsed < s.min+margin && elapsed < 8*time.Millisecond || b[33]&0x40 != 0 {
++	threshold := min(s.min+2*time.Millisecond, 8*time.Millisecond)
++	if direct {
++		// A high idle RTT alone is not a queue. Allow the local datagram
++		// path to absorb short bursts, then reserve 3 ms of the 15 ms
++		// latency budget for the application. Never signal on the idle floor.
++		threshold = max(s.min+2*time.Millisecond, min(s.min+8*time.Millisecond, 12*time.Millisecond))
++	}
++	if elapsed < threshold || b[33]&0x40 != 0 {
 +		s.slow = 0
 +		s.high = false
 +		return
@@ -1359,7 +1365,7 @@
 +}
 --- /dev/null
 +++ b/device/return_delay_test.go
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,245 @@
 +package device
 +
 +import (
@@ -1578,9 +1584,11 @@
 +		minimum, observed time.Duration
 +		want              uint64
 +	}{
-+		{"127.0.0.2", ms, 4 * ms, 0}, {"127.0.0.2", ms, 5 * ms, 0},
-+		{"127.0.0.2", ms, 6 * ms, 1}, {"127.0.0.2", 5 * ms, 8 * ms, 1},
-+		{"::ffff:127.0.0.2", ms, 4 * ms, 0},
++		{"127.0.0.2", ms, 4 * ms, 0}, {"127.0.0.2", ms, 8 * ms, 0}, {"127.0.0.2", ms, 9 * ms, 1},
++		{"127.0.0.2", 6 * ms, 11 * ms, 0}, {"127.0.0.2", 6 * ms, 12 * ms, 1},
++		{"127.0.0.2", 12 * ms, 12 * ms, 0}, {"127.0.0.2", 20 * ms, 21 * ms, 0},
++		{"127.0.0.2", 80 * ms, 80 * ms, 0}, {"127.0.0.2", 80 * ms, 81 * ms, 0},
++		{"127.0.0.2", 80 * ms, 82 * ms, 1}, {"::ffff:127.0.0.2", ms, 8 * ms, 0},
 +		{"127.0.0.1", ms, 3 * ms, 1}, {"127.0.0.3", ms, 3 * ms, 1},
 +		{"::1", ms, 3 * ms, 1}, {"192.0.2.1", ms, 11 * ms, 0},
 +	} {
@@ -1599,7 +1607,7 @@
 +			now += ms
 +		}
 +		if q.feedback.Load() != r.want {
-+			t.Fatalf("source %s minimum %v elapsed %v signals %d want %d", r.from, r.minimum, r.observed, q.feedback.Load(), r.want)
++			t.Errorf("source %s minimum %v elapsed %v signals %d want %d", r.from, r.minimum, r.observed, q.feedback.Load(), r.want)
 +		}
 +	}
 +}

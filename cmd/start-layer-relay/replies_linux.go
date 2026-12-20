@@ -165,7 +165,19 @@ func (p *sharedUDP) NewPacketReplyWriter(peer netip.AddrPort, done <-chan struct
 	if !peer.IsValid() || peer.Port() == 0 {
 		return nil
 	}
-	return segmentReplies(net.UDPAddrFromAddrPort(peer), done, ipv4.NewPacketConn(p.UDPConn).WriteBatch)
+	writer := segmentReplies(net.UDPAddrFromAddrPort(peer), done, ipv4.NewPacketConn(p.UDPConn).WriteBatch)
+	raw, err := p.UDPConn.SyscallConn()
+	if err != nil || peer.Addr().IsLoopback() {
+		return writer
+	}
+	return func(ctx context.Context, packets [][]byte) (int, error) {
+		if len(packets) > 1 {
+			if err := readyReply(raw, ctx, done); err != nil {
+				return 0, err
+			}
+		}
+		return writer(ctx, packets)
+	}
 }
 
 // Return exactly the accepted prefix. Unsupported batching or backpressure
@@ -371,4 +383,37 @@ func dialPacketService(target string, wireguard bool) (net.Conn, error) {
 		}
 	}
 	return net.DialTimeout("udp4", target, 5*time.Second)
+}
+
+// A burst can exhaust the shared send queue before its last datagram.
+// Check readiness only for the connected destination selected at the
+// handshake. Never change deadlines on the shared listener, or hold a
+// descriptor reference across an unbounded wait.
+func readyReply(raw syscall.RawConn, ctx context.Context, done <-chan struct{}) error {
+	timeout := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-done:
+			return net.ErrClosed
+		default:
+		}
+		available := false
+		if err := raw.Control(func(fd uintptr) {
+			poll := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			n, e := unix.Poll(poll[:], timeout)
+			// A socket error or an unsupported poll is handled by the
+			// ordinary writer, which owns partial-progress accounting.
+			available = n > 0 || (e != nil && !errors.Is(e, unix.EINTR))
+		}); err != nil {
+			return err
+		}
+		if available {
+			return nil
+		}
+		// No timer runs on writable sockets. Recheck per-session retirement
+		// while the descriptor remains occupied by another reply.
+		timeout = 1
+	}
 }
