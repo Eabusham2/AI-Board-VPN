@@ -72,6 +72,7 @@ MAX_RX = {
              '''	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"encoding/binary"
+	"sync"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing-shadowsocks"'''),
             ('type Router struct {', '''type maxReplyKey struct{}
@@ -99,17 +100,19 @@ func maxRequest(ctx context.Context, stream net.Conn, request uot.Request, metad
 	return ctx, packet
 }
 
-// Only UoT's WritePacket calls this writer, with its writeAccess held.
-// Keep the first SS2022 response intact. For the rest, reserve two bytes
-// inside the datagram's existing size class and seal one complete frame.
-// There is no cross-packet grouping, flush timer, or queue-size change.
+// Keep the first SS2022 response intact. Serialize both the ordinary
+// UoT writer and any complete group of ready replies with the same lock.
+// A singleton can use the two bytes reserved inside its buffer class.
 type maxRecordConn struct {
 	net.Conn
+	mu sync.Mutex
 	writer N.VectorisedWriter
 	started bool
 }
 
 func (c *maxRecordConn) WriteVectorised(parts []*buf.Buffer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.started {
 		c.started = true
 		return c.writer.WriteVectorised(parts)
@@ -127,6 +130,20 @@ func (c *maxRecordConn) WriteVectorised(parts []*buf.Buffer) error {
 }
 
 func (c *maxRecordConn) Upstream() any { return c.Conn }
+
+// Only expose the already-authenticated vector writer to the same packet
+// connection. In particular, never unwrap an inactivity timer to get here.
+func MAXReplyVectors(ctx context.Context, writer N.PacketWriter) N.VectorisedWriter {
+	packet, ok := ctx.Value(maxReplyKey{}).(*uot.Conn)
+	if !ok || packet == nil || packet != writer {
+		return nil
+	}
+	stream, ok := packet.Conn.(*maxRecordConn)
+	if !ok {
+		return nil
+	}
+	return stream
+}
 
 func IsMAXReply(ctx context.Context, conn N.PacketConn, destination M.Socksaddr) bool {
 	packet, ok := ctx.Value(maxReplyKey{}).(*uot.Conn)
@@ -880,6 +897,143 @@ func (q *maxReplyDrain) discard() {
 	}
 }
 
+// The initial authenticated response and each singleton use the original
+// UoT path. Gather only packets that have already arrived for this association.
+// Each has a two-byte length. The sum fits in a single TLS plaintext record
+// with room for the authenticated Shadowsocks length and tag.
+const (
+	maxVectorPackets  = 8
+	maxVectorOverhead = 2
+	maxVectorBytes    = 16384 - 34
+)
+
+type maxReplyGroup struct {
+	*maxReplyDrain
+	pending maxReplyPacket
+	held    int64
+	first   bool
+	bodies  [maxVectorPackets]*buf.Buffer
+	peers   [maxVectorPackets]M.Socksaddr
+}
+
+func (g *maxReplyGroup) close() {
+	if g.pending.body != nil {
+		g.pending.body.Release()
+		g.release(g.pending.charge)
+		g.pending = maxReplyPacket{}
+	}
+	if g.held != 0 {
+		g.release(g.held)
+		g.held = 0
+	}
+}
+
+func (g *maxReplyGroup) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	if g.held != 0 {
+		g.release(g.held)
+		g.held = 0
+	}
+	var item maxReplyPacket
+	if g.pending.body != nil {
+		item, g.pending = g.pending, maxReplyPacket{}
+	} else {
+		select {
+		case <-g.ctx.Done():
+			return nil, nil, context.Cause(g.ctx)
+		case next, ok := <-g.ready:
+			if !ok {
+				return nil, nil, g.err
+			}
+			item = next
+		}
+	}
+	// Like the scalar path, only one in-flight body may be uncharged.
+	// Extra vectors keep their original credits until the write returns.
+	g.release(item.charge)
+	g.bodies[0], g.peers[0] = item.body, item.peer
+	total, count := item.body.Len()+maxVectorOverhead, 1
+	if !g.first {
+		g.first = true
+	} else {
+	drain:
+		for count < min(g.options.BatchSize, maxVectorPackets) && total+maxVectorOverhead <= maxVectorBytes {
+			select {
+			case next, ok := <-g.ready:
+				if !ok {
+					break drain
+				}
+				cost := next.body.Len() + maxVectorOverhead
+				if total+cost > maxVectorBytes {
+					g.pending = next // carry in FIFO order, still charged
+					break drain
+				}
+				g.bodies[count], g.peers[count] = next.body, next.peer
+				g.held += next.charge
+				total += cost
+				count++
+			default:
+				break drain // never wait for another datagram
+			}
+		}
+	}
+	if err := context.Cause(g.ctx); err != nil {
+		buf.ReleaseMulti(g.bodies[:count])
+		return nil, nil, err
+	}
+	return g.bodies[:count], g.peers[:count], nil
+}
+
+type maxReplyWriter struct {
+	N.PacketWriter
+	stream N.VectorisedWriter
+}
+
+func (w *maxReplyWriter) WritePacketBatch(bodies []*buf.Buffer, peers []M.Socksaddr) error {
+	if len(bodies) == 0 || len(bodies) > maxVectorPackets || len(bodies) != len(peers) {
+		buf.ReleaseMulti(bodies)
+		return os.ErrInvalid
+	}
+	var err error
+	if len(bodies) == 1 {
+		err = w.WritePacket(bodies[0], peers[0])
+	} else {
+		total := 0
+		for _, body := range bodies {
+			total += 2 + body.Len()
+		}
+		if total > maxVectorBytes {
+			buf.ReleaseMulti(bodies)
+			return io.ErrShortBuffer
+		}
+		// A stream record is independent of the inner datagram boundaries.
+		// The SS writer retains its own nonce and authenticates the entire record.
+		frame := buf.NewSize(total)
+		for _, body := range bodies {
+			binary.BigEndian.PutUint16(frame.Extend(2), uint16(body.Len()))
+			copy(frame.Extend(body.Len()), body.Bytes())
+		}
+		buf.ReleaseMulti(bodies)
+		err = w.stream.WriteVectorised([]*buf.Buffer{frame})
+	}
+	// A failed stream write is terminal. The generic packet batch copier
+	// would otherwise count ErrPacketTooBig as a completed transfer.
+	if N.IsPacketTooBig(err) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (q *maxReplyDrain) copyTo(output N.PacketConn) (int64, error) {
+	writer, counters := N.UnwrapCountPacketWriter(output, nil)
+	stream := uot.MAXReplyVectors(q.ctx, writer)
+	if stream == nil {
+		return bufio.CopyPacket(output, q)
+	}
+	group := &maxReplyGroup{maxReplyDrain: q}
+	defer group.close()
+	return bufio.CopyPacketWithCounters(&maxReplyWriter{PacketWriter: writer, stream: stream}, group, q, nil, counters)
+}
+
 // This runs in the original download goroutine. Keep the existing copy,
 // success counters, timeout wrapper and ordered stream or SS datagram writer.
 // Neither packet connection is replaced for the upload or final close.
@@ -900,7 +1054,7 @@ func copyMAXReplies(parent context.Context, input, output N.PacketConn) (int64, 
 		_ = output.SetWriteDeadline(time.Now())
 	})
 	go q.receive(input)
-	n, err := bufio.CopyPacket(output, q)
+	n, err := q.copyTo(output)
 	if !stop() {
 		<-interrupted
 	}
