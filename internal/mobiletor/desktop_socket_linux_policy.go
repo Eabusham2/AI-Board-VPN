@@ -500,6 +500,43 @@ func (p *DesktopLinuxSocketPolicy) Grant(ctx context.Context, g DesktopSocketGra
 	return reply.Receipt, err
 }
 
+// The guardian retains a duplicate of the TCP descriptor until the port
+// is no longer permitted. Closing the final handle may then be too late
+// for the server to receive a FIN. End the write side before revocation,
+// without a new write, a wait for the peer, or a change to the firewall.
+func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSocketGrant) {
+	c, ok := conn.(*desktopImportedTCP)
+	if !ok || c == nil || c.TCPConn == nil || c.remote != g.Remote || g.Network != "tcp" || g.Application ||
+		g.Sequence == 0 || g.Binding.InterfaceName == "" || g.Local.Addr() != g.Binding.LocalAddress ||
+		!p.Current(g.Capture, g.Binding.Owner) || p.options.HostProtectionOff || !p.options.permits(g.Network, g.Remote) {
+		return
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return
+	}
+	// The FD is pinned for this callback. An incomplete dial, a retired
+	// peer, or a changed interface must only follow normal cleanup.
+	_ = raw.Control(func(handle uintptr) {
+		fd := int(handle)
+		local, e := desktopSocketLocal(fd)
+		if e != nil || local != g.Local {
+			return
+		}
+		remote, e := desktopLinuxSOCKSPeer(fd)
+		if e != nil || remote != g.Remote {
+			return
+		}
+		device, e := desktopLinuxBoundDevice(fd)
+		if e != nil || device != g.Binding.InterfaceName {
+			return
+		}
+		// This hint can race with peer closure. Even if it fails we still
+		// revoke and verify the original grant before closing any handles.
+		_ = syscall.Shutdown(fd, syscall.SHUT_WR)
+	})
+}
+
 func (p *DesktopLinuxSocketPolicy) Revoke(ctx context.Context, g DesktopSocketGrant) error {
 	if ctx == nil || ctx.Err() != nil || g.Capture != p.capture || g.Binding.Owner != p.owner {
 		return net.ErrClosed

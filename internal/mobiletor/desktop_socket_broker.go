@@ -992,6 +992,23 @@ func (s *desktopSocket) drain() {
 		s.retirement.phase.Store(retirementPeerOwner)
 		peer.op.Lock()
 		s.retirement.phase.Store(retirementRevoke)
+		// All children and application I/O have joined. Notify only an
+		// implementation that owns this still-live, single TCP grant. Never
+		// prolong the lease or release the bound port before verified revoke.
+		if s.network == "tcp" && s.conn != nil && s.scopedPolicy == nil && s.parent == nil &&
+			s.applicationCurrent == nil && len(peers) == 1 && s.sourceFile != nil {
+			if owner, ok := s.policy().(interface {
+				finishSocketWrite(net.Conn, DesktopSocketGrant)
+			}); ok {
+				ack, valid := peer.snapshot()
+				g := peer.request
+				if valid && validDesktopSocketReceipt(ack, g, time.Now()) && g.SocketID == s.id &&
+					g.Network == s.network && g.Capture == s.broker.capture && g.Binding == s.binding &&
+					g.Local == s.local && g.Remote == s.remote && !g.Application {
+					owner.finishSocketWrite(s.conn, g)
+				}
+			}
+		}
 		for peer.request.Sequence != 0 {
 			err := desktopSocketRevokeControlled(context.Background(), s.policy(), peer.request)
 			if err == nil {
