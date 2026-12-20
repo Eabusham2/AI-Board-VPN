@@ -246,3 +246,19 @@ and total HTTPS round-trip time under load, excluding device TUN routing.
 Stability runs instead verify complete finite downloads, 64 independent
 UDP challenges and available per-socket counters. Check peer counters
 separately. Absent counters do not establish zero loss.
+
+### Desktop Speed Lab connections
+
+The Linux, macOS and Windows transfer tests can open separate HTTPS
+connections for overlapping downloads. They start with one stream,
+adapt to observed throughput, and keep the original routing and TLS checks.
+A wider test uses eight streams only after a four-stream measurement.
+This choice affects Speed Lab transfers. It does not change the connection
+count or protocol preferences of other applications.
+
+On macOS and Linux, setting `stability_test` to `true` in a Speed Lab
+request enables local TCP diagnostics for that request. The default
+speed test and SMART background ranking leave these counters off.
+A macOS report is partial because the local TCP API does not supply all
+the Linux fields. For example, a missing receive MSS or inferred loss
+count does not represent a measured zero.

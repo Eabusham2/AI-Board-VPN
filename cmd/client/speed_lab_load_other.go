@@ -1,17 +1,21 @@
-//go:build !linux || android
+//go:build (!linux || android) && (!darwin || ios)
 
 package main
 
 import (
 	"context"
 	"net/http"
+	"runtime"
 )
 
-const speedLabWideDownloads = false
+const speedLabWideDownloads = runtime.GOOS == "windows"
 
 type speedLabLoad struct{}
 
-func speedLabBulkContext(ctx context.Context, _ *http.Client) (context.Context, *speedLabLoad) {
+func speedLabBulkContext(ctx context.Context, client *http.Client) (context.Context, *speedLabLoad) {
+	if runtime.GOOS == "windows" {
+		useSpeedLabBulkSockets(client)
+	}
 	return ctx, nil
 }
 func (*speedLabLoad) sample() bool                { return false }
