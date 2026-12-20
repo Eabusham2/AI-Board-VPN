@@ -23,10 +23,13 @@ const (
 	// The client has one receive owner. On the shared listener, each
 	// peer has a smaller allowance, mostly for short encrypted requests.
 	clientBurstSlots = 1024
-	burstWidth       = 1536
-	serverSmallSlots = 512
-	serverSmallWidth = 256
-	serverBurstSlots = 64
+	// Only verified, dedicated desktop packet exits can use the extra
+	// ordinary-size slots. They allocate payload storage on demand.
+	packetExitBurstSlots = 2048
+	burstWidth           = 1536
+	serverSmallSlots     = 512
+	serverSmallWidth     = 256
+	serverBurstSlots     = 64
 )
 
 // DTLS 1.3 uses the low ranges of the first octet. Only the fixed RTP
@@ -91,11 +94,73 @@ func (r *packetRouter) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
+type packetExitKey struct{}
+
+// WithPacketExit selects the larger burst reserve for a dedicated encrypted
+// packet exit. It does not change the ordinary or shared listener limits.
+func WithPacketExit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, packetExitKey{}, true)
+}
+
+// queuePressure belongs to one authenticated desktop node. It can report a
+// backlog to the local TCP receiver without exposing any packet or key.
+type queuePressure struct {
+	readyPackets bool
+	origin       time.Time
+	sustained    bool
+	until        atomic.Int64
+	next         atomic.Int64
+}
+
+type pressureKey struct{}
+
+// WithQueuePressure is selected before constructing the captured graph.
+func WithQueuePressure(ctx context.Context) (context.Context, func() bool) {
+	q := &queuePressure{origin: time.Now()}
+	return context.WithValue(ctx, pressureKey{}, q), q.take
+}
+
+// WithSustainedQueuePressure filters short queue spikes on protected
+// AWG links. The reader never waits for a sample or delays a packet.
+func WithSustainedQueuePressure(ctx context.Context) (context.Context, func() bool) {
+	q := &queuePressure{origin: time.Now(), sustained: true}
+	return context.WithValue(ctx, pressureKey{}, q), q.take
+}
+
+// WithReadyQueuePressure opts the captured single AWG data path into
+// returning records together. PQ and other transports retain their readers.
+func WithReadyQueuePressure(ctx context.Context) (context.Context, func() bool) {
+	q := &queuePressure{origin: time.Now(), sustained: true, readyPackets: true}
+	return context.WithValue(ctx, pressureKey{}, q), q.take
+}
+
+// Limit feedback to one outstanding congestion indication per interval.
+// All timestamps use the same monotonic origin. No timer or socket change.
+func (q *queuePressure) take() bool {
+	until := q.until.Load()
+	if until == 0 {
+		return false
+	}
+	now := time.Since(q.origin).Nanoseconds()
+	if now >= until {
+		q.until.CompareAndSwap(until, 0)
+		return false
+	}
+	next := q.next.Load()
+	return now >= next && q.next.CompareAndSwap(next, now+int64(8*time.Millisecond))
+}
+
 type packetSlot struct {
+	sampled          time.Time
 	storage, payload []byte
 	pool             chan *packetSlot
 }
 type dataPath struct {
+	// Written only by the serialized application reader. Each association
+	// measures its own backlog, including when a separate PQ link is idle.
+	congestedSince              time.Time
+	pressure                    *queuePressure
+	sample                      uint8
 	codec                       *PacketCodec
 	peer                        netip.AddrPort
 	send                        func([]byte) (int, error)
@@ -108,7 +173,7 @@ type dataPath struct {
 	pending                     *packetSlot
 	failOnce                    sync.Once
 	retire                      func()
-	frame, wire                 []byte
+	wire                        []byte
 }
 
 func (c *packetLink) activate(ctx context.Context) error {
@@ -133,12 +198,14 @@ func (c *packetLink) activate(ctx context.Context) error {
 	limit, queue := dataSlots, dataSlots+serverSmallSlots+serverBurstSlots
 	if c.client != nil {
 		limit, queue = clientDataSlots, clientDataSlots+clientBurstSlots
+		if ctx.Value(packetExitKey{}) == true {
+			queue = clientDataSlots + packetExitBurstSlots
+		}
 	}
 	d := &dataPath{
 		codec: codec, done: make(chan struct{}), retire: func() { _ = c.Close() },
 		available: make(chan *packetSlot, limit), ready: make(chan *packetSlot, queue),
 		readDeadline: deadline.New(), writeDeadline: deadline.New(),
-		wire: make([]byte, 0, MaxDatagram+PacketOverhead),
 	}
 	slots := make([]packetSlot, limit)
 	for i := range dataSlots {
@@ -146,7 +213,8 @@ func (c *packetLink) activate(ctx context.Context) error {
 	}
 	if c.client != nil {
 		d.reserve = slots[dataSlots:]
-		d.send = c.client.Conn.Write
+		d.pressure, _ = ctx.Value(pressureKey{}).(*queuePressure)
+		d.wire, d.send = packetSender(c.client.Conn)
 		c.data = d
 		c.client.route.Store(d)
 	} else {
@@ -154,6 +222,7 @@ func (c *packetLink) activate(ctx context.Context) error {
 		if !ok {
 			return errors.New("packet service requires an exact UDP peer")
 		}
+		d.wire = make([]byte, 0, MaxDatagram+PacketOverhead)
 		d.peer = peer
 		addr := net.UDPAddrFromAddrPort(peer)
 		d.send = func(b []byte) (int, error) { return c.router.WriteTo(b, addr) }
@@ -323,7 +392,7 @@ func (d *dataPath) burstSlot(size int) *packetSlot {
 		return nil
 	}
 	if cap(d.available) == clientDataSlots {
-		return d.burst.take(clientBurstSlots, burstWidth)
+		return d.burst.take(cap(d.ready)-clientDataSlots, burstWidth)
 	}
 	if size <= serverSmallWidth {
 		if s := d.small.take(serverSmallSlots, serverSmallWidth); s != nil {
@@ -392,12 +461,27 @@ func (d *dataPath) deliver(wire []byte) {
 		return
 	}
 	slot.payload = p
+	// Sample authenticated records only. A temporary scheduler pause with
+	// no queue behind it must not signal congestion.
+	if d.pressure != nil {
+		d.sample++
+		if d.sample&31 == 0 {
+			slot.sampled = time.Now()
+		}
+	}
 	d.ready <- slot
 }
 
 func (d *dataPath) read(dst []byte) (int, error) {
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
+	return d.readLocked(dst, true)
+}
+
+// The first read may block. A short destination leaves pending intact for
+// the next call. The ordinary read and ready suffix use the same admission,
+// close, expiry, congestion feedback and recycling path.
+func (d *dataPath) readLocked(dst []byte, block bool) (int, error) {
 	// Take a ready packet without entering the blocking three-way select.
 	// Keep it pending through the same close, deadline and size checks.
 	if d.pending == nil {
@@ -407,6 +491,9 @@ func (d *dataPath) read(dst []byte) (int, error) {
 		}
 	}
 	if d.pending == nil {
+		if !block {
+			return 0, errNoReadyRecord
+		}
 		select {
 		case <-d.done:
 			return 0, net.ErrClosed
@@ -425,10 +512,93 @@ func (d *dataPath) read(dst []byte) (int, error) {
 	if len(dst) < len(d.pending.payload) {
 		return 0, io.ErrShortBuffer
 	}
+	if q := d.pressure; q != nil && !d.pending.sampled.IsZero() {
+		at := d.pending.sampled
+		d.pending.sampled = time.Time{}
+		if len(d.ready) >= 64 && time.Since(at) >= 2*time.Millisecond {
+			if !q.sustained {
+				q.until.Store((time.Since(q.origin) + 4*time.Millisecond).Nanoseconds())
+			} else {
+				// A scheduling pause can age every packet in an otherwise draining
+				// batch. Require fresh arrivals spanning one signal lifetime. Signal
+				// immediately at half capacity, leaving the other half to absorb a
+				// burst while the peer responds.
+				if d.congestedSince.IsZero() {
+					d.congestedSince = at
+				}
+				if at.Sub(d.congestedSince) >= 4*time.Millisecond || len(d.ready) >= cap(d.ready)/2 {
+					q.until.Store((time.Since(q.origin) + 4*time.Millisecond).Nanoseconds())
+				}
+			}
+		} else {
+			d.congestedSince = time.Time{}
+			q.until.Store(0)
+		}
+	}
 	n := copy(dst, d.pending.payload)
 	d.recycle(d.pending)
 	d.pending = nil
 	return n, nil
+}
+
+var errNoReadyRecord = errors.New("no additional ready datagram")
+
+// RouterVPNReadyPackets hands already authenticated records directly to
+// the original bind. An embedding wrapper cannot skip its own framing.
+func (c *ownedLink) RouterVPNReadyPackets(ctx context.Context, bound net.Conn, port uint16) func([][]byte, []int) (int, error) {
+	link, ok := c.Conn.(*packetLink)
+	if !ok || ctx == nil || bound != c || link.client == nil || link.legacy || port == 0 || link.port != port || link.data == nil || link.data.pressure == nil || !link.data.pressure.readyPackets || link.client.route.Load() != link.data {
+		return nil
+	}
+	d := link.data
+	return func(buffers [][]byte, sizes []int) (int, error) {
+		if len(buffers) == 0 || len(buffers) > 4 || len(sizes) < len(buffers) {
+			return 0, ErrInvalidPacket
+		}
+		d.readMu.Lock()
+		defer d.readMu.Unlock()
+		if ctx.Err() != nil || c.generation.Err() != nil || link.client.route.Load() != d {
+			return 0, net.ErrClosed
+		}
+		// Resolve a blocked first read through either owner's cancellation too.
+		if d.pending == nil {
+			select {
+			case d.pending = <-d.ready:
+			default:
+			}
+		}
+		if d.pending == nil {
+			select {
+			case <-ctx.Done():
+				return 0, net.ErrClosed
+			case <-c.generation.Done():
+				return 0, net.ErrClosed
+			case <-d.done:
+				return 0, net.ErrClosed
+			case <-d.readDeadline.Done():
+				return 0, os.ErrDeadlineExceeded
+			case d.pending = <-d.ready:
+			}
+		}
+		count := 0
+		for i, b := range buffers {
+			n, err := d.readLocked(b, false)
+			if err != nil {
+				if i == 0 {
+					return 0, err
+				}
+				// The engine ignores count on error. Complete the valid prefix
+				// first and leave a short or expired record for the next call.
+				break
+			}
+			sizes[i] = n
+			count++
+		}
+		if ctx.Err() != nil || c.generation.Err() != nil || link.client.route.Load() != d {
+			return 0, net.ErrClosed
+		}
+		return count, nil
+	}
 }
 
 func (d *dataPath) write(port uint16, b []byte) (int, error) {
@@ -444,13 +614,7 @@ func (d *dataPath) write(port uint16, b []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	body := b
-	if port != 0 {
-		d.frame = binary.BigEndian.AppendUint16(d.frame[:0], port)
-		d.frame = append(d.frame, b...)
-		body = d.frame
-	}
-	wire, err := d.codec.Seal(d.wire, body)
+	wire, err := d.codec.seal(d.wire, b, port)
 	if err != nil {
 		d.failOnce.Do(func() { go d.retire() })
 		return 0, err

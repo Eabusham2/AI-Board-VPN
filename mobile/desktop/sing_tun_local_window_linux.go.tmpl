@@ -5,6 +5,9 @@ package tun
 import (
 	"context"
 	"net"
+
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 )
 
 type routervpnLocalWindowKey struct{}
@@ -34,4 +37,61 @@ func (t *NativeTun) routervpnLocalWindow(s *System, accepted net.Conn) {
 	if err := conn.SetWriteBuffer(64 << 10); err != nil {
 		s.logger.Debug("local TUN send buffer unavailable: ", err)
 	}
+}
+
+type routervpnStreamReplyKey struct{}
+
+// RouterVPNWithStreamReplies is called only after the desktop node and its
+// capture agree. An outer start layer retains the ordinary system stack.
+func RouterVPNWithStreamReplies(ctx context.Context, mode, start string) context.Context {
+	if mode == "hysteria2" && (start == "" || start == "off") {
+		return context.WithValue(ctx, routervpnStreamReplyKey{}, true)
+	}
+	return ctx
+}
+
+func (t *NativeTun) routervpnStreamReplies(s *System) func(header.IPv4, header.TCP, *TCPSession) {
+	if s.ctx == nil || s.ctx.Value(routervpnStreamReplyKey{}) != true ||
+		s.ctx.Value(routervpnLocalWindowKey{}) != true || s.tun != t ||
+		s.tunName != "router-vpn" || s.netNs != "" || t.options.Name != s.tunName ||
+		t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration ||
+		t.options.GSO || t.options.NetNs != "" || t.vnetHdr || s.txChecksumOffload ||
+		s.frontHeadroom != 0 || s.mtu < 1280 || s.mtu > 1500 || int(t.options.MTU) != s.mtu {
+		return nil
+	}
+	return new(routervpnReplyCache).rewrite
+}
+
+// The scalar TUN loop is the only owner. LookupBack still runs first for
+// every packet. A remapped port, collision or changed input tuple is a miss.
+// No packet, payload, socket or caller-owned buffer is retained.
+type routervpnReplyCache [16]struct {
+	session            *TCPSession
+	srcDst, mapped     [8]byte
+	ports, mappedPorts [4]byte
+	ipDelta, tcpDelta  uint16
+}
+
+func (c *routervpnReplyCache) rewrite(ip header.IPv4, tcp header.TCP, session *TCPSession) {
+	entry := &c[int(tcp.DestinationPort())%len(c)]
+	ipSum, tcpSum := ^ip.Checksum(), ^tcp.Checksum()
+	addrs, ports := [8]byte(ip[12:20]), [4]byte(tcp[:4])
+	if entry.session == session && entry.srcDst == addrs && entry.ports == ports {
+		copy(ip[12:20], entry.mapped[:])
+		copy(tcp[:4], entry.mappedPorts[:])
+	} else {
+		// Start the pinned incremental updater at an uncomplemented zero.
+		// Its result is the exact additive change for these addresses and
+		// ports, including the unchanged-field and zero checksum cases.
+		ip.SetChecksum(0xffff)
+		tcp.SetChecksum(0xffff)
+		rewriteIPv4TCP(ip, tcp, false,
+			session.Destination.Addr(), session.Destination.Port(), true,
+			session.Source.Addr(), session.Source.Port(), true)
+		entry.session, entry.srcDst, entry.ports = session, addrs, ports
+		entry.mapped, entry.mappedPorts = [8]byte(ip[12:20]), [4]byte(tcp[:4])
+		entry.ipDelta, entry.tcpDelta = ^ip.Checksum(), ^tcp.Checksum()
+	}
+	ip.SetChecksum(^checksum.Combine(ipSum, entry.ipDelta))
+	tcp.SetChecksum(^checksum.Combine(tcpSum, entry.tcpDelta))
 }

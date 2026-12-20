@@ -39,7 +39,10 @@ type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
 	PressurePeer       netip.AddrPort `json:"-"`
 	BurstDataPeer      netip.AddrPort `json:"-"`
+	AWGStrongUDP       bool           `json:"-"`
 	AWGFastUDP         bool           `json:"-"`
+	PeakDirectUDP      bool           `json:"-"`
+	AWGPQPressure      bool           `json:"-"`
 	NaiveH3UDP         bool           `json:"-"`
 	PQWireGuardUDP     bool           `json:"-"`
 	UnwrappedTunnelUDP bool           `json:"-"`
@@ -297,13 +300,20 @@ func (p *DesktopLinuxSocketPolicy) receivePressure(peer netip.AddrPort, raw sysc
 	if !p.options.BufferTunnelUDP || !peer.IsValid() || peer.Port() == 0 || peer != p.options.PressurePeer || raw == nil {
 		return nil
 	}
-	return watchReceivePressure(raw)
+	maximum := desktopTunnelReceiveLimit
+	if p.options.AWGPQPressure || (p.options.AWGStrongUDP && peer == p.options.BurstDataPeer) {
+		// The selected AWG data stream can exhaust 8 MiB before the
+		// next read. Allow one more doubling only on observed pressure.
+		maximum *= 2
+	}
+	return watchReceivePressure(raw, maximum)
 }
 
-func watchReceivePressure(raw syscall.RawConn) func() {
+const desktopTunnelReceiveLimit = 8 << 20
+
+func watchReceivePressure(raw syscall.RawConn, maximum int) func() {
 	// Values below are kernel accounting bytes, including packet metadata.
-	// Only a busy socket may grow. Limit peak allowance to 8 MiB per socket.
-	const maximum = 8 << 20
+	// Each authorized socket grows only if at least a quarter full.
 	var disabled bool
 	var limit int
 	sample := func(h uintptr) {
@@ -395,7 +405,12 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 			// data peer. Linux accounts twice the requested bytes.
 			if peer, ok := ctx.Value(desktopDialedUDPPeer{}).(netip.AddrPort); ok && peer.IsValid() && peer == p.options.BurstDataPeer {
 				request = 2 << 20
-				if p.options.AWGFastUDP {
+				if p.options.PeakDirectUDP || p.options.AWGStrongUDP {
+					// The dedicated WG and AWG queues can fill while
+					// the reader is descheduled. Use the existing peak allowance
+					// at bind time, before the first pressure sample is possible.
+					request = desktopTunnelReceiveLimit / 2
+				} else if p.options.AWGFastUDP {
 					request += 640 << 10
 				} else if p.options.UnwrappedTunnelUDP {
 					request += 128 << 10

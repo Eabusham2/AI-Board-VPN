@@ -65,6 +65,16 @@ func (o *Owner) Dial(ctx context.Context, datagram bool, port uint16, dial func(
 	}
 	var secured net.Conn
 	if err == nil {
+		if datagram {
+			// Bind the signal to the owner's graph even when the inner transport
+			// supplied an independent dial context. Keep its deadline and cancellation.
+			if o.parent.Value(packetExitKey{}) == true {
+				setup = WithPacketExit(setup)
+			}
+			if pressure, ok := o.parent.Value(pressureKey{}).(*queuePressure); ok {
+				setup = context.WithValue(setup, pressureKey{}, pressure)
+			}
+		}
 		secured, err = Open(setup, Prefix(raw, datagram), key, datagram, port)
 	} else if raw != nil {
 		_ = raw.Close()

@@ -666,8 +666,15 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 	return out, nil
 }
 
+// Check external owners before taking s.mu. The caller checks closing under
+// that lock together with its own socket state, without a second lock cycle.
+func (s *desktopSocket) ownersCurrent() bool {
+	return s.broker.Current() && (s.parent == nil || s.parent.allowed(s.parent.remote)) &&
+		(s.applicationCurrent == nil || s.applicationCurrent())
+}
+
 func (s *desktopSocket) live() bool {
-	if !s.broker.Current() || s.parent != nil && !s.parent.allowed(s.parent.remote) || s.applicationCurrent != nil && !s.applicationCurrent() {
+	if !s.ownersCurrent() {
 		return false
 	}
 	s.mu.Lock()
@@ -676,8 +683,12 @@ func (s *desktopSocket) live() bool {
 }
 
 func validDesktopSocketReceipt(receipt DesktopSocketReceipt, request DesktopSocketGrant, now time.Time) bool {
-	return receipt.Grant == request && request.Sequence != 0 && receipt.ObservedAt > 0 && receipt.ObservedAt <= now.UnixMilli() &&
-		now.UnixMilli()-receipt.ObservedAt <= DesktopSocketReadbackAge.Milliseconds() && receipt.ExpiresAt > now.UnixMilli() &&
+	return receipt.Grant == request && request.Sequence != 0 && receipt.freshAt(now.UnixMilli())
+}
+
+func (receipt *DesktopSocketReceipt) freshAt(now int64) bool {
+	return receipt.ObservedAt > 0 && receipt.ObservedAt <= now &&
+		now-receipt.ObservedAt <= DesktopSocketReadbackAge.Milliseconds() && receipt.ExpiresAt > now &&
 		receipt.ExpiresAt-receipt.ObservedAt <= DesktopSocketGrantMaxAge.Milliseconds()
 }
 
@@ -698,12 +709,12 @@ func (s *desktopSocket) permit(ctx context.Context, remote netip.AddrPort) (*des
 	s.mu.Unlock()
 	// A renewal owns control serialization, not data admission while the last
 	// real readback is still valid. This matters for Snowflake's UDP socket.
-	if peer.live(time.Now()) {
+	if peer.live() {
 		return peer, nil
 	}
 	peer.op.Lock()
 	defer peer.op.Unlock()
-	if peer.live(time.Now()) {
+	if peer.live() {
 		return peer, nil
 	}
 	if err := s.apply(ctx, peer); err != nil {
@@ -715,14 +726,28 @@ func (s *desktopSocket) permit(ctx context.Context, remote netip.AddrPort) (*des
 func (peer *desktopSocketPeer) snapshot() (DesktopSocketReceipt, bool) {
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
-	expected := peer.request
-	expected.Sequence = peer.receipt.Grant.Sequence
-	return peer.receipt, peer.valid && expected.Sequence > 0 && expected.Sequence <= peer.request.Sequence && peer.receipt.Grant == expected
+	return peer.receipt, peer.matchesLocked()
 }
 
-func (peer *desktopSocketPeer) live(now time.Time) bool {
-	receipt, valid := peer.snapshot()
-	return valid && validDesktopSocketReceipt(receipt, receipt.Grant, now)
+// A renewal can leave an older acknowledgment valid. Only that case needs
+// a copy. The common case compares every field in place under peer.mu.
+func (peer *desktopSocketPeer) matchesLocked() bool {
+	seq := peer.receipt.Grant.Sequence
+	if !peer.valid || seq == 0 || seq > peer.request.Sequence {
+		return false
+	}
+	if seq == peer.request.Sequence {
+		return peer.receipt.Grant == peer.request
+	}
+	expected := peer.request
+	expected.Sequence = seq
+	return peer.receipt.Grant == expected
+}
+
+func (peer *desktopSocketPeer) live() bool {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return peer.matchesLocked() && peer.receipt.freshAt(time.Now().UnixMilli())
 }
 
 // apply is serialized with both refresh and removal. A late/unknown write is

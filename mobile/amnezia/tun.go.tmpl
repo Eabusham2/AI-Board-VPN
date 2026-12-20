@@ -1,8 +1,10 @@
 package routervpnamnezia
 
 import (
+	"bytes"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -115,7 +117,9 @@ func (t *nativeTun) configuredPadding(padding int) error {
 }
 func (t *nativeTun) Events() <-chan awgtun.Event { return t.events }
 func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
-	if len(buffers) != 1 || len(sizes) < 1 || offset < 0 || offset > len(buffers[0]) {
+	// The device supplies max(bind, TUN) buffers. The stack still reads
+	// one packet including the original S4 offset transition.
+	if len(buffers) == 0 || len(buffers) > peerReceiveLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
 		return 0, errors.New("invalid AWG TUN read")
 	}
 	select {
@@ -148,6 +152,46 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 		return 1, nil
 	}
 }
+
+// sing-tun v0.9.3 coalesces only into an existing buffer. Reserve space
+// on the first TCP frame of each flow, never on a lone frame. The pinned
+// writer subtracts the virtio prefix again from a post-prefix slice.
+// This is storage planning only. sing-tun still checks every header,
+// checksum, segment boundary and ECN bit before joining anything.
+func tcpReturnTailroom(buffers [][]byte, offset, headroom int) (extra [peerReceiveLimit]int) {
+	if runtime.GOOS != "linux" || headroom != 10 || offset < 0 ||
+		len(buffers) < 2 || len(buffers) > peerReceiveLimit {
+		return
+	}
+	var keys [peerReceiveLimit][]byte
+	for i, frame := range buffers {
+		if offset > len(frame) || len(frame)-offset > 1500 {
+			return [peerReceiveLimit]int{}
+		}
+		p := frame[offset:]
+		var key []byte
+		switch {
+		case len(p) > 40 && p[0] == 0x45 && p[9] == 6:
+			key = p[12:24] // IPv4 addresses and both ports
+		case len(p) > 60 && p[0]>>4 == 6 && p[6] == 6:
+			key = p[8:44] // IPv6 without extension headers
+		default:
+			continue
+		}
+		keys[i] = key
+		for j, first := range keys[:i] {
+			if bytes.Equal(first, key) {
+				if extra[j] == 0 {
+					extra[j] = headroom
+				}
+				extra[j] += len(p)
+				break
+			}
+		}
+	}
+	return
+}
+
 func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	select {
 	case <-t.done:
@@ -156,14 +200,34 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	}
 	returnPath := t.returnPath.Load()
 	if returnPath == nil {
+		if len(buffers) > 1 && t.Device.BatchSize() == 1 {
+			for i := range buffers {
+				n, err := t.Device.Write(buffers[i:i+1], offset)
+				if err != nil {
+					return i, err
+				}
+				if n != 1 {
+					return i, errors.New("incomplete AWG stack write")
+				}
+			}
+			return len(buffers), nil
+		}
 		return t.Device.Write(buffers, offset)
 	}
+	// Each copy remains independently owned by ReturnPackets. A four-frame
+	// batch adds at most three 1500-byte tails and two virtio prefixes.
+	extra := tcpReturnTailroom(buffers, offset, returnPath.headroom)
 	packets := make([][]byte, 0, len(buffers))
-	for _, buffer := range buffers {
+	for i, buffer := range buffers {
 		if offset < 0 || offset > len(buffer) {
 			return 0, errors.New("invalid AWG TUN write")
 		}
-		packet := make([]byte, returnPath.headroom+len(buffer)-offset)
+		size := returnPath.headroom + len(buffer) - offset
+		capacity := size
+		if i < len(extra) {
+			capacity += extra[i]
+		}
+		packet := make([]byte, size, capacity)
 		copy(packet[returnPath.headroom:], buffer[offset:])
 		packets = append(packets, packet)
 	}

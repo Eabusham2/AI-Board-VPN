@@ -76,12 +76,39 @@ func (c *taggedConn) Write(b []byte) (int, error) {
 	}
 	c.scratch = append(c.scratch[:0], tag...)
 	c.scratch = append(c.scratch, b...)
-	n, err := c.Conn.Write(c.scratch)
+	return c.writeDatagram(c.scratch, len(b))
+}
+
+// Caller holds c.mu across the entire connected write.
+func (c *taggedConn) writeDatagram(frame []byte, size int) (int, error) {
+	n, err := c.Conn.Write(frame)
 	if err != nil {
 		return 0, err
 	}
-	if n != len(c.scratch) {
+	if n != len(frame) {
 		return 0, io.ErrShortWrite
 	}
-	return len(b), nil
+	return size, nil
+}
+
+// Keep the discriminator next to the client's reusable SRTP output. DTLS
+// control writes still use separate scratch space and the same socket lock.
+func packetSender(conn net.Conn) ([]byte, func([]byte) (int, error)) {
+	const capacity = MaxDatagram + PacketOverhead
+	c, ok := conn.(*taggedConn)
+	if !ok || !c.datagram {
+		return make([]byte, 0, capacity), conn.Write
+	}
+	frame := make([]byte, len(PacketPreface)+capacity)
+	copy(frame, PacketPreface)
+	wire := frame[len(PacketPreface):]
+	return wire[:0], func(b []byte) (int, error) {
+		// Fall back to the ordinary writer if the cipher moved its output.
+		if !packetRecord(b) || &b[0] != &wire[0] {
+			return c.Write(b)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.writeDatagram(frame[:len(PacketPreface)+len(b)], len(b))
+	}
 }

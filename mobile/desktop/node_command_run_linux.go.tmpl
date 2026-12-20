@@ -13,9 +13,11 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/directaes"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
 	tun "github.com/sagernet/sing-tun"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
@@ -379,13 +381,38 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 	if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
 		graph = tun.RouterVPNWithLocalWindow(graph)
 		sealed, meta, capture, err := node.ReadValidated()
-		// This profile may opt in only on its exact, protected MAX graph.
-		// No host, IP address or port is a performance-policy signal.
-		if err == nil && sealed == string(parsed.RawMessage) && capture.LinuxMAXTCPFeedback &&
-			meta.TargetOS == "linux" && mobilemultihop.MAXMode(meta.Mode) && meta.Mode == capture.Mode &&
+		// Bind both hints to the original protected node, never to an
+		// interface name, address, port or user-supplied outbound tag.
+		if err == nil && sealed == string(parsed.RawMessage) &&
+			meta.TargetOS == "linux" && meta.Mode == capture.Mode &&
 			(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
 			!meta.AppTCP && meta.FinalTag == "proxy" && len(capture.PhysicalRoots) > 0 {
-			graph = tun.RouterVPNWithMAXRouteWindow(graph)
+			graph = tun.RouterVPNWithStreamReplies(graph, meta.Mode, meta.StartLayer)
+			maxNode := mobilemultihop.MAXMode(meta.Mode)
+			if maxNode && capture.LinuxMAXTCPFeedback {
+				graph = tun.RouterVPNWithMAXRouteWindow(graph)
+			}
+			// MAX (including an outer Start Layer) retains a PQ WG/AWG base.
+			if maxNode || mobilemultihop.NodeMultihopPacketExitMode(meta.Mode) {
+				graph = tun.RouterVPNWithRouteECN(graph)
+				// The outer data queue is shared only by this node's verified packet
+				// path. Leave imported graphs, nested stacks and other transports alone.
+				if !maxNode && meta.StartLayer == "direct-aes-256-gcm" && len(capture.PhysicalRoots) == 1 && capture.PhysicalRoots[0].Type == "routervpn-direct-aes" {
+					switch meta.Mode {
+					case "awg2-strong":
+						graph = directaes.WithPacketExit(graph)
+						graph = routervpnamnezia.WithReadyReceive(graph)
+						var pressure func() bool
+						graph, pressure = directaes.WithReadyQueuePressure(graph)
+						graph = tun.RouterVPNWithReceiverPressure(graph, pressure)
+					case "wg", "wg-pq":
+						graph = directaes.WithPacketExit(graph)
+						var pressure func() bool
+						graph, pressure = directaes.WithQueuePressure(graph)
+						graph = tun.RouterVPNWithReceiverPressure(graph, pressure)
+					}
+				}
+			}
 		}
 	}
 	parsed.Log = &option.LogOptions{Disabled: true}

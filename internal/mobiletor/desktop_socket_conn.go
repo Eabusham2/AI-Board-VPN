@@ -10,13 +10,13 @@ import (
 )
 
 func (s *desktopSocket) allowed(remote netip.AddrPort) bool {
-	if !s.live() {
+	if !s.ownersCurrent() {
 		return false
 	}
 	s.mu.Lock()
-	peer := s.peers[remote]
+	peer, closing := s.peers[remote], s.closing
 	s.mu.Unlock()
-	return peer != nil && peer.live(time.Now())
+	return !closing && peer != nil && peer.live()
 }
 
 func (s *desktopSocket) leaseDeadline() time.Time {
@@ -101,7 +101,7 @@ func (s *desktopSocket) deadline(value time.Time, read, write bool) error {
 }
 
 func (s *desktopSocket) beginIO() error {
-	if !s.live() {
+	if !s.ownersCurrent() {
 		s.stop()
 		return net.ErrClosed
 	}
@@ -230,18 +230,13 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 			if p.pressure != nil && p.countdown == 0 {
 				p.pressure()
 				p.countdown = 63
-				// Socket control can outlast the peer receipt. Recheck the
-				// exact grant as well as liveness before releasing this packet.
-				if !s.allowed(remote) {
-					return 0, netip.AddrPort{}, net.ErrClosed
-				}
-			} else {
-				if p.countdown != 0 {
-					p.countdown--
-				}
-				if !s.live() {
-					return 0, netip.AddrPort{}, net.ErrClosed
-				}
+			} else if p.countdown != 0 {
+				p.countdown--
+			}
+			// Both socket control and the final owner observation can outlast
+			// a grant. Check the exact receipt again before exposing any bytes.
+			if !s.allowed(remote) {
+				return 0, netip.AddrPort{}, net.ErrClosed
 			}
 			return copy(data, buffer[:n]), remote, nil
 		}

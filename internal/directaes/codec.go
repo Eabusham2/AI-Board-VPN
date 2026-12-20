@@ -156,13 +156,23 @@ func output(dst []byte, size int) ([]byte, error) {
 // Seal writes an authenticated packet into caller-owned storage. dst must be
 // disjoint from plain and have room for PacketOverhead, or be nil to allocate.
 func (c *PacketCodec) Seal(dst, plain []byte) ([]byte, error) {
+	return c.seal(dst, plain, 0)
+}
+
+// A bound service adds an authenticated selector before the payload. Write
+// both directly into the cipher's input instead of retaining a plaintext frame.
+func (c *PacketCodec) seal(dst, plain []byte, port uint16) ([]byte, error) {
 	if c == nil || c.state == nil {
 		return nil, net.ErrClosed
 	}
-	if len(plain) > MaxDatagram {
+	size := len(plain)
+	if port != 0 {
+		size += 2
+	}
+	if size > MaxDatagram {
 		return nil, ErrInvalidPacket
 	}
-	out, err := output(dst, len(plain)+PacketOverhead)
+	out, err := output(dst, size+PacketOverhead)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +180,7 @@ func (c *PacketCodec) Seal(dst, plain []byte) ([]byte, error) {
 	d := &s.tx
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return s.sealLocked(out, plain, s.txTimestamp())
+	return s.sealLocked(out, plain, s.txTimestamp(), port)
 }
 
 func (s *packetState) txTimestamp() uint32 {
@@ -180,7 +190,7 @@ func (s *packetState) txTimestamp() uint32 {
 // The caller holds tx.mu and provides room for the tag. Plain is either
 // disjoint from out or already at its exact payload position in out.
 // Each packet has its own index, including packets with a common timestamp.
-func (s *packetState) sealLocked(out, plain []byte, stamp uint32) ([]byte, error) {
+func (s *packetState) sealLocked(out, plain []byte, stamp uint32, port uint16) ([]byte, error) {
 	d := &s.tx
 	if err := s.reserve(d); err != nil {
 		return nil, err
@@ -190,8 +200,13 @@ func (s *packetState) sealLocked(out, plain []byte, stamp uint32) ([]byte, error
 	if _, err := d.header.MarshalTo(out); err != nil {
 		return nil, err
 	}
-	copy(out[packetHeader:], plain)
-	wire, err := d.ctx.EncryptRTP(out[:0], out[:packetHeader+len(plain)], &d.header)
+	start := packetHeader
+	if port != 0 {
+		binary.BigEndian.PutUint16(out[start:], port)
+		start += 2
+	}
+	copy(out[start:], plain)
+	wire, err := d.ctx.EncryptRTP(out[:0], out[:start+len(plain)], &d.header)
 	if err != nil {
 		clear(out)
 		s.expired.Store(true)

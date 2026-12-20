@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"time"
 
@@ -78,8 +79,17 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 	// immutable endpoint once instead of allocating a copy for every packet.
 	var endpoint awgconn.Endpoint = peerEndpoint(b.target)
 	b.mu.Unlock()
+	// The protected transport must explicitly support reading ready records.
+	var readBatch func([][]byte, []int) (int, error)
+	if b.BatchSize() > 1 {
+		if owner, ok := c.(interface {
+			RouterVPNReadyPackets(context.Context, net.Conn, uint16) func([][]byte, []int) (int, error)
+		}); ok {
+			readBatch = owner.RouterVPNReadyPackets(ctx, c, b.target.Port())
+		}
+	}
 	receive := func(packets [][]byte, sizes []int, endpoints []awgconn.Endpoint) (int, error) {
-		if len(packets) != 1 || len(sizes) < 1 || len(endpoints) < 1 {
+		if len(packets) == 0 || len(packets) > b.BatchSize() || len(sizes) < len(packets) || len(endpoints) < len(packets) {
 			return 0, errors.New("invalid AWG receive batch")
 		}
 		current := func() bool {
@@ -90,7 +100,13 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 		if !current() {
 			return 0, net.ErrClosed
 		}
-		n, err := c.Read(packets[0])
+		var err error
+		count := 1
+		if readBatch != nil {
+			count, err = readBatch(packets, sizes)
+		} else {
+			sizes[0], err = c.Read(packets[0])
+		}
 		// Native userspace UDP returns its own closed-endpoint error. Retired
 		// binds must report net.ErrClosed to stop the AWG receive worker, and
 		// must never publish a late successful packet into a successor.
@@ -100,9 +116,16 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 		if err != nil {
 			return 0, err
 		}
-		sizes[0] = n
-		endpoints[0] = endpoint
-		return 1, nil
+		if count < 1 || count > len(packets) {
+			return 0, errors.New("invalid AWG receive count")
+		}
+		for i := 0; i < count; i++ {
+			if sizes[i] < 0 || sizes[i] > len(packets[i]) {
+				return 0, errors.New("invalid AWG packet length")
+			}
+			endpoints[i] = endpoint
+		}
+		return count, nil
 	}
 	return []awgconn.ReceiveFunc{receive}, 0, nil
 }
@@ -127,7 +150,23 @@ func (b *peerBind) SetMark(mark uint32) error {
 	}
 	return nil
 }
-func (b *peerBind) BatchSize() int { return 1 }
+
+// Only the captured Linux Strong Direct AES node opts into a wider
+// device receive batch. The connection must also supply its own reader.
+type readyReceiveKey struct{}
+
+func WithReadyReceive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readyReceiveKey{}, true)
+}
+
+const peerReceiveLimit = 4
+
+func (b *peerBind) BatchSize() int {
+	if runtime.GOOS == "linux" && b.ctx != nil && b.ctx.Value(readyReceiveKey{}) == true && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
+		return peerReceiveLimit
+	}
+	return 1
+}
 func (b *peerBind) ParseEndpoint(value string) (awgconn.Endpoint, error) {
 	remote, err := netip.ParseAddrPort(value)
 	if err != nil || remote != b.target {

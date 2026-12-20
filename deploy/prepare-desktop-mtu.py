@@ -47,6 +47,25 @@ def system_reader_patch(raw):
     original = b'\t\tgo s.handler.NewConnectionEx(s.ctx, conn, M.SocksaddrFromNetIP(session.Source), M.SocksaddrFromNetIP(session.Destination), nil)'
     if raw.count(original) != 1:
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
+    edits = (
+        (b'type System struct {', b'type System struct {\n\troutervpnReply4      func(header.IPv4, header.TCP, *TCPSession)'),
+        (b'\tpacketBuffer := make([]byte, s.mtu+PacketOffset)', b"""	if link, ok := s.tun.(interface {
+		routervpnStreamReplies(*System) func(header.IPv4, header.TCP, *TCPSession)
+	}); ok {
+		s.routervpnReply4 = link.routervpnStreamReplies(s)
+	}
+	packetBuffer := make([]byte, s.mtu+PacketOffset)"""),
+        (b'\t\trewriteIPv4TCP(ipHdr, tcpHdr, s.txChecksumOffload,\n\t\t\tsession.Destination.Addr(),', b"""		if s.routervpnReply4 != nil && ipHdr[0] == 0x45 && !ipHdr.More() && ipHdr.FragmentOffset() == 0 && len(tcpHdr) >= header.TCPMinimumSize {
+			s.routervpnReply4(ipHdr, tcpHdr, session)
+			return true, nil
+		}
+		rewriteIPv4TCP(ipHdr, tcpHdr, s.txChecksumOffload,
+			session.Destination.Addr(),"""),
+    )
+    for before, after in edits:
+        if raw.count(before) != 1:
+            raise ValueError('Pinned scalar TUN reply boundary changed')
+        raw = raw.replace(before, after, 1)
     return raw.replace(original, b"""		if link, ok := s.tun.(interface{ routervpnLocalWindow(*System, net.Conn) }); ok {
 			link.routervpnLocalWindow(s, conn)
 		}
@@ -114,7 +133,15 @@ def linux_retirement_patch(raw):
             end = len(raw)
         raw = raw[:start]+body+raw[end:]
 
-    replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int')
+    replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool')
+    # Only the locally owned Linux virtual interface can receive this callback.
+    replace(b'\t\terr := handleGRO(buffers, offset, t.tcpGROTable, t.udpGROTable, t.gro, &t.gsoToWrite)',
+            b'\t\tif take := t.routervpnPressure; take != nil && offset >= virtioNetHdrLen && t.options.RouterVPNNetworkLifetime.Err() == nil {\n'
+            b'\t\t\tfor _, b := range buffers {\n'
+            b'\t\t\t\tif len(b) > offset && routervpnSignalReceiver(b[offset:], take) { break }\n'
+            b'\t\t\t}\n'
+            b'\t\t}\n'
+            b'\t\terr := handleGRO(buffers, offset, t.tcpGROTable, t.udpGROTable, t.gro, &t.gsoToWrite)')
     replace(b'flags := unix.IFF_TUN | unix.IFF_NO_PI', b'flags := unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_TUN_EXCL')
     replace(b'unix.Open(controlPath, unix.O_RDWR, 0)', b'unix.Open(controlPath, unix.O_RDWR|unix.O_CLOEXEC, 0)')
     replace(b'\t\tunix.Close(fd)\n\t\treturn 0, E.Cause(err, "set nonblock")', b'\t\treturn fd, E.Cause(err, "set nonblock")')

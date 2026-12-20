@@ -120,7 +120,7 @@ func (c *PacketCodec) sealReplies(records, replies [][]byte) error {
 	stamp := s.txTimestamp()
 	for i, reply := range replies {
 		size := len(reply) + PacketOverhead
-		wire, err := s.sealLocked(records[i][:size], reply, stamp)
+		wire, err := s.sealLocked(records[i][:size], reply, stamp, 0)
 		if err != nil {
 			return err
 		}

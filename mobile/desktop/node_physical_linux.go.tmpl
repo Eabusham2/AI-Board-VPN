@@ -77,6 +77,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		case "wg", "wg-pq", "awg2-fast", "awg2-strong", "awg2-pq", "hysteria2", "naive-h3", "custom", "max-quic-wg", "max-quic-awg":
 			options.BufferTunnelUDP = true
 			options.PQWireGuardUDP = meta.Mode == "wg-pq"
+			options.AWGPQPressure = meta.Mode == "awg2-pq"
 			options.NaiveH3UDP = meta.Mode == "naive-h3"
 			options.UnwrappedTunnelUDP = meta.StartLayer == "" || meta.StartLayer == "off"
 			// Restrict the pressure sampler to one captured, connected
@@ -97,8 +98,10 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 				}
 			}
 			fast := meta.Mode == "awg2-fast"
-			unwrappedAWG := options.UnwrappedTunnelUDP && (fast || meta.Mode == "awg2-strong")
-			direct := meta.StartLayer == "direct-aes-256-gcm" && (fast || meta.Mode == "hysteria2" || meta.Mode == "wg")
+			strong := meta.Mode == "awg2-strong"
+			wrappedPQ := meta.Mode == "awg2-pq" && meta.StartLayer == "direct-aes-256-gcm"
+			unwrappedAWG := options.UnwrappedTunnelUDP && (fast || strong)
+			direct := meta.StartLayer == "direct-aes-256-gcm" && (strong || fast || wrappedPQ || meta.Mode == "hysteria2" || meta.Mode == "wg")
 			if (unwrappedAWG || direct) && len(captured.PhysicalRoots) == 1 {
 				root := captured.PhysicalRoots[0]
 				expected := unwrappedAWG && root.Type == mobilemultihop.AmneziaType || direct && root.Type == "routervpn-direct-aes"
@@ -107,6 +110,13 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 					if addr, err := netip.ParseAddr(dst.Host); err == nil && dst.Network == "udp" && dst.Port > 0 && dst.Port <= 65535 {
 						options.BurstDataPeer = netip.AddrPortFrom(addr, uint16(dst.Port))
 						options.AWGFastUDP = fast
+						if strong {
+							// The ordinary and Direct AES data sockets share this exact
+							// captured peer. Never expand the grant to DNS or another role.
+							options.AWGStrongUDP = true
+							options.PressurePeer = options.BurstDataPeer
+						}
+						options.PeakDirectUDP = direct && (meta.Mode == "wg" || wrappedPQ)
 					}
 				}
 			}
