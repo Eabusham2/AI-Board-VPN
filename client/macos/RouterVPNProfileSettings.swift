@@ -16,6 +16,7 @@ private struct RouterVPNProfileSettingsPayloadV2: Codable {
     var autoRequireEncrypted: Bool
     var autoRequireObfuscation: Bool
     var autoRequirePQ: Bool?
+    var macNaiveH3Parallel: Bool?
     var dnsParallel: Bool?
     var dnsUpstreams: [MacDNSUpstream]?
     var splitMode: String?
@@ -48,6 +49,7 @@ private struct RouterVPNProfileSettingsPayloadV2: Codable {
         case autoConnect = "auto_connect"
         case autoRequireEncrypted = "auto_require_encrypted"
         case autoRequireObfuscation = "auto_require_obfuscation"
+        case macNaiveH3Parallel = "mac_naive_h3_parallel"
         case autoRequirePQ = "auto_require_pq", dnsParallel = "dns_parallel", dnsUpstreams = "dns_upstreams"
         case splitMode = "split_tunnel_mode", splitApps = "split_tunnel_apps"
         case baseTunnel = "base_tunnel"
@@ -496,6 +498,17 @@ extension ProductWindowController {
                 let autoEncrypted = check("Require encrypted AUTO candidates", value: settings.autoRequireEncrypted)
                 let autoObfuscated = check("Require obfuscation for AUTO candidates", value: settings.autoRequireObfuscation)
                 let pq = check("Require quantum resistance", value: settings.autoRequirePQ == true)
+                var h3Pair: NSButton?
+                if supportsNodeSettings, let enabled = settings.macNaiveH3Parallel {
+                    let button = check("Naive HTTP/3 speed option · Allow two sessions", value: enabled)
+                    button.isEnabled = !settingsMutationBusy
+                    h3Pair = button
+                    let note = NSTextField(wrappingLabelWithString: "SMART AUTO can try two sessions. This may improve speed and make the tunnel easier to detect.")
+                    note.textColor = .secondaryLabelColor
+                    note.font = .systemFont(ofSize: 11)
+                    note.preferredMaxLayoutWidth = 510
+                    form.addArrangedSubview(note)
+                }
                 let parallel = check("Query multiple DNS upstreams in parallel", value: settings.dnsParallel == true)
                 func listEditor(_ title: String, rows: [String], editable: Bool) -> NSTextView {
                     let heading = NSTextField(wrappingLabelWithString: title); form.addArrangedSubview(heading)
@@ -601,6 +614,7 @@ extension ProductWindowController {
                         settings.splitApps = apps.string.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                     }
                     if supportsNodeSettings { settings.autoRequirePQ = pq.state == .on }
+                    if let h3Pair { settings.macNaiveH3Parallel = h3Pair.state == .on }
                     settings.startLayer = (startLayer.selectedItem?.representedObject as? String) ?? "off"
                     settings.mtuPolicy = (mtu.selectedItem?.representedObject as? String) ?? "auto"
                     let manualValue = Int(manual.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0

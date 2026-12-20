@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -276,6 +277,13 @@ func (p *desktopSmartPerformance) candidates(best common.Mode, visited map[strin
 		}
 	}
 	sort.SliceStable(unvisited, func(i, j int) bool {
+		// Try the opted-in H3 transport early. The caller still checks
+		// eligibility, required protections and a fresh measurement, and
+		// restores the proved winner if this candidate loses.
+		if runtime.GOOS == "darwin" && p.profile.MacNaiveH3Parallel && p.profile.External == nil &&
+			(unvisited[i] == "naive-h3" || unvisited[j] == "naive-h3") {
+			return unvisited[i] == "naive-h3" && unvisited[j] != "naive-h3"
+		}
 		a, aok := ranks[unvisited[i]]
 		b, bok := ranks[unvisited[j]]
 		if aok != bok {

@@ -258,6 +258,14 @@ func deriveDesktopNodePolicyCapture(original *NodeProfile, inputs desktopNodePol
 	if !proofID.MatchString(meta.SourceSHA256) {
 		return nil, desktopNodePolicyError
 	}
+	// Apply the local preference only after validating the original graph.
+	// Record the resulting transport in both the root and graph digests.
+	if targetOS == "darwin" && original.profile["mac_naive_h3_parallel"] == true &&
+		(meta.Mode == "naive-h3" || meta.Mode == "custom") {
+		if err := enableMacNaiveH3Pair(graph); err != nil {
+			return nil, err
+		}
+	}
 	for index, root := range physical {
 		root["detour"] = DesktopNodePhysicalTag
 		meta.Roots[index].DerivedSHA256 = desktopExternalObjectDigest(root)

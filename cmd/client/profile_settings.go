@@ -12,6 +12,7 @@ import (
 )
 
 type profileSettingsRequest struct {
+	MacNaiveH3Parallel     *bool                 `json:"mac_naive_h3_parallel,omitempty"`
 	LinuxMAXTCPFeedback    *bool                 `json:"linux_max_tcp_feedback,omitempty"`
 	AutoRequirePQ          *bool                 `json:"auto_require_pq,omitempty"`
 	DNSParallel            *bool                 `json:"dns_parallel,omitempty"`
@@ -38,6 +39,7 @@ type profileSettingsRequest struct {
 }
 
 type profileSettingsResponse struct {
+	MacNaiveH3Parallel          *bool                `json:"mac_naive_h3_parallel,omitempty"`
 	PairedDirectAES              bool                 `json:"paired_direct_aes"`
 	LinuxMAXTCPFeedbackSupported bool                 `json:"linux_max_tcp_feedback_supported,omitempty"`
 	LinuxMAXTCPFeedback          bool                 `json:"linux_max_tcp_feedback,omitempty"`
@@ -150,7 +152,7 @@ func (a *app) profileSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	source := publicProfileToken(profile)
-	if request.ProfileID != nil || request.ProfileToken != nil || request.LinuxMAXTCPFeedback != nil {
+	if request.ProfileID != nil || request.ProfileToken != nil || request.LinuxMAXTCPFeedback != nil || request.MacNaiveH3Parallel != nil {
 		if request.ProfileID == nil || request.ProfileToken == nil || *request.ProfileID != selected || *request.ProfileToken != source {
 			http.Error(w, "selected node or settings changed; reopen Settings", http.StatusConflict)
 			return
@@ -219,6 +221,12 @@ func (a *app) profileSettings(w http.ResponseWriter, r *http.Request) {
 
 func applyProfileSettings(profile common.RouterProfile, q profileSettingsRequest) (common.RouterProfile, error) {
 	updated := profile
+	if q.MacNaiveH3Parallel != nil {
+		if runtime.GOOS != "darwin" || profile.External != nil || profile.NodeKind != "router-vpn" {
+			return profile, errors.New("parallel Naive H3 requires a paired Mac node")
+		}
+		updated.MacNaiveH3Parallel = *q.MacNaiveH3Parallel
+	}
 	if q.LinuxMAXTCPFeedback != nil {
 		if runtime.GOOS != "linux" || profile.External != nil || profile.NodeKind != "router-vpn" {
 			return profile, errors.New("MAX TCP feedback requires a paired Linux node")
@@ -346,6 +354,9 @@ func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
 		EffectiveMTU: p.EffectiveMTU, EffectiveMTUSource: p.EffectiveMTUSource,
 		DAITAEnabled: p.DAITAEnabled, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled,
 		Note: "Settings apply only to the selected AI-Board-VPN profile. Disconnect and wait for any AUTO, SMART or CUSTOM transition to finish before editing. New profiles default to SMART AUTO, IPv6 On, Auto MTU and Start Layer Off. Direct AES uses authenticated TLS or DTLS and reuses native SS2022 AES-256-GCM where it already protects a lane. The original AES option uses Shadowsocks 2022. AES+XOR adds whitening after authentication. Unsupported configurations fail closed.",
+	}
+	if runtime.GOOS == "darwin" && p.External == nil && p.NodeKind == "router-vpn" {
+		response.MacNaiveH3Parallel = &p.MacNaiveH3Parallel
 	}
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")

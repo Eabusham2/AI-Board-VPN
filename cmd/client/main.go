@@ -609,6 +609,8 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		p = selected
+		// Only a local choice may opt in to a second observable H3 session.
+		p.MacNaiveH3Parallel = false
 		// Each local user chooses MAX feedback after enrollment.
 		p.LinuxMAXTCPFeedback = false
 		p.ID = newID()
