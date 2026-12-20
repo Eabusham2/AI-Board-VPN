@@ -21,6 +21,7 @@ func liveMeasurementProfileToken(p common.RouterProfile) string {
 	}
 	identity := common.RouterProfile{
 		MacNaiveH3Parallel: p.MacNaiveH3Parallel,
+		LinuxNaiveH3Parallel: p.LinuxNaiveH3Parallel,
 		LinuxMAXTCPFeedback: p.LinuxMAXTCPFeedback,
 		AutoRequirePQ: p.AutoRequirePQ, DNSParallel: p.DNSParallel, DNSUpstreams: p.DNSUpstreams,
 		SplitTunnelMode: splitMode, SplitTunnelApps: p.SplitTunnelApps,

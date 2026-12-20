@@ -276,11 +276,14 @@ func (p *desktopSmartPerformance) candidates(best common.Mode, visited map[strin
 			unvisited = append(unvisited, id)
 		}
 	}
+	tryPairedH3 := p.profile.External == nil && p.profile.NodeKind == "router-vpn" &&
+		(runtime.GOOS == "darwin" && p.profile.MacNaiveH3Parallel ||
+			runtime.GOOS == "linux" && p.profile.LinuxNaiveH3Parallel)
 	sort.SliceStable(unvisited, func(i, j int) bool {
 		// Try the opted-in H3 transport early. The caller still checks
 		// eligibility, required protections and a fresh measurement, and
 		// restores the proved winner if this candidate loses.
-		if runtime.GOOS == "darwin" && p.profile.MacNaiveH3Parallel && p.profile.External == nil &&
+		if tryPairedH3 &&
 			(unvisited[i] == "naive-h3" || unvisited[j] == "naive-h3") {
 			return unvisited[i] == "naive-h3" && unvisited[j] != "naive-h3"
 		}

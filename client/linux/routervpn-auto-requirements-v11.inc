@@ -212,15 +212,28 @@ static void on_linux_auto_requirements_v11(GtkButton *button, gpointer data) {
     gtk_label_set_line_wrap(GTK_LABEL(start_note), TRUE);
     gtk_box_pack_start(GTK_BOX(box), start_note, FALSE, FALSE, 0);
 
+    GtkWidget *paired_h3 = NULL;
+    gboolean try_pair = FALSE;
+    if (linux_device_bool_v1(settings, "linux_naive_h3_parallel", &try_pair)) {
+        paired_h3 = gtk_check_button_new_with_label("Naive HTTP/3 speed option · Allow two sessions");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(paired_h3), try_pair);
+        gtk_box_pack_start(GTK_BOX(box), paired_h3, FALSE, FALSE, 0);
+        GtkWidget *detail = gtk_label_new(
+            "SMART AUTO can try two sessions. This may improve speed and make the tunnel easier to detect.");
+        gtk_label_set_xalign(GTK_LABEL(detail), 0);
+        gtk_label_set_line_wrap(GTK_LABEL(detail), TRUE);
+        gtk_box_pack_start(GTK_BOX(box), detail, FALSE, FALSE, 0);
+    }
+
     GtkWidget *max_feedback = NULL;
     gboolean can_tune_max = FALSE, limit_bursts = FALSE;
     if (linux_device_bool_v1(settings, "linux_max_tcp_feedback_supported", &can_tune_max) && can_tune_max) {
         linux_device_bool_v1(settings, "linux_max_tcp_feedback", &limit_bursts);
-        max_feedback = gtk_check_button_new_with_label("Reduce download bursts on MAX tunnels");
+        max_feedback = gtk_check_button_new_with_label("Reduce download bursts on MAX and compatible layered tunnels");
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(max_feedback), limit_bursts);
         gtk_box_pack_start(GTK_BOX(box), max_feedback, FALSE, FALSE, 0);
         GtkWidget *detail = gtk_label_new(
-            "Limits how much TCP data can be in flight. This may reduce packet loss under load and slow downloads on long-distance links. Applies to protected, single-node MAX connections without app splitting.");
+            "Limits how much TCP data can be in flight. This may reduce packet loss under load and slow downloads on long-distance links. Applies to protected MAX and compatible packet-over-stream paths without app splitting.");
         gtk_label_set_xalign(GTK_LABEL(detail), 0.0f);
         gtk_label_set_line_wrap(GTK_LABEL(detail), TRUE);
         gtk_box_pack_start(GTK_BOX(box), detail, FALSE, FALSE, 0);
@@ -243,6 +256,10 @@ static void on_linux_auto_requirements_v11(GtkButton *button, gpointer data) {
         json_builder_add_boolean_value(builder, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(encrypted)));
         json_builder_set_member_name(builder, "auto_require_obfuscation");
         json_builder_add_boolean_value(builder, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(obfuscated)));
+        if (paired_h3 != NULL) {
+            json_builder_set_member_name(builder, "linux_naive_h3_parallel");
+            json_builder_add_boolean_value(builder, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(paired_h3)));
+        }
         if (max_feedback != NULL) {
             json_builder_set_member_name(builder, "linux_max_tcp_feedback");
             json_builder_add_boolean_value(builder, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(max_feedback)));

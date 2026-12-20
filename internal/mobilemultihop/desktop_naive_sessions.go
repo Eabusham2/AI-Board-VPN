@@ -2,10 +2,10 @@ package mobilemultihop
 
 import "router-vpn/internal/multihoprelay"
 
-// The native Mac client owns both Cronet engines. They use the same
+// The native desktop client owns both Cronet engines. They use the same
 // authenticated transport, captured dialer, DNS resolver and retirement.
 // Never accept a concurrency setting from a downloaded transport definition.
-func enableMacNaiveH3Pair(graph map[string]any) error {
+func enableDesktopNaiveH3Pair(graph map[string]any) error {
 	rows, _ := graph["outbounds"].([]any)
 	for _, raw := range rows {
 		row, ok := raw.(map[string]any)

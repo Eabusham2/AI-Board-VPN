@@ -76,6 +76,7 @@ type NodeLatencyReceipt struct {
 
 type RouterProfile struct {
 	MacNaiveH3Parallel bool `json:"mac_naive_h3_parallel,omitempty"`
+	LinuxNaiveH3Parallel bool `json:"linux_naive_h3_parallel,omitempty"`
 	LinuxMAXTCPFeedback bool `json:"linux_max_tcp_feedback,omitempty"`
 	AutoRequirePQ bool `json:"auto_require_pq,omitempty"`
 	DNSParallel bool `json:"dns_parallel,omitempty"`
