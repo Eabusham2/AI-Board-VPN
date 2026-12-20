@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net"
 	"strings"
+
+	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
 
 // RouterVPNSetPQKey mutates only the originally captured peer. It shares the
@@ -58,4 +60,17 @@ func (e *Endpoint) RouterVPNSetPQKey(publicKey, key []byte) error {
 	}
 	e.runtime.UAPI = strings.Join(result, "\n")
 	return nil
+}
+
+func (e *Endpoint) RouterVPNFirstPQHandshake() (func(), func() bool, error) {
+	e.life.Lock()
+	defer e.life.Unlock()
+	if e.device == nil || e.closed || e.ctx.Err() != nil || !e.started.Load() {
+		return nil, nil, net.ErrClosed
+	}
+	peer := e.device.LookupPeer(awg.NoisePublicKey(e.runtime.PeerPublic))
+	if peer == nil {
+		return nil, nil, errors.New("missing initial AWG peer")
+	}
+	return peer.SendKeepalive, peer.RouterVPNFirstHandshakeReady, nil
 }

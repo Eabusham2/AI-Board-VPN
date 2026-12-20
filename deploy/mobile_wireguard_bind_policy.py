@@ -234,6 +234,26 @@ func resetWireGuardBatch(msgs []ipv6.Message) {
 )
 GRO_MODULE = dict(GRO_ONLY, upgrade_from=(GRO_ONLY, BIND_PATH), patches={BIND_PATH: GRO_ONLY['patches'][BIND_PATH] + BIND_EDITS})
 
+# The native paired PQ owner can wait for its original peer to finish the
+# first authenticated handshake. Expose a boolean, never key material, to
+# the retained protocol owner. Do not modify the handshake or its timers.
+PRE_HANDSHAKE = GRO_MODULE
+TIMERS = 'device/timers.go'
+GRO_MODULE = MODULE_OWNER.previous_module_copy(PRE_HANDSHAKE)
+GRO_MODULE['upgrade_from'] = (PRE_HANDSHAKE, TIMERS)
+GRO_MODULE['guards'][TIMERS] = 'd30f26be3c9b9d1313944b3b841eb2ccf96b5b94'
+GRO_MODULE['patches'][TIMERS] = ((
+    '''	peer.lastHandshakeNano.Store(time.Now().UnixNano())
+}''',
+    '''	peer.lastHandshakeNano.Store(time.Now().UnixNano())
+}
+
+func (peer *Peer) RouterVPNFirstHandshakeReady() bool {
+	return peer.lastHandshakeNano.Load() != 0
+}''',
+),)
+
+
 SOURCE_SHA='b423558e90f6aa2f1d14258ad9ea311c455cd038'
 LEGACY_OLD='''func (c *ClientBind) connect() (*wireConn, error) {
 	serverConn := c.conn

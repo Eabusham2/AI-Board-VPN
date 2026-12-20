@@ -1,8 +1,19 @@
 package wireguard
 
+import "net"
+
 // RouterVPNSetPQKey serializes with native Start, Close and bind replacement.
 func (w *Endpoint) RouterVPNSetPQKey(publicKey, key []byte) error {
 	w.bindAccess.Lock()
 	defer w.bindAccess.Unlock()
 	return w.endpoint.RouterVPNSetPQKey(publicKey, key)
+}
+
+func (w *Endpoint) RouterVPNFirstPQHandshake() (func(), func() bool, error) {
+	w.bindAccess.Lock()
+	defer w.bindAccess.Unlock()
+	if w.closed || w.ctx.Err() != nil || !w.started.Load() {
+		return nil, nil, net.ErrClosed
+	}
+	return w.endpoint.RouterVPNFirstPQHandshake()
 }

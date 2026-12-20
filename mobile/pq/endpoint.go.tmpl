@@ -39,6 +39,7 @@ type flowJudge interface {
 }
 
 type Endpoint struct {
+	lifetime context.Context
 	endpoint.Adapter
 	base   adapter.Endpoint
 	flow   adapter.FlowOutbound
@@ -139,12 +140,28 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		_ = protocol.Close()
 		return nil, err
 	}
-	return &Endpoint{Adapter: endpoint.NewAdapterWithDialerOptions(mobilemultihop.PQType, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, option.DialerOptions{Detour: options.Detour}), base: base, flow: flow, judge: judge, owner: owner, cancel: cancel}, nil
+	return &Endpoint{Adapter: endpoint.NewAdapterWithDialerOptions(mobilemultihop.PQType, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, option.DialerOptions{Detour: options.Detour}), base: base, flow: flow, judge: judge, owner: owner, cancel: cancel, lifetime: ctx}, nil
 }
 func (e *Endpoint) Start(stage adapter.StartStage) error {
 	switch stage {
 	case adapter.StartStateStart:
-		return e.owner.Start(false)
+		if err := e.owner.Start(false); err != nil {
+			return err
+		}
+		owner, ok := e.base.(interface {
+			RouterVPNFirstPQHandshake() (func(), func() bool, error)
+		})
+		if !ok {
+			return errors.Join(errors.New("no native PQ handshake owner"), e.Close())
+		}
+		begin, ready, err := owner.RouterVPNFirstPQHandshake()
+		if err == nil {
+			err = mobilepq.ConfirmFirstHandshake(e.lifetime, begin, ready, e.owner.TransportReady)
+		}
+		if err != nil {
+			return errors.Join(err, e.Close())
+		}
+		return nil
 	case adapter.StartStatePostStart:
 		return e.owner.Start(true)
 	default:

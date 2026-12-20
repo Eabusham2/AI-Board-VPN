@@ -244,13 +244,24 @@ def git_blob(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
 
 
+INITIAL_READY = b"""
+func (peer *Peer) RouterVPNFirstHandshakeReady() bool {
+	return peer.lastHandshakeNano.Load() != 0
+}
+"""
+
+
 def patch(data):
     if git_blob(data) != BLOB or data.count(OLD) != 1 or NEW in data:
         raise ValueError('Pinned AWG timer lock boundary changed')
-    return data.replace(OLD, NEW, 1)
+    return data.replace(OLD, NEW, 1) + INITIAL_READY
 
 
-def original(data):
+def original(data, *, prior_timer=False):
+    if not prior_timer:
+        if not data.endswith(INITIAL_READY):
+            raise ValueError('Unexpected native AWG handshake observation')
+        data = data[:-len(INITIAL_READY)]
     if data.count(NEW) != 1 or OLD in data:
         raise ValueError('Prepared AWG timer lock boundary differs')
     restored = data.replace(NEW, OLD, 1)
@@ -330,7 +341,7 @@ def safe_relative(relative):
             '..' not in parts.parts and not any(c in relative for c in ('\\', ':', '\n', '\r')))
 
 
-def verify_tree(directory, *, allow_previous=False, _legacy=False):
+def verify_tree(directory, *, allow_previous=False, _legacy=False, _prior_timer=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared AWG timers must belong to a private directory')
     rows, total, count, tested = [], 0, 0, False
@@ -341,7 +352,10 @@ def verify_tree(directory, *, allow_previous=False, _legacy=False):
         except ValueError:
             # Only a complete previous projection can be upgraded. Restore
             # the pinned input of every affected file before replacing any.
-            return verify_tree(directory, _legacy=True)
+            try:
+                return verify_tree(directory, _prior_timer=True)
+            except ValueError:
+                return verify_tree(directory, _legacy=True, _prior_timer=True)
     upgrade = {}
     expected_test = test_source()
     for path in sorted(directory.rglob('*')):
@@ -362,7 +376,9 @@ def verify_tree(directory, *, allow_previous=False, _legacy=False):
             tested = True
             continue
         if relative == TIMER:
-            data = original(data)
+            data = original(data, prior_timer=_prior_timer)
+            if _prior_timer:
+                upgrade[TIMER] = data
         elif relative in (BIND, BIND_TEST):
             if not _legacy:
                 data = native_vectors(relative, data, reverse=True)

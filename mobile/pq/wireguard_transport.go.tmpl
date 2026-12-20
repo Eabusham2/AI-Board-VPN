@@ -3,6 +3,8 @@ package wireguard
 import (
 	"encoding/hex"
 	"errors"
+
+	"github.com/sagernet/wireguard-go/device"
 )
 
 // Called only under the protocol endpoint's lifecycle lock. Start(false) may
@@ -30,4 +32,21 @@ func (e *Endpoint) RouterVPNSetPQKey(publicKey, key []byte) error {
 	}
 	e.peers[0].preSharedKeyHex = encoded
 	return nil
+}
+
+// Called under bindAccess. This captures the one newly created peer only.
+// No secret IPC snapshot or cross-generation lookup is needed.
+func (e *Endpoint) RouterVPNFirstPQHandshake() (func(), func() bool, error) {
+	if e.device == nil || len(e.peers) != 1 {
+		return nil, nil, errors.New("PQ requires one live WireGuard peer")
+	}
+	var public device.NoisePublicKey
+	if err := public.FromHex(e.peers[0].publicKeyHex); err != nil {
+		return nil, nil, errors.New("invalid captured WG peer")
+	}
+	peer, ok := e.device.LookupActivePeer(public)
+	if !ok || peer == nil {
+		return nil, nil, errors.New("missing initial WG peer")
+	}
+	return peer.SendKeepalive, peer.RouterVPNFirstHandshakeReady, nil
 }
