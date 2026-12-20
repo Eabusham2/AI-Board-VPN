@@ -263,11 +263,178 @@ func routerVPNSegmentHint(options DeviceOptions) int {
 }'''),
 ]
 
+
+GROUP_EDITS = [
+    ('''	"context"
+''', '''	"bytes"
+	"context"
+	"encoding/binary"
+	"runtime"
+	"sync/atomic"
+'''),
+    ('''	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+''', '''	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack/gro"
+'''),
+    ('''segmentPacketBytes int
+	stack ''', '''segmentPacketBytes int
+	groupedReceive bool
+	receiveObservation *RouterVPNReceiveObservation
+	stack '''),
+    ('''		segmentPacketBytes: routerVPNSegmentHint(options),''', '''		segmentPacketBytes: routerVPNSegmentHint(options),
+		receiveObservation: routerVPNReceiveObserver(options.Context),
+		groupedReceive: runtime.GOOS=="darwin" && !options.System && options.Context!=nil &&
+			(routerVPNReadyForHandler(options) || options.Context.Value(routerVPNPhysicalKey{})==true),'''),
+    ('''	if w.dispatcher == nil {
+		return 0, os.ErrClosed
+	}''', '''	if w.dispatcher == nil {
+		return 0, os.ErrClosed
+	}
+	if len(bufs)>1 && w.RouterVPNGroupedReceive() {return w.routerVPNGroupInput(bufs,offset)}'''),
+    ('''func (w *stackDevice) Flush() error {''', '''// The batch contains only packets already authenticated by the tunnel.
+// Keep GRO local to this Write and to one contiguous IPv4/TCP receive
+// flow. Never combine across marks, TCP control, UDP, or an unrelated
+// return path. The pinned stack verifies checksums and sequence
+// numbers before joining data. There is no timer or additional read.
+var routerVPNGRO = sync.Pool{New: func() any {
+	g := new(gro.GRO)
+	g.Init(true)
+	return g
+}}
+
+// The AWG adapter can submit a ready batch even if this device reads
+// outbound packets one at a time. Other devices retain scalar dispatch.
+func (w *stackDevice) RouterVPNGroupedReceive() bool {
+	return w != nil && w.groupedReceive && w.inet4Address.Is4()
+}
+
+func (w *stackDevice) routerVPNOrdinaryTCP(body []byte) bool {
+	if len(body) < 512 || len(body) > 1500 || body[0] != 0x45 || body[9] != 6 ||
+		body[1]&3 == 3 || body[6]&0xbf != 0 || body[7] != 0 ||
+		int(binary.BigEndian.Uint16(body[2:4])) != len(body) ||
+		netip.AddrFrom4([4]byte(body[16:20])) != w.inet4Address {
+		return false
+	}
+	// ACK with ordinary data, optionally ending a push. Exclude
+	// SACK, unknown options, ECN transitions and advertised zero windows.
+	flags := body[33]
+	if flags&^8 != 16 || body[34]|body[35] == 0 || body[38]|body[39] != 0 {
+		return false
+	}
+	return body[32] == 0x50 || (body[32] == 0x80 && binary.BigEndian.Uint32(body[40:44]) == 0x0101080a)
+}
+
+// A corrupt segment must not overtake the pending prefix. Validate
+// with the same routines as the pinned GRO for this restricted format.
+func routerVPNCheckedSegment(p *stack.PacketBuffer, body []byte) bool {
+	ip := header.IPv4(body)
+	tcp := header.TCP(body[header.IPv4MinimumSize:])
+	offset := header.IPv4MinimumSize + int(tcp.DataOffset())
+	return ip.IsValid(len(body)) && ip.IsChecksumValid() &&
+		tcp.IsChecksumValid(ip.SourceAddress(), ip.DestinationAddress(), p.Data().ChecksumAtOffset(offset), uint16(len(body)-offset))
+}
+
+func (w *stackDevice) routerVPNGroupInput(bufs [][]byte, offset int) (int, error) {
+	// Check buffer bounds first. Never publish a partial invalid list.
+	for _, data := range bufs {
+		if offset < 0 || offset > len(data) {
+			return 0, os.ErrInvalid
+		}
+	}
+	count := 0
+	var group *gro.GRO
+	var previous []byte
+	for i, raw := range bufs {
+		body := raw[offset:]
+		eligible := w.routerVPNOrdinaryTCP(body)
+		if group != nil && (!eligible || !bytes.Equal(previous[12:24], body[12:24]) ||
+			!bytes.Equal(previous[34:36], body[34:36]) || previous[6] != body[6] || previous[33]&8 != 0) {
+			group.Flush()
+			group.Dispatcher = nil
+			routerVPNGRO.Put(group)
+			group = nil
+		}
+		if len(body) == 0 {
+			continue
+		}
+		protocol := tcpip.NetworkProtocolNumber(0)
+		switch header.IPVersion(body) {
+		case header.IPv4Version:
+			protocol = header.IPv4ProtocolNumber
+		case header.IPv6Version:
+			protocol = header.IPv6ProtocolNumber
+		}
+		if group == nil && eligible && i+1 < len(bufs) && body[33]&8 == 0 {
+			next := bufs[i+1][offset:]
+			if w.routerVPNOrdinaryTCP(next) && bytes.Equal(body[12:24], next[12:24]) && bytes.Equal(body[34:36], next[34:36]) {
+				group = routerVPNGRO.Get().(*gro.GRO)
+				group.Dispatcher = w.dispatcher
+				if w.receiveObservation!=nil{group.Dispatcher=&routerVPNMeasuredReceive{w.dispatcher,w.receiveObservation}}
+			}
+		}
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(body)})
+		if group != nil {
+			pkt.NetworkProtocolNumber = protocol
+			if routerVPNCheckedSegment(pkt, body) {
+				pkt.RXChecksumValidated = true
+				if w.receiveObservation!=nil{w.receiveObservation.Entered.Add(1)}
+				group.Enqueue(pkt)
+				previous = body
+			} else {
+				group.Flush()
+				group.Dispatcher = nil
+				routerVPNGRO.Put(group)
+				group = nil
+				w.dispatcher.DeliverNetworkPacket(protocol, pkt)
+			}
+		} else {
+			w.dispatcher.DeliverNetworkPacket(protocol, pkt)
+		}
+		pkt.DecRef()
+		count++
+	}
+	if group != nil {
+		group.Flush()
+		group.Dispatcher = nil
+		routerVPNGRO.Put(group)
+	}
+	return count, nil
+}
+
+// Only the explicit stability command installs this observer. Ordinary
+// application traffic and timed runs do not allocate or update counters.
+type routerVPNReceiveKey struct{}
+type RouterVPNReceiveObservation struct{ Entered, Delivered atomic.Uint64 }
+
+func RouterVPNCountReceives(ctx context.Context, measurement *RouterVPNReceiveObservation) context.Context {
+	return context.WithValue(ctx, routerVPNReceiveKey{}, measurement)
+}
+func routerVPNReceiveObserver(ctx context.Context) *RouterVPNReceiveObservation {
+	if ctx == nil {
+		return nil
+	}
+	observer, _ := ctx.Value(routerVPNReceiveKey{}).(*RouterVPNReceiveObservation)
+	return observer
+}
+
+type routerVPNMeasuredReceive struct {
+	stack.NetworkDispatcher
+	stats *RouterVPNReceiveObservation
+}
+
+func (r *routerVPNMeasuredReceive) DeliverNetworkPacket(proto tcpip.NetworkProtocolNumber, p *stack.PacketBuffer) {
+	r.stats.Delivered.Add(1)
+	r.NetworkDispatcher.DeliverNetworkPacket(proto, p)
+}
+
+func (w *stackDevice) Flush() error {'''),
+]
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
- for old,new in reversed(LAYER_EDITS + SEGMENT_EDITS):
+ for old,new in reversed(LAYER_EDITS + SEGMENT_EDITS + GROUP_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  original=original.replace(STREAM_CALL,GONET_CALL,1)
  for old,new in reversed(OWNER_EDITS):
@@ -295,7 +462,11 @@ def patch(source):
  for old,new in SEGMENT_EDITS:
   if result.count(old)!=1:raise ValueError('Changed endpoint packet hint boundary')
   result=result.replace(old,new,1)
- if source not in (original,prior,previous_full,fixed,scoped,last,old_result,result):raise ValueError('Partial WireGuard stack delivery drain')
+ old_segments=result
+ for old,new in GROUP_EDITS:
+  if result.count(old)!=1:raise ValueError('Unexpected desktop receive boundary')
+  result=result.replace(old,new,1)
+ if source not in (original,prior,previous_full,fixed,scoped,last,old_result,old_segments,result):raise ValueError('Partial WireGuard stack delivery drain')
  return result
 
 # The application TCP endpoint belongs to the same user-mode WG stack for

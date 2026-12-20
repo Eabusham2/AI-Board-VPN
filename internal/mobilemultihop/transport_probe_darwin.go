@@ -261,6 +261,13 @@ func (m TransportMeasurement) numbered(ctx context.Context, conn net.Conn, begin
 // Measure runs only after the captured native graph has started. All streams
 // authenticate the same pinned target before the common load barrier opens.
 func (m TransportMeasurement) Measure(parent context.Context, dial TransportDial, r *TransportResult) {
+	m.MeasureWithStabilityBoundary(parent, dial, r, nil)
+}
+
+// MeasureWithStabilityBoundary can inspect the transport once, after all
+// control and data connections have authenticated. It never samples a timed
+// rate test. The measurement clock starts after this callback returns.
+func (m TransportMeasurement) MeasureWithStabilityBoundary(parent context.Context, dial TransportDial, r *TransportResult, beforeLoad func()) {
 	if parent == nil || dial == nil || m.Validate() != nil || m.Phase == "check" {
 		r.Fail("input")
 		return
@@ -310,6 +317,9 @@ func (m TransportMeasurement) Measure(parent context.Context, dial TransportDial
 			return
 		}
 		streams[i] = s
+	}
+	if stability && beforeLoad != nil {
+		beforeLoad()
 	}
 	if !stability {
 		for i := 0; i < 6; i++ {

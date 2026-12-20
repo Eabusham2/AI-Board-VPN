@@ -957,7 +957,7 @@ func TestRouterVPNStreamBudget(t *testing.T) {
 	}
 	low := routerVPNStreamBudget(3*ms, 80*ms, 1<<20, 0)
 	fast := routerVPNStreamBudget(3*ms, 80*ms, 2<<20, 0)
-	if low != 91750 || fast-low*2 > 1 {
+	if low != 65536 || fast-low*2 > 1 {
 		t.Fatal("credit not proportional to actual delivery", low, fast)
 	}
 	for i := 0; i < 64 && low != 0; i++ {
@@ -968,5 +968,47 @@ func TestRouterVPNStreamBudget(t *testing.T) {
 	}
 	if routerVPNStreamBudget(2*ms, time.Second, 30000, fast) != 0 {
 		t.Fatal("idle sample retained credit")
+	}
+}
+
+func TestRouterVPNStreamBudgetLateTick(t *testing.T) {
+	ms := time.Millisecond
+	const initial = 512 << 10
+	if b := routerVPNStreamBudget(2*ms, 9*ms, initial, 0); b != 0 {
+		t.Fatal("limited uncongested flow", b)
+	}
+	if b := routerVPNStreamBudget(2*ms, 80*ms, initial, initial); b != 3*initial/4 {
+		t.Fatal("single delay collapsed capacity", b)
+	}
+	if b := routerVPNStreamBudget(2*ms, 9*ms, 4*initial, initial); b != initial {
+		t.Fatal("prior advertisement triggered growth under backlog", b)
+	}
+	if b := routerVPNStreamBudget(2*ms, 4*ms, initial, initial); b <= initial {
+		t.Fatal("healthy service did not open credit", b)
+	}
+	for _, idle := range []time.Duration{0, -1, 1000 * ms} {
+		if b := routerVPNStreamBudget(ms, idle, initial, initial); b != 0 {
+			t.Fatal("held stale sample", idle, b)
+		}
+	}
+	if b := routerVPNStreamBudget(100*ms, 320*ms, initial, initial); b != 245760 {
+		t.Fatal("changed long propagation policy", b)
+	}
+}
+
+func TestRouterVPNStreamBudgetRecoveryDemand(t *testing.T) {
+	const credit = 128 << 10
+	ms := time.Millisecond
+	if b := routerVPNStreamBudget(ms, 6*ms, credit, credit); b <= credit {
+		t.Fatal("active window stalled", b)
+	}
+	if b := routerVPNStreamBudget(ms, 6*ms, credit/2, credit); b != credit {
+		t.Fatal("application idle raised credit", b)
+	}
+	if b := routerVPNStreamBudget(ms, 9*ms, credit, credit); b >= credit {
+		t.Fatal("late flow kept burst growth", b)
+	}
+	if b := routerVPNStreamBudget(ms, 7*ms, credit, credit); b != credit {
+		t.Fatal("steady queue oscillated", b)
 	}
 }

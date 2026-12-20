@@ -57,8 +57,16 @@ type routerVPNTransportReport struct {
 	Stability *routerVPNLabStats `json:"physical,omitempty"`
 }
 type routerVPNLabStats struct {
+	ReceiveSegments     uint64 `json:"receive_segments"`
+	ReceiveGroups       uint64 `json:"receive_groups"`
 	TCPSockets          int    `json:"tcp_sockets"`
 	TCPInspected        int    `json:"tcp_inspected"`
+	TCPAtLoad           int    `json:"tcp_at_load"`
+	TCPBeforeRetries    uint64 `json:"tcp_before_retries"`
+	TCPBeforeRetryBytes uint64 `json:"tcp_before_retry_bytes"`
+	TCPTransmitPackets  uint64 `json:"tcp_tx_packets"`
+	TCPReceivePackets   uint64 `json:"tcp_rx_packets"`
+	TCPReorderedBytes   uint64 `json:"tcp_rx_out_of_order"`
 	TCPRetries          uint64 `json:"tcp_retries"`
 	TCPRetryBytes       uint64 `json:"tcp_retry_bytes"`
 	UDPSockets          int    `json:"udp_sockets"`
@@ -75,6 +83,35 @@ type routerVPNLabUplink struct {
 	mu      sync.Mutex
 	stats   *routerVPNLabStats
 	packets bool
+	liveTCP map[*net.TCPConn]struct{}
+}
+
+// Count setup retransmissions on this run's sockets only. Keep the snapshot
+// and Close mutually exclusive. Never expose a peer or an address in output.
+func (u *routerVPNLabUplink) beforeLoad() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.stats == nil || u.liveTCP == nil {
+		return
+	}
+	u.stats.TCPBeforeRetries = u.stats.TCPRetries
+	u.stats.TCPBeforeRetryBytes = u.stats.TCPRetryBytes
+	u.stats.TCPAtLoad = u.stats.TCPInspected
+	for conn := range u.liveTCP {
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			continue
+		}
+		_ = raw.Control(func(n uintptr) {
+			info, err := unix.GetsockoptTCPConnectionInfo(int(n), unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO)
+			if err == nil {
+				u.stats.TCPAtLoad++
+				u.stats.TCPBeforeRetries += info.Txretransmitpackets
+				u.stats.TCPBeforeRetryBytes += info.Txretransmitbytes
+			}
+		})
+	}
+	u.liveTCP = nil
 }
 
 func (u *routerVPNLabUplink) observe(c net.Conn) net.Conn {
@@ -82,8 +119,11 @@ func (u *routerVPNLabUplink) observe(c net.Conn) net.Conn {
 		return c
 	}
 	u.mu.Lock()
-	if _, ok := c.(*net.TCPConn); ok {
+	if tcp, ok := c.(*net.TCPConn); ok {
 		u.stats.TCPSockets++
+		if u.liveTCP != nil {
+			u.liveTCP[tcp] = struct{}{}
+		}
 	} else {
 		u.stats.UDPSockets++
 	}
@@ -123,6 +163,9 @@ func (c *routerVPNLabConn) Close() error {
 		if !ok {
 			return
 		}
+		c.owner.mu.Lock()
+		defer c.owner.mu.Unlock()
+		delete(c.owner.liveTCP, tcp)
 		fd, err := tcp.SyscallConn()
 		if err != nil {
 			return
@@ -132,9 +175,10 @@ func (c *routerVPNLabConn) Close() error {
 			if e != nil {
 				return
 			}
-			c.owner.mu.Lock()
-			defer c.owner.mu.Unlock()
 			c.owner.stats.TCPInspected++
+			c.owner.stats.TCPTransmitPackets += info.Txpackets
+			c.owner.stats.TCPReceivePackets += info.Rxpackets
+			c.owner.stats.TCPReorderedBytes += info.Rxoutoforderbytes
 			c.owner.stats.TCPRetries += info.Txretransmitpackets
 			c.owner.stats.TCPRetryBytes += info.Txretransmitbytes
 		})
@@ -239,6 +283,7 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		address: address, dest: dest, ports: map[uint16]uint8{}}
 	if m.Phase == "stability" {
 		u.stats = &routerVPNLabStats{}
+		u.liveTCP = make(map[*net.TCPConn]struct{})
 		defer func() {
 			u.mu.Lock()
 			copy := *u.stats
@@ -254,13 +299,13 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 			r.OK = true
 			return
 		}
-		m.Measure(ctx, func(c context.Context, network string) (net.Conn, error) {
+		m.MeasureWithStabilityBoundary(ctx, func(c context.Context, network string) (net.Conn, error) {
 			conn, e := (&net.Dialer{Timeout: 6 * time.Second}).DialContext(c, network, target.String())
 			if e != nil {
 				return nil, e
 			}
 			return u.observe(conn), nil
-		}, &r.TransportResult)
+		}, &r.TransportResult, u.beforeLoad)
 		return
 	}
 	for _, d := range plan.Physical {
@@ -283,6 +328,16 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 			return u, nil
 		})
 	graph := service.ContextWithDefaultRegistry(service.ExtendContext(ctx))
+	if m.Phase == "stability" && u.stats != nil {
+		count := new(wireguard.RouterVPNReceiveObservation)
+		graph = wireguard.RouterVPNCountReceives(graph, count)
+		defer func() {
+			u.mu.Lock()
+			u.stats.ReceiveSegments = count.Entered.Load()
+			u.stats.ReceiveGroups = count.Delivered.Load()
+			u.mu.Unlock()
+		}()
+	}
 	graph = service.ContextWith[option.OutboundOptionsRegistry](graph, registry)
 	graph = service.ContextWith[adapter.OutboundRegistry](graph, registry)
 	cfg, err := json.Marshal(plan.Config)
@@ -346,9 +401,9 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		r.Fail("routing")
 		return
 	}
-	m.Measure(ctx, func(c context.Context, network string) (net.Conn, error) {
+	m.MeasureWithStabilityBoundary(ctx, func(c context.Context, network string) (net.Conn, error) {
 		call := adapter.WithContext(c, &adapter.InboundContext{Network: network, Destination: target})
 		return exit.DialContext(call, network, target)
-	}, &r.TransportResult)
+	}, &r.TransportResult, u.beforeLoad)
 	return
 }

@@ -453,12 +453,43 @@ func routerVPNStreamBudget(base, elapsed time.Duration, delivered, prior seqnum.
 	if elapsed > max(500*time.Millisecond, 8*goal) || delivered < 16<<10 {
 		return 0
 	}
-	if elapsed > 2*goal {
-		credit := int64(delivered) * int64(goal) / int64(elapsed)
-		return seqnum.Size(max(48<<10, credit))
-	}
-	if prior == 0 || elapsed > goal+goal/2 {
-		return prior
+	// The receiver observes delivery of an advertised window, not just
+	// wire RTT. On a nearby peer leave room for both encrypted legs.
+	// Keep the original policy for propagation-dominated routes.
+	if base < 5*time.Millisecond {
+		target := max(5*time.Millisecond, base+base/2)
+		// A sender that used most of the previous allowance may be
+		// waiting for its next update. Reopen a little earlier while
+		// service is healthy. A late window or an application sending
+		// less than the allowance immediately loses this extra margin.
+		if prior != 0 && elapsed <= 8*time.Millisecond && delivered >= prior-prior/4 {
+			target = max(target, 6250*time.Microsecond)
+		}
+		if prior == 0 && elapsed <= 2*target {
+			return 0
+		}
+		if elapsed > target+target/3 {
+			next := seqnum.Size(max(48<<10, int64(delivered)*int64(target)/int64(elapsed)))
+			if prior == 0 {
+				return next
+			}
+			// Stored credit can outlast this estimate. Never interpret
+			// previously advertised bytes as a reason to grow under load.
+			// Ease a sudden reduction to distinguish a late tick from
+			// a sustained queue. A fresh healthy window probes again.
+			return min(prior, max(next, prior-prior/4))
+		}
+		if elapsed > target {
+			return prior
+		}
+	} else {
+		if elapsed > 2*goal {
+			credit := int64(delivered)*int64(goal)/int64(elapsed)
+			return seqnum.Size(max(48<<10, credit))
+		}
+		if prior == 0 || elapsed > goal+goal/2 {
+			return prior
+		}
 	}
 	if prior >= 8<<20 {
 		return 0

@@ -238,6 +238,9 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	returnPath := t.returnPath.Load()
 	if returnPath == nil {
 		if len(buffers) > 1 && t.Device.BatchSize() == 1 {
+			if owner, ok := t.Device.(interface{ RouterVPNGroupedReceive() bool }); ok && owner.RouterVPNGroupedReceive() {
+				return t.Device.Write(buffers, offset)
+			}
 			for i := range buffers {
 				n, err := t.Device.Write(buffers[i:i+1], offset)
 				if err != nil {

@@ -1,0 +1,386 @@
+//go:build with_gvisor
+
+package wireguard
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/checksum"
+	"github.com/sagernet/gvisor/pkg/tcpip/header"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	M "github.com/sagernet/sing/common/metadata"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+)
+
+type capturedReturn struct {
+	frames    [][]byte
+	validated []bool
+}
+
+func (c *capturedReturn) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+func (c *capturedReturn) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, p *stack.PacketBuffer) {
+	v := p.ToView()
+	defer v.Release()
+	c.frames = append(c.frames, bytes.Clone(v.AsSlice()))
+	c.validated = append(c.validated, p.RXChecksumValidated)
+}
+func testSegment(seq uint32, port uint16, flags, ecn byte, size int) []byte {
+	p := make([]byte, 40+size)
+	p[0] = 0x45
+	p[1] = ecn
+	p[6] = 64
+	p[8] = 63
+	p[9] = 6
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	copy(p[12:], []byte{192, 0, 2, 6, 10, 0, 0, 9})
+	h := header.IPv4(p)
+	h.SetChecksum(^h.CalculateChecksum())
+	binary.BigEndian.PutUint16(p[20:], 443)
+	binary.BigEndian.PutUint16(p[22:], port)
+	binary.BigEndian.PutUint32(p[24:], seq)
+	binary.BigEndian.PutUint32(p[28:], 3001)
+	p[32] = 0x50
+	p[33] = flags
+	p[34] = 2
+	for i := 40; i < len(p); i++ {
+		p[i] = byte(seq + uint32(i))
+	}
+	sum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, h.SourceAddress(), h.DestinationAddress(), uint16(len(p)-20))
+	header.TCP(p[20:]).SetChecksum(^checksum.Checksum(p[20:], sum))
+	return p
+}
+func burstStack(g bool, d stack.NetworkDispatcher) *stackDevice {
+	return &stackDevice{groupedReceive: g, inet4Address: netip.MustParseAddr("10.0.0.9"), dispatcher: d, done: make(chan struct{})}
+}
+func TestRouterVPNJoinedStack(t *testing.T) {
+	a := testSegment(1, 32556, 16, 2, 1348)
+	b := testSegment(1349, 32556, 16, 2, 1348)
+	f := testSegment(2697, 32556, 24, 2, 892)
+	for _, enabled := range []bool{false, true} {
+		c := new(capturedReturn)
+		w := burstStack(enabled, c)
+		original := bytes.Join([][]byte{a, b, f}, nil)
+		count, e := w.Write([][]byte{a, b, f}, 0)
+		if e != nil || count != 3 || !bytes.Equal(bytes.Join([][]byte{a, b, f}, nil), original) {
+			t.Fatal("wire payload ownership")
+		}
+		if enabled {
+			if len(c.frames) != 1 || !c.validated[0] || c.frames[0][33] != 24 || !bytes.Equal(c.frames[0][40:], bytes.Join([][]byte{a[40:], b[40:], f[40:]}, nil)) {
+				t.Fatal("invalid coalesced payload", len(c.frames), c.validated)
+			}
+		} else if len(c.frames) != 3 {
+			t.Fatal("untouched scalar policy")
+		}
+	}
+	for _, other := range [][]byte{testSegment(1352, 32556, 16, 2, 1348), testSegment(1349, 32557, 16, 2, 1348), testSegment(1349, 32556, 16, 3, 1348), testSegment(1349, 32556, 17, 2, 1348), testSegment(1349, 32556, 16, 2, 8), {0x45, 0, 0}} {
+		c := new(capturedReturn)
+		n, e := burstStack(true, c).Write([][]byte{a, other}, 0)
+		if e != nil || n != 2 || len(c.frames) != 2 || !bytes.Equal(a, c.frames[0]) || !bytes.Equal(other, c.frames[1]) {
+			t.Fatal("merged incompatible input", n, len(c.frames))
+		}
+	}
+	bad := bytes.Clone(b)
+	bad[70] ^= 1
+	c := new(capturedReturn)
+	n, e := burstStack(true, c).Write([][]byte{a, bad}, 0)
+	if n != 2 || e != nil || len(c.frames) != 2 || !bytes.Equal(c.frames[0], a) || !bytes.Equal(c.frames[1], bad) {
+		t.Fatal("bad checksum was coalesced")
+	}
+	for i, x := range c.frames {
+		if bytes.Equal(x, bad) && c.validated[i] {
+			t.Fatal("accepted bad segment")
+		}
+	}
+}
+func TestRouterVPNJoinedConcurrent(t *testing.T) {
+	var calls sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			for j := 0; j < 32; j++ {
+				c := new(capturedReturn)
+				input := [][]byte{testSegment(1, 77, 16, 2, 1200), testSegment(1201, 77, 16, 2, 1200), testSegment(1, 85, 16, 2, 1200), testSegment(1201, 85, 16, 2, 1200)}
+				if n, e := burstStack(true, c).Write(input, 0); n != 4 || e != nil || len(c.frames) != 2 || len(c.frames[0]) != 2440 || len(c.frames[1]) != 2440 {
+					t.Error("lost same-bucket flow")
+					return
+				}
+			}
+		}()
+	}
+	calls.Wait()
+}
+
+type countReturn struct{ packets int }
+
+func (d *countReturn) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+func (d *countReturn) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, p *stack.PacketBuffer) {
+	d.packets++
+}
+func BenchmarkNativeReturn(b *testing.B) {
+	for _, g := range []bool{false, true} {
+		b.Run(map[bool]string{false: "scalar", true: "group"}[g], func(b *testing.B) {
+			in := [][]byte{testSegment(1, 88, 16, 0, 1368), testSegment(1369, 88, 16, 0, 1368), testSegment(2737, 88, 16, 0, 1368), testSegment(4105, 88, 16, 0, 1368)}
+			d := new(countReturn)
+			ep := burstStack(g, d)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ep.Write(in, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(d.packets)/float64(b.N), "calls/op")
+		})
+	}
+}
+
+type checkedDispatcher struct{ bytes, packets int }
+
+func (d *checkedDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+func (d *checkedDispatcher) DeliverNetworkPacket(k tcpip.NetworkProtocolNumber, p *stack.PacketBuffer) {
+	if k != header.IPv4ProtocolNumber {
+		panic("wrong protocol")
+	}
+	region, ok := p.Data().PullUp(40)
+	if !ok {
+		panic("missing header")
+	}
+	ip := header.IPv4(region)
+	count := p.Data().Size()
+	if !ip.IsValid(count) {
+		panic("incomplete header")
+	}
+	if !p.RXChecksumValidated {
+		tcp := header.TCP(region[20:])
+		if !ip.IsChecksumValid() || !tcp.IsChecksumValid(ip.SourceAddress(), ip.DestinationAddress(), p.Data().ChecksumAtOffset(40), uint16(count-40)) {
+			panic("invalid checksum")
+		}
+	}
+	d.packets++
+	d.bytes += count - 40
+}
+func BenchmarkNativeReturnVerified(b *testing.B) {
+	for _, g := range []bool{false, true} {
+		b.Run(map[bool]string{false: "scalar", true: "group"}[g], func(b *testing.B) {
+			in := [][]byte{testSegment(1, 88, 16, 0, 1368), testSegment(1369, 88, 16, 0, 1368), testSegment(2737, 88, 16, 0, 1368), testSegment(4105, 88, 16, 0, 1368)}
+			d := new(checkedDispatcher)
+			ep := burstStack(g, d)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ep.Write(in, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if d.bytes != 1368*4*b.N {
+				b.Fatal("wrong payload count")
+			}
+			b.ReportMetric(float64(d.packets)/float64(b.N), "calls/op")
+		})
+	}
+}
+func TestRouterVPNJoinedReceivePreservesOthers(t *testing.T) {
+	a := testSegment(1, 81, 16, 1, 1250)
+	b := testSegment(1251, 81, 16, 1, 1250)
+	for _, change := range []func([]byte){
+		func(p []byte) { p[9] = 17 }, func(p []byte) { p[17] = 1 },
+		func(p []byte) { p[6] = 32 }, func(p []byte) { p[7] = 7 }, func(p []byte) { p[6] = 128 },
+		func(p []byte) { p[33] |= 0x80 }, func(p []byte) { p[33] |= 0x40 },
+		func(p []byte) { p[33] |= 0x04 }, func(p []byte) { p[33] |= 0x02 },
+		func(p []byte) { p[34] = 0 }, func(p []byte) { p[34] = 3 }, func(p []byte) { p[0] = 0x46 },
+		func(p []byte) { p[0] = 0x60 }, func(p []byte) { p[10] ^= 1 }, func(p []byte) { p[1] = 3 },
+	} {
+		x := bytes.Clone(b)
+		change(x)
+		d := new(capturedReturn)
+		n, e := burstStack(true, d).Write([][]byte{a, x}, 0)
+		if e != nil || n != 2 || len(d.frames) != 2 || !bytes.Equal(d.frames[0], a) || !bytes.Equal(d.frames[1], x) {
+			t.Fatal("changed transport or control boundary")
+		}
+	}
+	d := new(capturedReturn)
+	w := burstStack(true, d)
+	if n, e := w.Write([][]byte{a, b[:5]}, 6); e == nil || n != 0 || len(d.frames) != 0 {
+		t.Fatal("published invalid offset")
+	}
+	if n, e := w.Write([][]byte{a, b}, -1); e == nil || n != 0 || len(d.frames) != 0 {
+		t.Fatal("negative offset")
+	}
+	close(w.done)
+	if n, e := w.Write([][]byte{a, b}, 0); e == nil || n != 0 {
+		t.Fatal("accepted retired dispatcher")
+	}
+}
+func fixtureTCP(t testing.TB, group bool) (*stackDevice, net.Conn, uint16, uint32) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	t.Cleanup(stop)
+	dev, err := newStackDevice(DeviceOptions{Context: ctx, MTU: 1420, Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := dev
+	st.groupedReceive = group
+	if err = dev.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		dev.Close()
+		for len(st.outbound) != 0 {
+			(<-st.outbound).DecRef()
+		}
+	})
+	type dialResult struct {
+		socket net.Conn
+		err    error
+	}
+	ready := make(chan dialResult, 1)
+	go func() {
+		socket, e := dev.DialContext(ctx, "tcp", M.ParseSocksaddr("192.0.2.6:443"))
+		ready <- dialResult{socket, e}
+	}()
+	var port uint16
+	var ack uint32
+	select {
+	case <-ctx.Done():
+		t.Fatal("stack dial timeout")
+	case r := <-ready:
+		t.Fatal("missing SYN", r.err)
+	case syn := <-st.outbound:
+		v := syn.ToView()
+		ip := header.IPv4(v.AsSlice())
+		tcp := header.TCP(ip.Payload())
+		port = tcp.SourcePort()
+		ack = tcp.SequenceNumber() + 1
+		v.Release()
+		syn.DecRef()
+	}
+	synack := testSegment(0xffdf, port, 18, 0, 0)
+	frameAck(synack, ack)
+	if n, e := dev.Write([][]byte{synack}, 0); e != nil || n != 1 {
+		t.Fatal("missing receipt", n, e)
+	}
+	select {
+	case r := <-ready:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		t.Cleanup(func() { _ = r.socket.Close() })
+		if e := r.socket.SetReadDeadline(time.Now().Add(9 * time.Second)); e != nil {
+			t.Fatal(e)
+		}
+		return st, r.socket, port, ack
+	case <-ctx.Done():
+		t.Fatal("handshake timeout")
+	}
+	panic("unreachable")
+}
+func frameAck(v []byte, ack uint32) {
+	h := header.IPv4(v)
+	tcp := header.TCP(v[20:])
+	binary.BigEndian.PutUint32(v[28:], ack)
+	tcp.SetChecksum(0)
+	sum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, h.SourceAddress(), h.DestinationAddress(), uint16(len(v)-20))
+	tcp.SetChecksum(^checksum.Checksum(v[20:], sum))
+}
+func TestRouterVPNJoinedFullTCP(t *testing.T) {
+	for _, group := range []bool{false, true} {
+		st, socket, port, ack := fixtureTCP(t, group)
+		seq := uint32(0xffe0)
+		var expected bytes.Buffer
+		data := make([]byte, 4*1324)
+		acks := 0
+		for i := 0; i < 80; i++ {
+			batch := make([][]byte, 4)
+			expected.Reset()
+			for j := range batch {
+				flags := byte(16)
+				if j == 3 {
+					flags |= 8
+				}
+				batch[j] = testSegment(seq, port, flags, 0, 1324)
+				frameAck(batch[j], ack)
+				expected.Write(batch[j][40:])
+				seq += 1324
+			}
+			n, e := st.Write(batch, 0)
+			if e != nil || n != len(batch) {
+				t.Fatal("lost segments", n, e)
+			}
+			if _, e = io.ReadFull(socket, data); e != nil || !bytes.Equal(data, expected.Bytes()) {
+				t.Fatal("in-order application data", e)
+			}
+			for len(st.outbound) > 0 {
+				p := <-st.outbound
+				acks++
+				p.DecRef()
+			}
+		}
+		t.Logf("grouped=%v, 423680 bytes retained, ACK packets %d", group, acks)
+	}
+}
+func BenchmarkNativeTCPBurst(b *testing.B) {
+	for _, g := range []bool{false, true} {
+		b.Run(map[bool]string{false: "scalar", true: "group"}[g], func(b *testing.B) {
+			st, socket, port, ack := fixtureTCP(b, g)
+			seq := uint32(0xffe0)
+			dat := make([]byte, 4*1324)
+			batch := make([][]byte, 4)
+			for j := range batch {
+				flags := byte(16)
+				if j == 3 {
+					flags |= 8
+				}
+				batch[j] = testSegment(1, port, flags, 0, 1324)
+			}
+			acks := 0
+			b.ReportAllocs()
+			b.SetBytes(int64(len(dat)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for j := range batch {
+					binary.BigEndian.PutUint32(batch[j][24:], seq)
+					seq += 1324
+					frameAck(batch[j], ack)
+				}
+				if n, e := st.Write(batch, 0); n != len(batch) || e != nil {
+					b.Fatal("incomplete burst")
+				}
+				if _, e := io.ReadFull(socket, dat); e != nil {
+					b.Fatal(e)
+				}
+				for len(st.outbound) > 0 {
+					p := <-st.outbound
+					acks++
+					p.DecRef()
+				}
+			}
+			b.ReportMetric(float64(acks)/float64(b.N), "acks/op")
+		})
+	}
+}
+func TestRouterVPNJoinedObservation(t *testing.T) {
+	d := new(capturedReturn)
+	w := burstStack(true, d)
+	if routerVPNReceiveObserver(nil) != nil || routerVPNReceiveObserver(context.Background()) != nil {
+		t.Fatal("unexpected telemetry")
+	}
+	var observation RouterVPNReceiveObservation
+	w.receiveObservation = routerVPNReceiveObserver(RouterVPNCountReceives(context.Background(), &observation))
+	a := testSegment(101, 1234, 16, 2, 1348)
+	b := testSegment(1449, 1234, 24, 2, 1348)
+	if n, e := w.Write([][]byte{a, b}, 0); n != 2 || e != nil || observation.Entered.Load() != 2 || observation.Delivered.Load() != 1 {
+		t.Fatal("lost joined input")
+	}
+	if n, e := burstStack(true, d).Write([][]byte{a, b}, 0); n != 2 || e != nil || observation.Entered.Load() != 2 || observation.Delivered.Load() != 1 {
+		t.Fatal("inherited another caller's observations")
+	}
+}

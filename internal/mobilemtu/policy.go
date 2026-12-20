@@ -387,8 +387,8 @@ func planForParsedGraphWithHostnameFamilies(object map[string]any, config string
 		return nil, errors.New("current TUN MTU exceeds its captured safe envelope")
 	}
 	plan := &Plan{Original: actual, Ceiling: ceiling, TunTag: tag, source: config}
-	if runtime.GOOS == "linux" && !fixed {
-		plan.packetProbe = linuxAlignedProbe(packet, ceiling)
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && !fixed {
+		plan.packetProbe = desktopAlignedProbe(packet, ceiling)
 	}
 	return capturePlan(plan), nil
 }
@@ -397,7 +397,7 @@ func planForParsedGraphWithHostnameFamilies(object map[string]any, config string
 // AWG with S4=32. Derive the alignment from the captured peer instead of
 // assuming either its address family or its padding. This is a probe only.
 // Never enlarge the peer MTU, bypass a lower carrier, or force a lab MTU.
-func linuxAlignedProbe(packet map[string]any, ceiling int) int {
+func desktopAlignedProbe(packet map[string]any, ceiling int) int {
 	if next, err := stringField(packet, "detour", ""); err != nil ||
 		(next != "" && next != "routervpn-node-physical-egress") {
 		return 0
