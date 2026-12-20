@@ -691,6 +691,11 @@ def build(target, destination, *, source=None, xray=None, pq=None, cache=None, t
             for name in DNSSEC.names(target):
                 shutil.copyfile(validator/name, stage/name)
         ldflags = '-s -w -buildid= -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version='+marker(policy)
+        if target.startswith('darwin/'):
+            # The combined Rust, Chromium and Objective-C runtime needs four
+            # exception personalities. Mach-O compact unwind can encode only
+            # three. Keep the compiler's full unwind tables on macOS.
+            ldflags += ' -extldflags=-Wl,-no_compact_unwind'
         if target.startswith('linux/'):
             validator_library = payload(regular(stage/DNSSEC.LIBRARY, DNSSEC.bound(DNSSEC.LIBRARY, target)))
             ldflags += ' -X main.routerVPNDNSSECSHA='+validator_library['sha256']+' -X main.routerVPNDNSSECBytes='+str(validator_library['size'])
