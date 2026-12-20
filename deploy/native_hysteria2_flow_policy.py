@@ -18,7 +18,8 @@ _spec.loader.exec_module(OWNER)
 OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
-PREPARED = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
+PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
+PREPARED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
@@ -382,6 +383,43 @@ func routerVPNOrderedPeer(ctx context.Context, tag string, o option.Hysteria2Out
 '''),
 )}}
 
+# Retain the original edge admission and the previous exact prepared graph
+# for upgrades. The UDP owner still has its original TLS, mask and dialer.
+ISOLATION_PATCH = {'guards': {OUTBOUND: '24f832cd68b11d0ada1f4a3d2da23ce2fba3185f'}, 'patches': {OUTBOUND: (
+    ('''	"os"
+	"time"
+''',
+     '''	"os"
+	"runtime"
+	"time"
+'''),
+    ('''	var orderedParent string
+	if orderedPeer.IsValid() {
+		orderedParent = ctx.Value(routerVPNChildKey{}).(routerVPNChild).parent
+	}''',
+     '''	var orderedParent string
+	isolateUDP := !orderedPeer.IsValid()
+	if orderedPeer.IsValid() {
+		edge := ctx.Value(routerVPNChildKey{}).(routerVPNChild)
+		orderedParent, isolateUDP = edge.parent, edge.isolateUDP
+	}'''),
+    ('''!orderedPeer.IsValid() && !clientOptions.UDPDisabled''',
+     '''isolateUDP && !clientOptions.UDPDisabled'''),
+    ('''	parent, carrier string
+''',
+     '''	parent, carrier string
+	isolateUDP      bool
+'''),
+    ('''		parent: parent, carrier: carrier,
+''',
+     '''		parent: parent, carrier: carrier,
+		// Keep this protected Linux pair's UDP and DNS on the original
+		// connection. Bulk TCP uses the two existing authenticated slots.
+		isolateUDP: runtime.GOOS == "linux" && !start && parent == "proxy" &&
+			carrier == routerVPNChildTag && len(graph.Outbounds) == 3 && len(graph.Endpoints) == 0,
+'''),
+)}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -415,6 +453,8 @@ def plan(vendor):
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
     if prepared:
+        raw = OWNER.transform(ISOLATION_PATCH, OUTBOUND, raw, reverse=True)
+    if hashlib.sha256(raw).hexdigest() == PRIOR_EDGE:
         raw = OWNER.transform(EDGE_PATCH, OUTBOUND, raw, reverse=True)
     ordered = hashlib.sha256(raw).hexdigest() == PRIOR_ORDERED
     if hashlib.sha256(raw).hexdigest() == SHARED:
@@ -431,6 +471,9 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_ORDERED:
         raise ValueError('Native Hysteria2 ordered baseline changed')
     expected = OWNER.transform(EDGE_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PRIOR_EDGE:
+        raise ValueError('Native Hysteria2 carrier baseline changed')
+    expected = OWNER.transform(ISOLATION_PATCH, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
@@ -452,7 +495,7 @@ def upgrade_pair(vendor, spec):
     before = path.read_bytes()
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(before).hexdigest() == PRIOR_ORDERED:
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
