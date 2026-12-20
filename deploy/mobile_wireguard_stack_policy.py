@@ -52,16 +52,132 @@ func (ep *wireEndpoint) IsAttached() bool {
 	return ep.dispatcher != nil
 }''')]
 
+BATCH_EDITS = [
+ ('''type stackDevice struct {''',
+  '''type stackDevice struct {
+	readyPackets bool'''),
+ ('''tunDevice := &stackDevice{''',
+  '''tunDevice := &stackDevice{
+		readyPackets: options.Context != nil && options.Context.Value(routerVPNReadyKey{}) == true,'''),
+ ('''func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, err error) {
+	select {
+	case packet, ok := <-w.outbound:
+		if !ok {
+			return 0, os.ErrClosed
+		}
+		defer packet.DecRef()
+		var copyN int
+		/*rangeIterate(packet.Data().AsRange(), func(view *buffer.View) {
+			copyN += copy(bufs[0][offset+copyN:], view.AsSlice())
+		})*/
+		for _, view := range packet.AsSlices() {
+			copyN += copy(bufs[0][offset+copyN:], view)
+		}
+		sizes[0] = copyN
+		return 1, nil
+	case packet := <-w.packetOutbound:
+		defer packet.Release()
+		sizes[0] = copy(bufs[0][offset:], packet.Bytes())
+		return 1, nil
+	case <-w.done:
+		return 0, os.ErrClosed
+	}
+}
+
+''',
+  '''// The desktop constructor sets this hint only for a validated packet
+// endpoint over an authenticated, fixed UDP-over-stream association.
+type routerVPNReadyKey struct{}
+
+func RouterVPNWithReadyPackets(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNReadyKey{}, true)
+}
+
+func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	limit := min(w.BatchSize(), len(bufs), len(sizes))
+	if limit == 0 || offset < 0 {
+		return 0, os.ErrInvalid
+	}
+	for i := 0; i < limit; i++ {
+		if offset > len(bufs[i]) {
+			return 0, os.ErrInvalid
+		}
+	}
+	for i := 0; i < limit; i++ {
+		var packet *stack.PacketBuffer
+		var body *buf.Buffer
+		select {
+		case <-w.done:
+			return i, os.ErrClosed
+		default:
+		}
+		if i == 0 {
+			select {
+			case <-w.done:
+				return 0, os.ErrClosed
+			case packet = <-w.outbound:
+			case body = <-w.packetOutbound:
+			}
+		} else {
+			// No fill timer. Return the prefix as soon as both queues empty.
+			select {
+			case packet = <-w.outbound:
+			case body = <-w.packetOutbound:
+			default:
+				return i, nil
+			}
+		}
+		dst := bufs[i][offset:]
+		switch {
+		case packet != nil:
+			n := 0
+			for _, part := range packet.AsSlices() {
+				if len(part) > len(dst)-n {
+					packet.DecRef()
+					return i, os.ErrInvalid
+				}
+				n += copy(dst[n:], part)
+			}
+			sizes[i] = n
+			packet.DecRef()
+		case body != nil:
+			if body.Len() > len(dst) {
+				body.Release()
+				return i, os.ErrInvalid
+			}
+			sizes[i] = copy(dst, body.Bytes())
+			body.Release()
+		default:
+			return i, os.ErrClosed
+		}
+	}
+	return limit, nil
+}
+
+'''),
+ ('''func (w *stackDevice) BatchSize() int {
+	return 1
+}''',
+  '''func (w *stackDevice) BatchSize() int {
+	if w.readyPackets {
+		return 4
+	}
+	return 1
+}'''),
+]
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
- for old,new in reversed(REPLACEMENTS):
+ for old,new in reversed(REPLACEMENTS + BATCH_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
- if blobsha(original.encode())!=SOURCE_SHA or any(original.count(old)!=1 for old,new in REPLACEMENTS):raise ValueError('Pinned WireGuard stack changed; delivery drain refused')
+ if blobsha(original.encode())!=SOURCE_SHA or any(original.count(old)!=1 for old,new in REPLACEMENTS + BATCH_EDITS):raise ValueError('Pinned WireGuard stack changed; delivery drain refused')
  fixed=original
  for old,new in REPLACEMENTS:fixed=fixed.replace(old,new,1)
- if source not in (original,fixed):raise ValueError('Partial WireGuard stack delivery drain')
+ prior=fixed
+ for old,new in BATCH_EDITS:fixed=fixed.replace(old,new,1)
+ if source not in (original,prior,fixed):raise ValueError('Partial WireGuard stack delivery drain')
  return fixed
 
 def prepare(vendor):

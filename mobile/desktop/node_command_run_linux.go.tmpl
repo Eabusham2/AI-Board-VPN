@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
 	tun "github.com/sagernet/sing-tun"
 	SJ "github.com/sagernet/sing/common/json"
@@ -393,6 +394,9 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 						graph = tun.RouterVPNWithNaiveTCP(graph, meta.Mode, meta.StartLayer)
 					}
 				}
+			}
+			if hints.PacketStream {
+				graph = wireguard.RouterVPNWithReadyPackets(graph)
 			}
 			if hints.PacketStream && capture.LinuxMAXTCPFeedback {
 				graph = tun.RouterVPNWithMAXRouteWindow(graph)

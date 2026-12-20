@@ -117,8 +117,8 @@ func (t *nativeTun) configuredPadding(padding int) error {
 }
 func (t *nativeTun) Events() <-chan awgtun.Event { return t.events }
 func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
-	// The device supplies max(bind, TUN) buffers. The stack still reads
-	// one packet including the original S4 offset transition.
+	// Bind receive capacity and the tunnel's transmit batch are independent.
+	// Check S4 once for the whole batch before consuming any packet.
 	if len(buffers) == 0 || len(buffers) > peerReceiveLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
 		return 0, errors.New("invalid AWG TUN read")
 	}
@@ -139,18 +139,40 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 		}
 		return 0, errors.New("native AWG read offset differs from its immutable padding policy")
 	}
-	select {
-	case <-t.done:
-		return 0, net.ErrClosed
-	case packet := <-t.output:
-		if len(packet) > len(buffers[0])-offset {
-			t.releaseOutput(packet)
-			return 0, errors.New("AWG TUN packet exceeds receive buffer")
-		}
-		sizes[0] = copy(buffers[0][offset:], packet)
-		t.releaseOutput(packet)
-		return 1, nil
+	limit := min(len(buffers), t.Device.BatchSize())
+	if limit < 1 {
+		return 0, errors.New("invalid AWG stack batch")
 	}
+	for i := 1; i < limit; i++ {
+		if offset > len(buffers[i]) {
+			return 0, errors.New("invalid AWG TUN batch offset")
+		}
+	}
+	for i := 0; i < limit; i++ {
+		var packet []byte
+		if i == 0 {
+			select {
+			case <-t.done:
+				return 0, net.ErrClosed
+			case packet = <-t.output:
+			}
+		} else {
+			select {
+			case <-t.done:
+				return i, net.ErrClosed
+			case packet = <-t.output:
+			default:
+				return i, nil
+			}
+		}
+		if len(packet) > len(buffers[i])-offset {
+			t.releaseOutput(packet)
+			return i, errors.New("AWG TUN packet exceeds receive buffer")
+		}
+		sizes[i] = copy(buffers[i][offset:], packet)
+		t.releaseOutput(packet)
+	}
+	return limit, nil
 }
 
 // sing-tun v0.9.3 coalesces only into an existing buffer. Reserve space

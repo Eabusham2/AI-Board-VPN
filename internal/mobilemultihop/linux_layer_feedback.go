@@ -33,9 +33,17 @@ type linuxLayer struct {
 // Use the original sealed node only. The desktop graph can also contain
 // imported proxies or a platform dialer. Neither can authorize a hint by tag.
 func (p *DesktopNodePolicy) LinuxLayerFeedbackFor(sealed string) LinuxLayerFeedback {
+	return p.desktopLayerFeedbackFor(sealed, "linux")
+}
+
+func (p *DesktopNodePolicy) DarwinLayerFeedbackFor(sealed string) LinuxLayerFeedback {
+	return p.desktopLayerFeedbackFor(sealed, "darwin")
+}
+
+func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) LinuxLayerFeedback {
 	raw, meta, capture, err := p.ReadValidated()
-	if err != nil || raw != sealed || meta.TargetOS != "linux" || meta.Mode != capture.Mode ||
-		(meta.KillSwitchPolicy != "on-connect" && meta.KillSwitchPolicy != "always") ||
+	if err != nil || raw != sealed || meta.TargetOS != target || meta.Mode != capture.Mode ||
+		(meta.KillSwitchPolicy != "on-connect" && meta.KillSwitchPolicy != "always" && !(target == "darwin" && meta.KillSwitchPolicy == "off")) ||
 		meta.AppTCP || meta.FinalTag != "proxy" || len(capture.PhysicalRoots) == 0 || p.original == nil {
 		return LinuxLayerFeedback{}
 	}
