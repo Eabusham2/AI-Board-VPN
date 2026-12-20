@@ -244,6 +244,10 @@ New CUSTOM presets order one to eight complete native transports from applicatio
 ### MAX / ALL
 MAX retains Rosenpass, its WG/AWG base and Shadowsocks 2022 through V2Ray WebSocket/TLS in both branches. Versioned UDP-over-TCP keeps base and PQ datagrams inside that same authenticated stream. The outer branch is PQ REALITY/XHTTP/FinalMask or Hysteria2/QUIC. Existing MAX bundles from before this carrier repair must be refreshed from the same node after the server update; their keys are preserved. ALL health-tests strongest MAX TLS branches first and then MAX QUIC fallback branches. Incompatible outer transports are alternatives, not fake nested layers.
 
+### Kernel or Go on the AI Board
+
+In releases that include backend selection, WireGuard and AmneziaWG default to `auto`. Each service prefers its own Linux kernel driver and keeps Go as a fallback. Set `ROUTER_VPN_WG_BACKEND` and `ROUTER_VPN_AWG_BACKEND` independently to `auto`, `kernel` or `go`. The two AWG modes share a server. Check the [driver requirements, verification and rollback steps](LINUX-TUNNEL-BACKENDS.md) before selecting a strict backend. A kernel choice only changes the eligible tunnel base.
+
 ## 6. DNS
 
 Choices include:

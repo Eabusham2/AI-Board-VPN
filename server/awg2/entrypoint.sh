@@ -45,15 +45,23 @@ cleanup_nat(){
   fi
 }
 
-cleanup(){
+# Record the instance we created. A failed start must leave another
+# process's interface and its NAT rules alone.
+iface=${CONF##*/}
+iface=${iface%.conf}
+[[ $iface =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || exit 2
+owned_index=''
+cleanup() {
+  [[ -n $owned_index && $(cat "/sys/class/net/$iface/ifindex" 2>/dev/null) == "$owned_index" ]] || return 0
   cleanup_nat
   awg-quick down "$CONF" >/dev/null 2>&1 || true
-  ip link del awg0 >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
-
-export WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
-awg-quick up "$CONF"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+/usr/local/libexec/router-vpn-quick-up awg-quick "${ROUTER_VPN_AWG_BACKEND:-auto}" "$CONF"
+owned_index=$(cat "/sys/class/net/$iface/ifindex")
+[[ $owned_index =~ ^[1-9][0-9]*$ ]] || exit 1
 cleanup_nat
 
 NFT_OK=0

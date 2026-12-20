@@ -4,6 +4,8 @@ Portainer is the normal ASUS AI Board deployment path. This terminal path is for
 
 The tracked `server/portainer-current.yaml` is only a reproducible image-only **template/baseline**. Terminal install/upgrade deliberately rejects it as a current release. First obtain and verify the generated `RouterVPN-Portainer-<release-sha>.yaml` from the **Materialize exact-head production compose** job in the **AI-Board-VPN Release** workflow for the exact release SHA, following `docs/PRODUCTION-RELEASE.md`.
 
+The [Linux backend guide](LINUX-TUNNEL-BACKENDS.md) explains how to check host drivers. In releases containing the selector, optional `ROUTER_VPN_WG_BACKEND` and `ROUTER_VPN_AWG_BACKEND` values may be exported before the first installation. Each defaults to `auto`. For upgrades, keep existing choices in the private environment file.
+
 Then:
 
 ```bash

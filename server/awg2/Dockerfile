@@ -1,7 +1,7 @@
 FROM golang:1.26.3-bookworm AS go-build
 ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
 ARG ROUTER_GSO_PATCH_SHA256=80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a
-ARG ROUTER_QUEUE_PATCH_SHA256=5e78346a2839e31aa6666107e0d7928b53acb5679944cfbf144629375b946472
+ARG ROUTER_QUEUE_PATCH_SHA256=28c4bfe20b624d4438072ff17e3737590e0598b5d87f528840be0ad58fe9b9cb
 ARG AWG_GO_SHA256=e33d8a62928222592df23b75356d79e0ea6b590943cbe3a4cfcdf9c357bb416e
 RUN apt-get -o Acquire::Retries=5 update \
  && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl gzip tar gcc libc6-dev python3 \
@@ -37,8 +37,10 @@ RUN set -eux; \
     git apply --whitespace=error-all /opt/routervpn-build/gso-scatter-gather.patch; \
     printf '%s  %s\n' '37af0c30998dadd9150f85c36daad5f2c1d4bc390a5c6741df6c99b2ef5abc57' conn/bind_std.go '23daec25dee527b0d5141619a70ead1a1f56a4b17dad9e5cd4f6ce3a8f67ae3c' conn/bind_std_test.go | sha256sum -c -; \
     printf '%s  %s\n' "$ROUTER_QUEUE_PATCH_SHA256" /opt/routervpn-build/queue-control.patch | sha256sum -c -; \
+    printf '%s  %s\n' '20760f1900994a5c864e4097f82774843a166697625eea6799a990626c57c89e' device/send.go 'fa4720ae38b553fab05b65a014ebd5431f754400181e7e705ea129e6a5426070' device/channels.go | sha256sum -c -; \
     git apply --check --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
     git apply --whitespace=error-all /opt/routervpn-build/queue-control.patch; \
+    printf '%s  %s\n' '6d40aaae041a19b97fe44f1643e71e780598af32a4eb622bceeb4ac7c24f4b15' device/queue_control.go '0b0704fdc3b108ee7d69afc3a85bbd1d3eba8001f908a7f6838ca9cef19eace8' device/send.go 'd63bc3a92909c2e11f7a43f3e8b6efc8d24ce3347a3b609c03442123d314f7a4' device/queued_flows.go 'f05e0835a186f0df05bcee47d054140d8c9c7f3adae76ba0ee5bab101476bb8e' device/channels.go '4b70c321d4d0af8af609bb896b774a26f86c9aa06367216e20af144f95975835' conn/bind_std.go | sha256sum -c -; \
     CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -v -o /out/amneziawg-go .
 
 FROM debian:bookworm AS tools-build
@@ -71,8 +73,11 @@ RUN apt-get -o Acquire::Retries=5 update \
 COPY --from=go-build /out/amneziawg-go /usr/local/bin/amneziawg-go
 COPY --from=tools-build /src/amneziawg-tools/src/wg /usr/bin/awg
 COPY --from=tools-build /src/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
+COPY modes/linux-quick-up.sh /usr/local/libexec/router-vpn-quick-up
 COPY server/awg2/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh /usr/bin/awg /usr/bin/awg-quick \
+RUN /bin/bash -n /usr/local/libexec/router-vpn-quick-up \
+ && grep -Fqx '# ~~ function override insertion point ~~' /usr/bin/awg-quick \
+ && chmod +x /usr/local/libexec/router-vpn-quick-up /entrypoint.sh /usr/bin/awg /usr/bin/awg-quick \
  && /bin/bash -n /entrypoint.sh \
  && command -v iptables-legacy >/dev/null \
  && command -v ip6tables-legacy >/dev/null

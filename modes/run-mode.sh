@@ -100,7 +100,23 @@ run_kernel_tunnel() {
   local tool=$1 cfg=$2 down proxy_cfg
   socks_only && cfg=$3
   if ! socks_only; then patch_kernel_dns "$cfg"; fi
-  sudo "$tool" up "$cfg"
+  # Keep the original launcher for other platforms and incompatible quick scripts.
+  local choice=${ROUTER_VPN_WG_BACKEND:-auto}
+  if [[ "$tool" == awg-quick ]]; then choice=${ROUTER_VPN_AWG_BACKEND:-auto}; fi
+  case "$choice" in
+    auto)
+      if [[ $(uname -s) == Linux && -f "$SCRIPT_DIR/linux-quick-up.sh" && -r /proc/sys/net/ipv4/tcp_ecn ]] &&
+         [[ $(cat /proc/sys/net/ipv4/tcp_ecn 2>/dev/null) == 2 ]] &&
+         grep -Fqx '# ~~ function override insertion point ~~' "$(command -v "$tool")" 2>/dev/null; then
+        sudo /bin/bash "$SCRIPT_DIR/linux-quick-up.sh" "$tool" "$choice" "$cfg" --client
+      else
+        sudo "$tool" up "$cfg"
+      fi ;;
+    kernel|go)
+      [[ $(uname -s) == Linux ]] || { echo 'Explicit tunnel backends require Linux.' >&2; exit 2; }
+      sudo /bin/bash "$SCRIPT_DIR/linux-quick-up.sh" "$tool" "$choice" "$cfg" --client ;;
+    *) echo 'Tunnel backend must be auto, kernel or go.' >&2; exit 2 ;;
+  esac
   # EXIT also runs after this function returns and its locals are gone.
   printf -v down 'sudo %q down %q >/dev/null 2>&1 || true' "$tool" "$cfg"
   trap "$down" EXIT

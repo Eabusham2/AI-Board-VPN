@@ -26,6 +26,13 @@ env_value(){
   local file=${1:?env file} key=${2:?env key}
   sed -n "s/^${key}=//p" "$file" | tail -n 1
 }
+need_awg_driver(){
+  need_bin awg
+  need_bin awg-quick
+  if [[ $(uname -s) != Linux || ${ROUTER_VPN_AWG_BACKEND:-auto} == go ]]; then
+    need_bin amneziawg-go
+  fi
+}
 check_sing(){
   local dir=${1:?sing-box dir} file=${2:?sing-box config}
   need_bin sing-box
@@ -65,16 +72,16 @@ check_max(){
   case "$outer_engine" in xray) check_xray "$dir/outer-xray.json" ;; sing-box|none) ;; *) echo "invalid OUTER_ENGINE in $dir/chain.env"; exit 1 ;; esac
   case "$base" in
     wg) need_bin wg-quick; need_file "$dir/wg.conf"; need_file "$dir/wg-socks.conf" ;;
-    awg) need_bin amneziawg-go; need_bin awg; need_bin awg-quick; need_file "$dir/awg.conf"; need_file "$dir/awg-socks.conf" ;;
+    awg) need_awg_driver; need_file "$dir/awg.conf"; need_file "$dir/awg-socks.conf" ;;
     *) echo "unknown MAX base: $base"; exit 2 ;;
   esac
   check_rosenpass "$dir"
 }
 case "$MODE" in
   wg) need_bin wg-quick; need_file "$CONF/wg.conf" ;;
-  awg2-fast|awg2-strong) need_bin amneziawg-go; need_bin awg; need_bin awg-quick; need_file "$CONF/awg.conf" ;;
+  awg2-fast|awg2-strong) need_awg_driver; need_file "$CONF/awg.conf" ;;
   wg-pq) need_bin wg-quick; need_file "$CONF/wg.conf"; need_file "$CONF/wg-socks.conf"; check_rosenpass "$CONF" ;;
-  awg2-pq) need_bin amneziawg-go; need_bin awg; need_bin awg-quick; need_file "$CONF/awg.conf"; need_file "$CONF/awg-socks.conf"; check_rosenpass "$CONF" ;;
+  awg2-pq) need_awg_driver; need_file "$CONF/awg.conf"; need_file "$CONF/awg-socks.conf"; check_rosenpass "$CONF" ;;
   hysteria2|shadowsocks) check_sing "$CONF" sing-box.json ;;
   naive-h2|naive-h3) check_naive "$CONF" ;;
   ss-v2ray) need_bin sslocal; need_bin v2ray-plugin; need_file "$CONF/sslocal.json"; check_sing "$CONF" sing-box.json ;;

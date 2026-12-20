@@ -125,20 +125,51 @@ def patch_text(body: str, endpoint: str) -> str:
     return re.sub(r"(?m)^(endpoint\s*=\s*[\"'])(.*?)([\"'])", repl, body)
 
 
-def check_max_carrier(directory: Path, mode: str) -> None:
+def max_relay_rule() -> dict:
+    # One authenticated UoT-v2 association per fixed WG/AWG peer. This
+    # selects connected framing without introducing an alternative exit.
+    return {"inbound": "base-relay", "network": "udp", "action": "route-options", "udp_connect": True}
+
+
+def fixed_max_relay(graph: dict) -> bool:
+    inbounds = graph.get("inbounds")
+    if not isinstance(inbounds, list) or len(inbounds) != 1 or not isinstance(inbounds[0], dict):
+        return False
+    relay = inbounds[0]
+    return (set(relay) == {"tag", "type", "network", "listen", "listen_port", "override_address", "override_port"}
+            and relay["tag"] == "base-relay" and relay["type"] == "direct" and relay["network"] == "udp"
+            and relay["listen"] == relay["override_address"] == "127.0.0.1"
+            and all(type(relay[key]) is int and 1 <= relay[key] <= 65535
+                    for key in ("listen_port", "override_port")))
+
+
+def read_max_graph(body: bytes) -> dict:
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate MAX carrier field")
+        return fields
+    graph = json.loads(body, object_pairs_hook=unique)
+    if not isinstance(graph, dict):
+        raise ValueError("invalid MAX carrier")
+    return graph
+
+
+def check_max_carrier(directory: Path, mode: str, *, runtime: bool = True) -> None:
     bad = RuntimeError("MAX requires its original SS2022/V2Ray TLS stream and UoT-v2 relay")
     try:
         body, _ = read_regular(directory / "middle-sing-box.json")
-        def unique(pairs):
-            fields = dict(pairs)
-            if len(fields) != len(pairs):
-                raise bad
-            return fields
-        graph = json.loads(body, object_pairs_hook=unique)
+        graph = read_max_graph(body)
         rows = graph["outbounds"]
         owners = {row["tag"]: row for row in rows}
-        if len(rows) != 2 or set(owners) != {"outer", "ss-hop"} or graph["route"] != {"final": "ss-hop"}:
+        if len(rows) != 2 or set(owners) != {"outer", "ss-hop"}:
             raise bad
+        route = graph["route"]
+        if route != {"final": "ss-hop"}:
+            if (not runtime or sys.platform != "linux" or not fixed_max_relay(graph)
+                    or route != {"rules": [max_relay_rule()], "final": "ss-hop"}
+                    or route["rules"][0]["udp_connect"] is not True):
+                raise bad
         ss, outer = owners["ss-hop"], owners["outer"]
         if set(ss) != {"type", "tag", "server", "server_port", "method", "password", "plugin", "plugin_opts", "udp_over_tcp", "detour"}:
             raise bad
@@ -172,6 +203,13 @@ def check_max_carrier(directory: Path, mode: str) -> None:
 
 
 def transform(rel: Path, body: bytes, endpoint: str, final_root: Path, mode: str = "") -> bytes:
+    if sys.platform == "linux" and mode in MAX_MODES and rel == Path("middle-sing-box.json"):
+        graph = read_max_graph(body)
+        if graph.get("route") == {"final": "ss-hop"} and fixed_max_relay(graph):
+            graph["route"]["rules"] = [max_relay_rule()]
+            if mode.startswith("max-quic-"):
+                patch_json(graph, endpoint, final_root)
+            return (json.dumps(graph, indent=2) + "\n").encode()
     # MAX's packet peer and TLS proxy are local processes. Only its
     # independently selected outer remote belongs to endpoint rebinding.
     if mode in MAX_MODES and (rel.name in {"wg.conf", "wg-socks.conf", "awg.conf", "awg-socks.conf"} or
@@ -308,7 +346,11 @@ def prepare(root_text: str, profile_id: str, mode: str, endpoint: str) -> Path:
                     f"linked AI-Board-VPN profile {profile_id!r} is missing its own generated {mode!r} runtime; cross-node fallback is forbidden"
                 )
             source = ensure_child(root, source, "runtime profile source")
+            if mode in MAX_MODES:
+                check_max_carrier(source, mode, runtime=False)
             copy_profile(source, stage, dest, endpoint)
+            if mode in MAX_MODES:
+                check_max_carrier(stage, mode)
         sync_dir(stage)
         adopt(run, stage, dest)
         adopted = True

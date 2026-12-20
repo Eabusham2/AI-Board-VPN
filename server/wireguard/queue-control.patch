@@ -337,7 +337,7 @@
  	}
 --- /dev/null
 +++ b/device/queue_control.go
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,139 @@
 +// SPDX-License-Identifier: MIT
 +// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
 +// Timestamping starts after a handshake supplies usable transport keys.
@@ -430,11 +430,12 @@
 +	if c.aqmAccount != nil {
 +		panic("outbound container accounted twice")
 +	}
++	now := time.Since(p.device.aqmEpoch)
 +	var bytes int64
 +	maxPacket := 0
 +	mtu := int(p.device.tun.mtu.Load())
 +	for _, e := range c.elems {
-+		p.aqmFlows.register(e)
++		p.aqmFlows.register(e, now)
 +		n := len(e.packet)
 +		n += calculatePaddingSize(n, mtu) + MessageTransportSize
 +		bytes += int64(n)
@@ -445,7 +446,7 @@
 +	c.aqmAccount = p.aqmBytes
 +	c.aqmBytes = bytes
 +	c.aqmMax = maxPacket
-+	c.aqmAt = time.Since(p.device.aqmEpoch)
++	c.aqmAt = now
 +	p.aqmBytes.Add(bytes)
 +}
 +func (c *QueueOutboundElementsContainer) releaseAQM() {
@@ -464,7 +465,13 @@
 +	}
 +	// A different peer’s backlog cannot keep this sender busy after a drop.
 +	remaining := c.aqmAccount.Load() - processed - int64(len(packet))
-+	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+MessageTransportSize), elem.lastInFlow()) {
++	// Never discard the segment carrying our own congestion signal.
++	// Account it first. As with the last packet of a sparse flow, a
++	// further signal remains due for the next eligible segment.
++	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+MessageTransportSize), elem.lastInFlow() || elem.carriesECN) {
++		if p.aqmFlows.signal(elem.ecnTag, now, p.aqmState.period()) {
++			return false
++		}
 +		p.device.aqmDrops.Add(1)
 +		return true
 +	}
@@ -480,15 +487,23 @@
  	"time"
  
  	"golang.org/x/crypto/chacha20poly1305"
-@@ -45,6 +46,7 @@
+@@ -45,14 +46,21 @@
   */
  
  type QueueOutboundElement struct {
-+	aqmFlow *atomic.Int32
- 	buffer  *[MaxMessageSize]byte // slice holding the packet data
- 	packet  []byte                // slice of "buffer" (always!)
- 	nonce   uint64                // nonce for encryption
-@@ -53,6 +55,10 @@
+-	buffer  *[MaxMessageSize]byte // slice holding the packet data
+-	packet  []byte                // slice of "buffer" (always!)
+-	nonce   uint64                // nonce for encryption
+-	keypair *Keypair              // keypair for encryption
+-	peer    *Peer                 // related peer
++	carriesECN bool
++	ecnTag     uint64
++	aqmFlow    *atomic.Int32
++	buffer     *[MaxMessageSize]byte // slice holding the packet data
++	packet     []byte                // slice of "buffer" (always!)
++	nonce      uint64                // nonce for encryption
++	keypair    *Keypair              // keypair for encryption
++	peer       *Peer                 // related peer
  }
  
  type QueueOutboundElementsContainer struct {
@@ -499,15 +514,17 @@
  	sync.Mutex
  	elems []*QueueOutboundElement
  }
-@@ -70,6 +76,7 @@
+@@ -70,6 +78,9 @@
  // avoids accidentally keeping other objects around unnecessarily.
  // It also reduces the possible collateral damage from use-after-free bugs.
  func (elem *QueueOutboundElement) clearPointers() {
 +	elem.lastInFlow()
++	elem.ecnTag = 0
++	elem.carriesECN = false
  	elem.buffer = nil
  	elem.packet = nil
  	elem.keypair = nil
-@@ -382,6 +389,7 @@
+@@ -382,6 +393,7 @@
  
  			// add to parallel and sequential queue
  			if peer.isRunning.Load() {
@@ -515,7 +532,7 @@
  				peer.queue.outbound.c <- elemsContainer
  				peer.device.queue.encryption.c <- elemsContainer
  			} else {
-@@ -482,9 +490,17 @@
+@@ -482,9 +494,17 @@
  	}()
  	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
  
@@ -534,7 +551,7 @@
  		bufs = bufs[:0]
  		if elemsContainer == nil {
  			return
-@@ -496,7 +512,9 @@
+@@ -496,7 +516,9 @@
  			// The timers and SendBuffers code are resilient to a few stragglers.
  			// TODO: rework peer shutdown order to ensure
  			// that we never accidentally keep timers alive longer than necessary.
@@ -545,7 +562,7 @@
  			for _, elem := range elemsContainer.elems {
  				device.PutMessageBuffer(elem.buffer)
  				device.PutOutboundElement(elem)
-@@ -505,20 +523,34 @@
+@@ -505,20 +527,34 @@
  			continue
  		}
  		dataSent := false
@@ -589,20 +606,24 @@
  			device.PutMessageBuffer(elem.buffer)
 --- /dev/null
 +++ b/device/queued_flows.go
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,127 @@
 +// SPDX-License-Identifier: MIT
 +
 +package device
 +
 +import (
++	"encoding/binary"
 +	"hash/maphash"
 +	"sync/atomic"
++	"time"
 +)
 +
 +// Count queued packets before encryption. A busy flow must not make a lone
 +// packet of another flow pay its congestion signal. A hash collision just
 +// shares the old eligibility, without a growing map or retained addresses.
 +type queuedFlows struct {
++	marks    [256]atomic.Pointer[pendingCongestion]
++	marked   atomic.Uint64
 +	seed     maphash.Seed
 +	tcp, udp [256]atomic.Int32
 +}
@@ -610,8 +631,10 @@
 +func newQueuedFlows() *queuedFlows { return &queuedFlows{seed: maphash.MakeSeed()} }
 +
 +// Fall back to the peer queue for unknown transports, options, extension
-+// headers and fragments. No packet data, forwarding or order is changed.
-+func (q *queuedFlows) register(e *QueueOutboundElement) {
++// headers and fragments. Eligible ECN notifications preserve packet order.
++func (q *queuedFlows) register(e *QueueOutboundElement, now time.Duration) {
++	e.ecnTag = 0
++	e.carriesECN = false
 +	p := e.packet
 +	var proto byte
 +	var tuple []byte
@@ -625,7 +648,12 @@
 +	}
 +	switch proto {
 +	case 6:
-+		e.aqmFlow = &q.tcp[uint8(maphash.Bytes(q.seed, tuple))]
++		tag := maphash.Bytes(q.seed, tuple)
++		e.aqmFlow = &q.tcp[uint8(tag)]
++		if q.prepareSignal(e, tag, now) {
++			e.carriesECN = true
++			q.marked.Add(1)
++		}
 +	case 17:
 +		e.aqmFlow = &q.udp[uint8(maphash.Bytes(q.seed, tuple))]
 +	default:
@@ -642,6 +670,69 @@
 +		return n.Add(-1) == 0
 +	}
 +	return false
++}
++
++// A congestion decision is taken by the ordered sender after sealing. A
++// packet that has already been authenticated cannot be changed. Transfer
++// one signal to the next eligible plaintext segment of that TCP flow,
++// before sealing, without retaining the payload, key or addresses.
++type pendingCongestion struct {
++	tag   uint64
++	until time.Duration
++}
++
++func (q *queuedFlows) signal(tag uint64, now, period time.Duration) bool {
++	if tag == 0 {
++		return false
++	}
++	slot := &q.marks[uint8(tag)]
++	prior := slot.Load()
++	if prior != nil && now <= prior.until {
++		return false
++	}
++	return slot.CompareAndSwap(prior, &pendingCongestion{tag: tag, until: now + period})
++}
++
++// Only ordinary ECT(0) TCP data, with no IP extensions or fragmentation.
++// Preserve DSCP, non-ECT traffic, ECT(1), already-marked packets and ACKs.
++func (q *queuedFlows) prepareSignal(e *QueueOutboundElement, tag uint64, now time.Duration) bool {
++	p := e.packet
++	var n int
++	switch {
++	case len(p) > 40 && p[0] == 0x45 && p[9] == 6 && p[1]&3 == 2 && p[6]&0x3f == 0 && p[7] == 0 && int(binary.BigEndian.Uint16(p[2:])) == len(p):
++		n = 20
++	case len(p) > 60 && p[0]>>4 == 6 && p[6] == 6 && (p[1]>>4)&3 == 2 && int(binary.BigEndian.Uint16(p[4:]))+40 == len(p):
++		n = 40
++	default:
++		return false
++	}
++	h := int(p[n+12]>>4) * 4
++	if h < 20 || len(p) <= n+h || p[n+13]&7 != 0 || tag == 0 {
++		return false
++	}
++	e.ecnTag = tag
++	slot := &q.marks[uint8(tag)]
++	request := slot.Load()
++	if request == nil || request.tag != tag || !slot.CompareAndSwap(request, nil) {
++		return false
++	}
++	if now > request.until {
++		return false
++	}
++	if n == 20 {
++		// ECN 10 -> 11 increases the first 16-bit word by one. Perform
++		// the one's-complement checksum adjustment with end-around borrow.
++		old := binary.BigEndian.Uint16(p[10:])
++		if old == 0 {
++			old = 0xffff
++		}
++		binary.BigEndian.PutUint16(p[10:], old-1)
++		p[1] |= 1
++	} else {
++		p[1] |= 0x10
++	}
++	e.ecnTag = 0
++	return true
 +}
 --- /dev/null
 +++ b/device/sparse_flow_test.go
@@ -722,6 +813,261 @@
 +					t.Fatal("stale counters")
 +				}
 +			}
++		}
++	}
++}
+--- /dev/null
++++ b/device/ecn_queue_test.go
+@@ -0,0 +1,252 @@
++package device
++
++import (
++	"bytes"
++	"encoding/binary"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func ecnSum(p []byte) uint16 {
++	var v uint32
++	for i := 0; i < 20; i += 2 {
++		v += uint32(binary.BigEndian.Uint16(p[i:]))
++	}
++	for v>>16 != 0 {
++		v = (v & 0xffff) + (v >> 16)
++	}
++	return ^uint16(v)
++}
++func ecnFrame(v byte, ect byte) []byte {
++	p := make([]byte, 1400)
++	off := 20
++	if v == 4 {
++		p[0] = 0x45
++		p[1] = 0xac | ect
++		p[8] = 57
++		p[9] = 6
++		binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
++		binary.BigEndian.PutUint16(p[10:], ecnSum(p))
++	} else {
++		p[0] = 0x6b
++		p[1] = 0x0b | ect<<4
++		p[6] = 6
++		off = 40
++		binary.BigEndian.PutUint16(p[4:], uint16(len(p)-40))
++	}
++	p[off+12] = 5 << 4
++	p[off+13] = 16
++	return p
++}
++func TestECNMark(t *testing.T) {
++	for _, v := range []byte{4, 6} {
++		q := newQueuedFlows()
++		const now = time.Second
++		makeElem := func() *QueueOutboundElement { return &QueueOutboundElement{packet: ecnFrame(v, 2)} }
++		a := makeElem()
++		q.register(a, now)
++		if a.ecnTag == 0 {
++			t.Fatal("missing eligible data")
++		}
++		a.lastInFlow()
++		if !q.signal(a.ecnTag, now, time.Millisecond) || q.signal(a.ecnTag, now, time.Millisecond) {
++			t.Fatal("pending count")
++		}
++		x := makeElem()
++		raw := append([]byte{}, x.packet...)
++		if q.prepareSignal(x, a.ecnTag^256, now) {
++			t.Fatal("alias")
++		}
++		q.register(x, now)
++		if v == 4 {
++			if ecnSum(x.packet) != 0 || x.packet[1] != raw[1]|1 {
++				t.Fatal("IPv4 header")
++			}
++			raw[1] |= 1
++			copy(raw[10:12], x.packet[10:12])
++		} else {
++			raw[1] |= 16
++		}
++		if !bytes.Equal(raw, x.packet) || x.ecnTag != 0 {
++			t.Fatal("changed data")
++		}
++		if q.prepareSignal(makeElem(), a.ecnTag, now) {
++			t.Fatal("duplicate")
++		}
++		q.signal(a.ecnTag, now, time.Millisecond)
++		if q.prepareSignal(makeElem(), a.ecnTag, now+time.Second) {
++			t.Fatal("expired")
++		}
++		for _, bits := range []byte{0, 1, 3} {
++			p := ecnFrame(v, bits)
++			e := &QueueOutboundElement{packet: p}
++			q.register(e, now)
++			if e.ecnTag != 0 {
++				t.Fatal("non classic")
++			}
++			e.lastInFlow()
++		}
++	}
++	for n := 0; n < 63; n++ {
++		q := newQueuedFlows()
++		e := &QueueOutboundElement{packet: ecnFrame(4, 2)[:n]}
++		q.register(e, time.Second)
++		if e.ecnTag != 0 {
++			t.Fatal("length")
++		}
++	}
++	for _, at := range []int{0, 6, 7, 9, 32, 33} {
++		p := ecnFrame(4, 2)
++		p[at] = 1
++		q := newQueuedFlows()
++		e := &QueueOutboundElement{packet: p}
++		q.register(e, 0)
++		if e.ecnTag != 0 {
++			t.Fatal("invalid or unsupported", at)
++		}
++	}
++	for _, id := range []uint16{0, 1, 2, 255, 256, 65534, 65535} {
++		q := newQueuedFlows()
++		p := ecnFrame(4, 2)
++		binary.BigEndian.PutUint16(p[10:], id)
++		before := ecnSum(p)
++		q.signal(1, 0, time.Second)
++		if !q.prepareSignal(&QueueOutboundElement{packet: p}, 1, 0) || ecnSum(p) != before {
++			t.Fatal("checksum adjustment", id)
++		}
++	}
++}
++func TestECNRace(t *testing.T) {
++	q := newQueuedFlows()
++	q.signal(10, 0, time.Second)
++	var w sync.WaitGroup
++	var n atomic.Int32
++	for i := 0; i < 32; i++ {
++		w.Add(1)
++		go func() {
++			defer w.Done()
++			if q.prepareSignal(&QueueOutboundElement{packet: ecnFrame(4, 2)}, 10, 0) {
++				n.Add(1)
++			}
++		}()
++	}
++	w.Wait()
++	if n.Load() != 1 {
++		t.Fatal(n.Load())
++	}
++}
++
++// Test the real congestion control path with eligible and ineligible
++// traffic on different flows. No commands or network privileges required.
++func TestECNOrderedFeedback(t *testing.T) {
++	for _, version := range []byte{4, 6} {
++		for _, bits := range []byte{0, 1, 2, 3} {
++			d := new(Device)
++			d.aqmEnabled = true
++			d.aqmEpoch = time.Now().Add(-2 * time.Second)
++			d.tun.mtu.Store(1400)
++			p := &Peer{device: d, aqmBytes: new(atomic.Int64), aqmFlows: newQueuedFlows()}
++			p.aqmState.target = time.Millisecond
++			p.aqmState.interval = 20 * time.Millisecond
++			c := new(QueueOutboundElementsContainer)
++			for i := 0; i < 24; i++ {
++				c.elems = append(c.elems, &QueueOutboundElement{packet: ecnFrame(version, bits)})
++			}
++			p.trackAQM(c)
++
++			now := c.aqmAt + 30*time.Millisecond
++			p.aqmState.firstAbove = now - time.Millisecond
++			first := c.elems[0]
++			saved := append([]byte{}, first.packet...)
++			dropped := p.dropAQM(c, first, now, 0)
++			if dropped != (bits != 2) {
++				t.Fatalf("unexpected result for IP %d ECN %d: %v", version, bits, dropped)
++			}
++			if !bytes.Equal(saved, first.packet) {
++				t.Fatal("sealed packet changed")
++			}
++			// The next segment must belong to the exact eligible flow.
++			unrelated := &QueueOutboundElement{packet: ecnFrame(version, 2)}
++			offset := 20
++			if version == 6 {
++				offset = 40
++			}
++			unrelated.packet[offset+1] = 99
++			p.aqmFlows.register(unrelated, now)
++			unrelated.lastInFlow()
++			if p.aqmFlows.marked.Load() != 0 {
++				t.Fatal("mark on unrelated flow")
++			}
++			next := &QueueOutboundElement{packet: ecnFrame(version, 2)}
++			p.aqmFlows.register(next, now+time.Millisecond)
++			next.lastInFlow()
++			wantMark := uint64(0)
++			if bits == 2 {
++				wantMark = 1
++			}
++			if p.aqmFlows.marked.Load() != wantMark || d.aqmDrops.Load() != 1-wantMark {
++				t.Fatal("congestion signal not accounted")
++			}
++			for _, e := range c.elems {
++				e.clearPointers()
++				if e.ecnTag != 0 {
++					t.Fatal("stale signal")
++				}
++			}
++			c.releaseAQM()
++			if p.aqmBytes.Load() != 0 {
++				t.Fatal("unreleased bytes")
++			}
++			for i := range p.aqmFlows.tcp {
++				if p.aqmFlows.tcp[i].Load() != 0 {
++					t.Fatal("unreleased queue count")
++				}
++			}
++		}
++	}
++}
++
++func TestECNProtectPendingFeedback(t *testing.T) {
++	for _, v := range []byte{4, 6} {
++		d := new(Device)
++		d.aqmEnabled = true
++		d.aqmEpoch = time.Now().Add(-time.Second)
++		d.tun.mtu.Store(1400)
++		q := newQueuedFlows()
++		p := &Peer{device: d, aqmBytes: new(atomic.Int64), aqmFlows: q}
++		p.aqmState.target = time.Millisecond
++		p.aqmState.interval = 20 * time.Millisecond
++		x := &QueueOutboundElement{packet: ecnFrame(v, 2)}
++		q.register(x, time.Second)
++		x.lastInFlow()
++		if !q.signal(x.ecnTag, time.Second, p.aqmState.period()) {
++			t.Fatal("first pending signal")
++		}
++		c := new(QueueOutboundElementsContainer)
++		for i := 0; i < 20; i++ {
++			c.elems = append(c.elems, &QueueOutboundElement{packet: ecnFrame(v, 2)})
++		}
++		p.trackAQM(c)
++
++		if q.marked.Load() != 1 {
++			t.Fatal("expected exactly one congestion signal")
++		}
++		now := c.aqmAt + 3*time.Millisecond
++		p.aqmState.firstAbove = now - time.Nanosecond
++		if p.dropAQM(c, c.elems[0], now, 0) {
++			t.Fatal("discarded the segment carrying the pending feedback")
++		}
++		if p.dropAQM(c, c.elems[1], now, int64(len(c.elems[0].packet))) {
++			t.Fatal("did not transfer the next signal")
++		}
++		for _, e := range c.elems {
++			e.clearPointers()
++		}
++		c.releaseAQM()
++		if d.aqmDrops.Load() != 0 || p.aqmBytes.Load() != 0 {
++			t.Fatal("cleanup or packet loss")
 +		}
 +	}
 +}

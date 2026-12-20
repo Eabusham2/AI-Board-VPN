@@ -71,6 +71,12 @@ case "$REALITY_CLIENT_CAPABILITY" in
   *) echo 'Choose keep, on, or off for REALITY DoH3/QUIC support.' >&2; exit 2 ;;
 esac
 
+# Existing installations use the values persisted in their environment.
+ROUTER_VPN_WG_BACKEND=${ROUTER_VPN_WG_BACKEND:-auto}
+ROUTER_VPN_AWG_BACKEND=${ROUTER_VPN_AWG_BACKEND:-auto}
+for engine in "$ROUTER_VPN_WG_BACKEND" "$ROUTER_VPN_AWG_BACKEND"; do
+  case "$engine" in auto|kernel|go) ;; *) echo 'Tunnel backend must be auto, kernel or go.' >&2; exit 2 ;; esac
+done
 VERIFIED_DIR=$(mktemp -d)
 trap 'rm -rf -- "$VERIFIED_DIR"' EXIT
 RELEASE_SHA=$(python3 "$ROOT_DIR/server/scripts/verify-production-compose.py" "$COMPOSE" --approved-copy "$VERIFIED_DIR/compose.yaml") || exit $?
@@ -79,6 +85,8 @@ COMPOSE="$VERIFIED_DIR/compose.yaml"
 umask 077
 python3 "$PRIVATE_WRITE" "$ENV_FILE" <<ENV
 WAN_INTERFACE=$WAN_INTERFACE
+ROUTER_VPN_WG_BACKEND=$ROUTER_VPN_WG_BACKEND
+ROUTER_VPN_AWG_BACKEND=$ROUTER_VPN_AWG_BACKEND
 LAN_CIDR=$LAN_CIDR
 LAN_CIDR6=$LAN_CIDR6
 ADGUARD4=$ADGUARD4

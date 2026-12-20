@@ -30,6 +30,10 @@ ADGUARD4=192.168.50.133
 
 `ENDPOINT` may be omitted/blank for auto-detection. Listener variables already have defaults. Keep the existing production environment unless a release explicitly adds a required variable.
 
+### Optional tunnel backend selection
+
+For releases containing the [Linux backend selector](LINUX-TUNNEL-BACKENDS.md), leave `ROUTER_VPN_WG_BACKEND` and `ROUTER_VPN_AWG_BACKEND` at their default `auto` to try the kernel first. A compatible host driver must be available for each protocol. Choose `go` to force userspace or `kernel` to require a driver. Check the service logs after deploying and use `go` for rollback. A change interrupts that service.
+
 ## 3. Deploy
 
 Update the `router-vpn` stack with the verified generated exact-SHA YAML only after the exact release SHA has passed its source/build/image/materialization gates and the deployment change is deliberate.

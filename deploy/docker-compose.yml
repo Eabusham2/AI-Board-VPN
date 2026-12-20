@@ -21,12 +21,15 @@ services:
     network_mode: host
     restart: unless-stopped
     cap_add: [NET_ADMIN, SYS_MODULE]
+    devices:
+      - /dev/net/tun:/dev/net/tun
     volumes:
       - /opt/router-vpn/config/wireguard:/data:ro
       - /lib/modules:/lib/modules:ro
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE}
       WG_CONFIG: /data/wg0.conf
+      ROUTER_VPN_WG_BACKEND: ${ROUTER_VPN_WG_BACKEND:-auto}
       # Userspace WG: disabled=legacy queueing; internet=controlled delay; lan=local low RTT.
       ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
       ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
@@ -47,6 +50,7 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE}
       AWG_CONFIG: /data/awg0.conf
+      ROUTER_VPN_AWG_BACKEND: ${ROUTER_VPN_AWG_BACKEND:-auto}
       # Only for LAN with AmneziaWG. 1 selects 2/40 ms instead of 1/20 ms.
       ROUTER_VPN_AWG_BALANCED_LAN: ${ROUTER_VPN_AWG_BALANCED_LAN:-0}
       ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}

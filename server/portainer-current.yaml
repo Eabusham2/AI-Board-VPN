@@ -141,6 +141,7 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE:-eth0}
       WG_CONFIG: /data/wg0.conf
+      ROUTER_VPN_WG_BACKEND: ${ROUTER_VPN_WG_BACKEND:-auto}
       ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}
       ROUTER_VPN_QUEUE_WORKERS: ${ROUTER_VPN_QUEUE_WORKERS:-1}
 
@@ -160,6 +161,7 @@ services:
     environment:
       WAN_INTERFACE: ${WAN_INTERFACE:-eth0}
       AWG_CONFIG: /data/awg0.conf
+      ROUTER_VPN_AWG_BACKEND: ${ROUTER_VPN_AWG_BACKEND:-auto}
       # Only for LAN with AmneziaWG. 1 selects 2/40 ms instead of 1/20 ms.
       ROUTER_VPN_AWG_BALANCED_LAN: ${ROUTER_VPN_AWG_BALANCED_LAN:-0}
       ROUTER_VPN_QUEUE_PROFILE: ${ROUTER_VPN_QUEUE_PROFILE:-disabled}

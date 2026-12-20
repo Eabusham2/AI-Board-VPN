@@ -41,20 +41,38 @@ esac
 
 CFG=$FULL
 [[ ${HOMEVPN_SOCKS:-false} == true ]] && CFG=$SPLIT
+BASE_UP=0
 RP_PID=''; WATCH_PID=''; SOCKS_PID=''; DNS_PID=''
 cleanup(){
   [[ -n "$DNS_PID" ]] && sudo kill "$DNS_PID" >/dev/null 2>&1 || true
   [[ -n "$SOCKS_PID" ]] && sudo kill "$SOCKS_PID" >/dev/null 2>&1 || true
   [[ -n "$WATCH_PID" ]] && sudo kill "$WATCH_PID" >/dev/null 2>&1 || true
   [[ -n "$RP_PID" ]] && sudo kill "$RP_PID" >/dev/null 2>&1 || true
-  sudo "$QUICK" down "$CFG" >/dev/null 2>&1 || true
+  if (( BASE_UP )); then sudo "$QUICK" down "$CFG" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT INT TERM
 
 if [[ ${HOMEVPN_SOCKS:-false} != true ]]; then
   python3 "$SCRIPT_DIR/runtime-config.py" patch-kernel-dns "$ROOT" "$CFG"
 fi
-sudo "$QUICK" up "$CFG"
+# Keep the original launcher for other platforms and incompatible quick scripts.
+choice=${ROUTER_VPN_WG_BACKEND:-auto}
+if [[ "$QUICK" == awg-quick ]]; then choice=${ROUTER_VPN_AWG_BACKEND:-auto}; fi
+case "$choice" in
+  auto)
+    if [[ $(uname -s) == Linux && -f "$SCRIPT_DIR/linux-quick-up.sh" && -r /proc/sys/net/ipv4/tcp_ecn ]] &&
+       [[ $(cat /proc/sys/net/ipv4/tcp_ecn 2>/dev/null) == 2 ]] &&
+       grep -Fqx '# ~~ function override insertion point ~~' "$(command -v "$QUICK")" 2>/dev/null; then
+      sudo /bin/bash "$SCRIPT_DIR/linux-quick-up.sh" "$QUICK" "$choice" "$CFG" --client
+    else
+      sudo "$QUICK" up "$CFG"
+    fi ;;
+  kernel|go)
+    [[ $(uname -s) == Linux ]] || { echo 'Explicit tunnel backends require Linux.' >&2; exit 2; }
+    sudo /bin/bash "$SCRIPT_DIR/linux-quick-up.sh" "$QUICK" "$choice" "$CFG" --client ;;
+  *) echo 'Tunnel backend must be auto, kernel or go.' >&2; exit 2 ;;
+esac
+BASE_UP=1
 
 if [[ ${HOMEVPN_SOCKS:-false} != true ]]; then
   if command -v router-vpn-dns >/dev/null 2>&1; then DNS_BIN=$(command -v router-vpn-dns)
