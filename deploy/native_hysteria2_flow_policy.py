@@ -19,7 +19,8 @@ OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
 PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
-PREPARED = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
+PREPARED = '6af4c67794222f49169949f7084dc6fef73db1e1341ef1e93c951c4ada3a1721'
+PRIOR_LAB = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
 PRIOR_ISOLATED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
@@ -92,6 +93,51 @@ OWNER.QUIC['patches']['flow_controller_base.go'] = (
 	}
 	fraction := float64(bytesReadInEpoch) / float64(c.receiveWindowSize)
 '''),
+)
+
+
+FIRST_CREDIT = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (FIRST_CREDIT, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('	routerVPNAdaptive bool\n', '''	routerVPNAdaptive bool
+	routerVPNRecent   protocol.ByteCount
+	routerVPNPressure bool
+'''),
+    ('''				goal := max(6*time.Millisecond, 2*base)
+				needed := protocol.ByteCount(float64(bytesReadInEpoch) * float64(goal) / float64(elapsed))
+				needed = min(c.maxReceiveWindowSize, max(64<<10, needed))''',
+     '''				// A window update follows consumption of a quarter of the
+				// credit. Allow for its return trip before the peer stalls.
+				goal := max(8*time.Millisecond, 2*base)
+				needed := protocol.ByteCount(float64(bytesReadInEpoch) * float64(goal) / float64(elapsed))
+				needed = min(c.maxReceiveWindowSize, max(64<<10, needed))
+				// Preserve recent demonstrated capacity through one busy
+				// scheduler tick. Decay on sustained pressure and reset
+				// after idleness. No pacing or waiting is introduced.
+				prior := c.routerVPNRecent
+				c.routerVPNRecent = max(needed, prior-prior/8)
+				delayed := rtt > base+2*time.Millisecond
+				pressure := delayed && c.routerVPNPressure
+				c.routerVPNPressure = delayed
+				if !pressure {
+					needed = max(needed, c.routerVPNRecent)
+				}'''),
+    ('if needed < current*3/4 && rtt > base+time.Millisecond {',
+     'if needed < current*3/4 && (pressure || elapsed > 3*goal) {'),
+    ('''				c.startNewAutoTuningEpoch(now)
+				return
+			}
+		}
+	}
+	fraction :=''',
+     '''				c.startNewAutoTuningEpoch(now)
+				return
+			}
+		}
+		c.routerVPNPressure = false
+		c.routerVPNRecent = 0
+	}
+	fraction :='''),
 )
 
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
@@ -537,6 +583,47 @@ func routerVPNStreamEdge(ctx context.Context, graph option.Options, layer, root,
      'if found || row.Type != physicalType {'),
 )}}
 
+
+# A packet stream is assigned to a single authenticated carrier for its
+# lifetime. Only distinct UoT associations (such as PQ and its base)
+# may run concurrently. The retained desktop policy first validates the
+# SIP003 TLS identity and the V2Ray path, independently of tag names.
+STREAM_PATCH = {'guards': {OUTBOUND: 'bca8ea8e66c8321dbead4de3b292d491f722b54c'}, 'patches': {OUTBOUND: (
+    ('	"github.com/sagernet/sing/service"\n', '	"github.com/sagernet/sing/common/uot"\n	"github.com/sagernet/sing/service"\n'),
+    ('	orderedParent string\n}', '	orderedParent string\n	orderedUOT    bool\n}'),
+    ('	isolateUDP      bool\n', '	isolateUDP      bool\n	uot             bool\n'),
+    ('	var orderedParent string\n', '	var orderedParent string\n	var orderedUOT bool\n'),
+    ('		orderedParent, isolateUDP = edge.parent, edge.isolateUDP', '		orderedParent, isolateUDP, orderedUOT = edge.parent, edge.isolateUDP, edge.uot'),
+    ('		orderedParent: orderedParent,', '		orderedParent: orderedParent,\n		orderedUOT:    orderedUOT,'),
+    ('''	if !found || ss == nil || child == nil || ss.Detour != carrier || ss.Method != "2022-blake3-aes-256-gcm" ||
+		ss.Password == "" || ss.ServerPort == 0 || !ss.ServerOptions.Build().IsIP() ||
+		ss.Plugin != "" || ss.PluginOptions != "" || ss.Multiplex != nil || ss.UDPOverTCP != nil || ss.Network != "" ||''',
+     '''	if !found || ss == nil || child == nil {
+		return ctx
+	}
+	datagram := ss.Server == "127.0.0.1" && ss.Plugin == "v2ray-plugin" && ss.PluginOptions != "" &&
+		ss.UDPOverTCP != nil && ss.UDPOverTCP.Enabled && ss.UDPOverTCP.Version == uot.Version
+	plain := ss.Plugin == "" && ss.PluginOptions == "" && ss.UDPOverTCP == nil
+	if (!datagram && !plain) || ss.Detour != carrier || ss.Method != "2022-blake3-aes-256-gcm" ||
+		ss.Password == "" || ss.ServerPort == 0 || !ss.ServerOptions.Build().IsIP() ||
+		ss.Multiplex != nil || ss.Network != "" ||'''),
+    ('''		// Keep this protected Linux pair's UDP and DNS on the original
+		// connection. Bulk TCP uses the two existing authenticated slots.
+		isolateUDP: runtime.GOOS == "linux" && !start && parent == "proxy" &&''',
+     '''		uot: datagram,
+		// Leave DNS and UDP on the original client of a direct pair.
+		isolateUDP: (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && !start && parent == "proxy" &&'''),
+    ('''	return destination == h.orderedPeer && meta != nil && meta.Outbound == h.orderedParent &&
+		meta.Destination.IsValid() && meta.Destination.Port != 0 &&''',
+     '''	if destination != h.orderedPeer || meta == nil || meta.Outbound != h.orderedParent {
+		return false
+	}
+	if h.orderedUOT {
+		return meta.Destination == uot.RequestDestination(uot.Version)
+	}
+	return meta.Destination.IsValid() && meta.Destination.Port != 0 &&'''),
+)}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -570,6 +657,8 @@ def plan(vendor):
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
     if prepared:
+        raw = OWNER.transform(STREAM_PATCH, OUTBOUND, raw, reverse=True)
+    if hashlib.sha256(raw).hexdigest() == PRIOR_LAB:
         raw = OWNER.transform(LAB_PATCH, OUTBOUND, raw, reverse=True)
     if hashlib.sha256(raw).hexdigest() == PRIOR_ISOLATED:
         raw = OWNER.transform(ISOLATION_PATCH, OUTBOUND, raw, reverse=True)
@@ -596,6 +685,9 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_ISOLATED:
         raise ValueError('Native Hysteria2 UDP isolation changed')
     expected = OWNER.transform(LAB_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PRIOR_LAB:
+        raise ValueError('Native Hysteria2 captured edge baseline changed')
+    expected = OWNER.transform(STREAM_PATCH, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
@@ -617,7 +709,7 @@ def upgrade_pair(vendor, spec):
     before = path.read_bytes()
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED):
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.prepare_existing(spec, vendor/spec['copy'])
@@ -643,6 +735,8 @@ def upgrade_pair(vendor, spec):
 
 def prepare(vendor):
     vendor, path, expected, template, prepared, upgrading = plan(vendor)
+    if prepared or upgrading:
+        OWNER.prepare_existing(OWNER.QUIC, vendor/OWNER.QUIC['copy'])
     if prepared:
         OWNER.prepare_existing(HY2, vendor/HY2['copy'])
     if prepared or upgrading and upgrade_pair(vendor, HY2):

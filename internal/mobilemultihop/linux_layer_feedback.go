@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"router-vpn/internal/common"
 	"router-vpn/internal/nativecomposite"
+	"router-vpn/internal/nativesip003"
 )
 
 // LinuxLayerFeedback describes performance hints on the selected application path.
@@ -19,14 +20,18 @@ type LinuxLayerFeedback struct {
 }
 
 type linuxLayer struct {
-	Tag        string `json:"tag"`
-	Type       string `json:"type"`
-	Mode       string `json:"mode"`
-	Detour     string `json:"detour"`
-	QUIC       bool   `json:"quic"`
-	TCP        string `json:"tcp"`
-	UDP        string `json:"udp"`
-	UDPOverTCP *struct {
+	Tag           string `json:"tag"`
+	Type          string `json:"type"`
+	Mode          string `json:"mode"`
+	Detour        string `json:"detour"`
+	QUIC          bool   `json:"quic"`
+	TCP           string `json:"tcp"`
+	UDP           string `json:"udp"`
+	Method        string `json:"method"`
+	Server        string `json:"server"`
+	Plugin        string `json:"plugin"`
+	PluginOptions string `json:"plugin_opts"`
+	UDPOverTCP    *struct {
 		Enabled bool `json:"enabled"`
 		Version int  `json:"version"`
 	} `json:"udp_over_tcp"`
@@ -168,6 +173,12 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			}
 		case "shadowsocks", "naive":
 			versioned := n.UDPOverTCP != nil && n.UDPOverTCP.Enabled && n.UDPOverTCP.Version == 2
+			// Keep every packet of an association on its original stream.
+			// A separate handshake or independent flow may use the other
+			// protected session on this exact SS2022 + WebSocket edge.
+			connected := packet && versioned && n.Server == "127.0.0.1" &&
+				n.Method == "2022-blake3-aes-256-gcm" && n.Plugin == "v2ray-plugin" &&
+				nativesip003.ValidateTLSOptions(n.PluginOptions) == nil
 			if packet && versioned {
 				hints.PacketStream = hints.PacketExit
 				packet = false
@@ -175,9 +186,7 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			if n.Type == "naive" {
 				packet = n.QUIC
 			}
-			// An ordinary Shadowsocks TCP receiver can own parallel transfers.
-			// A packet stream already has one ordered authenticated association.
-			if n.Type == "shadowsocks" && !packet && !versioned && next != "" && nodes[next].Type == "hysteria2" {
+			if n.Type == "shadowsocks" && !packet && (connected || !versioned) && next != "" && nodes[next].Type == "hysteria2" {
 				hints.StreamParent = n.Tag
 				hints.StreamCarrier = next
 			}
