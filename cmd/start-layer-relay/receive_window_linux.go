@@ -57,10 +57,10 @@ type replyWindow struct {
 	ready    chan *localReplyBlock
 	done     chan struct{}
 	returned chan struct{}
-	onSpill  func()           // single reader, cleared after first pressure event
-	spare    int              // unallocated spill blocks, owned by the single GRO reader
-	failed   *localReplyBlock // only read after done is closed
-	err      error            // only read after done is closed
+	onSpill  func()             // single reader, cleared after first pressure event
+	spare    int                // unallocated spill blocks, owned by the single GRO reader
+	failed   []*localReplyBlock // only read after done is closed
+	err      error              // only read after done is closed
 
 	// Only the last queued, copied block can grow. Detach it before
 	// sealing so neither a send nor a retry ever holds this lock.
@@ -69,6 +69,10 @@ type replyWindow struct {
 }
 
 func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
+	return startReplyWindow(send, interrupt, false)
+}
+
+func startReplyWindow(send func([][]byte) error, interrupt func(), tunnel bool) *replyWindow {
 	const limit = replyBlockCount + replySpillBlocks
 	w := &replyWindow{
 		free: make(chan *localReplyBlock, limit), ready: make(chan *localReplyBlock, limit),
@@ -80,24 +84,60 @@ func newReplyWindow(send func([][]byte) error, interrupt func()) *replyWindow {
 	}
 	go func() {
 		defer close(w.done)
-		for b := range w.ready {
+		const blocksPerWrite = directaes.MaxReadyReplies / directaes.MaxReplyBatch
+		var group [blocksPerWrite]*localReplyBlock
+		var ready [directaes.MaxReadyReplies][]byte
+		for first := range w.ready {
+			// One consumer owns this channel. Drain only what is already
+			// queued at this point. A lone reply never waits for more input.
+			group[0] = first
+			count := 1
+			if tunnel && !first.borrowed {
+				count += min(len(w.ready), len(group)-1)
+				for i := 1; i < count; i++ {
+					group[i] = <-w.ready
+				}
+			}
+			// Detach any partial tail under the same lock as the producer.
+			// A jumbo loan stops the producer until we return it, so it can
+			// only be the last block. Keep its full-size sealing slots.
 			w.mu.Lock()
-			if w.tail == b {
-				w.tail = nil
+			for _, b := range group[:count] {
+				if w.tail == b {
+					w.tail = nil
+				}
 			}
 			w.mu.Unlock()
-			err := send(b.view[:b.n])
-			borrowed := b.borrowed
-			b.reset()
+			last := group[count-1]
+			loan := last.borrowed
+			n := 0
+			for _, b := range group[:count] {
+				if !b.borrowed {
+					n += copy(ready[n:], b.view[:b.n])
+				}
+			}
+			var err error
+			if n != 0 {
+				err = send(ready[:n:n])
+				clear(ready[:n])
+			}
+			if err == nil && loan {
+				err = send(last.view[:last.n:last.n])
+			}
+			for _, b := range group[:count] {
+				b.reset()
+			}
 			if err != nil {
-				// Don't wake a blocked producer with a free slot when
-				// no writer remains. Return this block after the join.
-				w.err, w.failed = err, b
+				// Do not wake the producer with free slots after a writer error.
+				w.err, w.failed = err, group[:count]
 				interrupt()
 				return
 			}
-			w.free <- b
-			if borrowed {
+			for _, b := range group[:count] {
+				w.free <- b
+			}
+			clear(group[:count])
+			if loan {
 				w.returned <- struct{}{}
 			}
 		}
@@ -188,10 +228,10 @@ func (w *replyWindow) finish() error {
 	close(w.ready)
 	<-w.done
 	w.tail = nil
-	if w.failed != nil {
-		w.free <- w.failed
-		w.failed = nil
+	for _, b := range w.failed {
+		w.free <- b
 	}
+	w.failed = nil
 	for b := range w.ready {
 		b.reset()
 		w.free <- b

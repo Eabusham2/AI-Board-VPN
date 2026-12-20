@@ -21,9 +21,9 @@ import (
 // equal-size datagrams and a possibly shorter tail can share a UDP segment.
 func segmentReplies(peer *net.UDPAddr, done <-chan struct{}, send func([]ipv4.Message, int) (int, error)) func(context.Context, [][]byte) (int, error) {
 	plain := replySender(peer, done, send)
-	var slots [directaes.MaxReplyBatch]ipv4.Message
-	var ctrl [directaes.MaxReplyBatch][32]byte
-	var ends [directaes.MaxReplyBatch]int
+	var slots [directaes.MaxReadyReplies / 2]ipv4.Message
+	var ctrl [directaes.MaxReadyReplies / 2][32]byte
+	var ends [directaes.MaxReadyReplies / 2]int
 	disabled := false
 	return func(ctx context.Context, packets [][]byte) (int, error) {
 		if disabled || len(packets) < 2 || len(packets) > len(slots) {

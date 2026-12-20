@@ -305,7 +305,10 @@ func (d *directServer) serveUDP(c net.Conn) {
 	if !ok {
 		return
 	}
-	up, err := net.DialTimeout("udp4", target, 5*time.Second)
+	// The first entry in the validated five-service map is WireGuard.
+	// Never select an upstream from the scheduling hint.
+	wireguard := d.burstPorts[0] != 0 && port == d.burstPorts[0]
+	up, err := dialPacketService(target, wireguard)
 	if err != nil {
 		return
 	}
@@ -326,7 +329,7 @@ func (d *directServer) serveUDP(c net.Conn) {
 				break
 			}
 		}
-		if relayPacketReplies(c, up, burstPort) {
+		if relayServiceReplies(c, up, burstPort, wireguard) {
 			return
 		}
 		reply := make([]byte, directaes.MaxDatagram+1)

@@ -48,7 +48,7 @@ func boundRelayQueues(client, backend net.Conn) {
 
 // Only the per-session, connected loopback upstream is read in batches.
 // False leaves subsequent, unread replies to the original scalar loop.
-func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
+func relayServiceReplies(c, up net.Conn, burstPort uint16, tunnel bool) (terminal bool) {
 	udp, ok := up.(*net.UDPConn)
 	if !ok {
 		return false
@@ -58,7 +58,11 @@ func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
 		return false
 	}
 	buffers := new(directaes.ReplyBuffers)
-	send := buffers.NewReplyWriter(c)
+	writer := buffers.NewReplyWriter
+	if tunnel {
+		writer = buffers.NewTunnelReplyWriter
+	}
+	send := writer(c)
 	if send == nil {
 		return false
 	}
@@ -73,7 +77,7 @@ func relayPacketReplies(c, up net.Conn, burstPort uint16) (terminal bool) {
 	if burstPort != 0 && peer.Port == int(burstPort) {
 		select {
 		case replyWindows <- struct{}{}:
-			w = newReplyWindow(send, func() { _ = udp.Close() })
+			w = startReplyWindow(send, func() { _ = udp.Close() }, tunnel)
 			send = w.enqueue
 			sealed := buffers
 			defer func() {
@@ -167,7 +171,7 @@ func (p *sharedUDP) NewPacketReplyWriter(peer netip.AddrPort, done <-chan struct
 // Return exactly the accepted prefix. Unsupported batching or backpressure
 // leaves only the unsent suffix for the session's existing scalar writer.
 func replySender(peer *net.UDPAddr, done <-chan struct{}, send func([]ipv4.Message, int) (int, error)) func(context.Context, [][]byte) (int, error) {
-	var slots [directaes.MaxReplyBatch]ipv4.Message
+	var slots [directaes.MaxReadyReplies / 2]ipv4.Message
 	disabled := false
 	return func(ctx context.Context, packets [][]byte) (int, error) {
 		if disabled || len(packets) < 2 || len(packets) > len(slots) {
@@ -353,4 +357,18 @@ func localWhiteningReplies(c, ln *net.UDPConn, peer *net.UDPAddr, key [32]byte) 
 			return !unavailable(err) && !errors.Is(err, syscall.EAGAIN)
 		}
 	}
+}
+
+// The only distinction on the wire is the local source of a connected
+// loopback hop. Neither side uses it for authentication. Keep the existing
+// target, port and timeout, including when the local alias is unavailable.
+func dialPacketService(target string, wireguard bool) (net.Conn, error) {
+	if wireguard {
+		d := net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}}
+		c, err := d.Dial("udp4", target)
+		if err == nil || !errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return c, err
+		}
+	}
+	return net.DialTimeout("udp4", target, 5*time.Second)
 }
