@@ -1,0 +1,155 @@
+package routervpnamnezia
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	wg "github.com/sagernet/sing-box/transport/wireguard"
+)
+
+type testQueueDevice struct {
+	wg.Device
+	width int
+}
+
+func (d *testQueueDevice) BatchSize() int    { return d.width }
+func (d *testQueueDevice) MTU() (int, error) { return 1280, nil }
+func (d *testQueueDevice) Close() error      { return nil }
+func queuePacket(id byte) []byte {
+	p := bytes.Repeat([]byte{id}, 128)
+	p[0] = 0x45
+	return p
+}
+func queueFixture(t *testing.T, width int) *nativeTun {
+	t.Helper()
+	d := &testQueueDevice{width: width}
+	q := &nativeTun{Device: d, output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+	if e := q.configuredPadding(0); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = q.Close() })
+	return q
+}
+func awaitFull(t *testing.T, q *nativeTun) {
+	t.Helper()
+	limit := time.Now().Add(time.Second)
+	for len(q.output) < cap(q.output) {
+		if time.Now().After(limit) {
+			t.Fatal("producer never admitted the available prefix")
+		}
+		runtime.Gosched()
+	}
+}
+func TestRouterVPNQueuePrefix(t *testing.T) {
+	for _, w := range []int{1, 4} {
+		q := queueFixture(t, w)
+		for i := 0; i < 127; i++ {
+			q.output <- queuePacket(byte(i))
+		}
+		group := [][]byte{queuePacket(127), queuePacket(128), queuePacket(129), queuePacket(130)}
+		done := make(chan error, 1)
+		go func() { done <- q.inject(group, t.Context().Done()) }()
+		awaitFull(t, q)
+		select {
+		case e := <-done:
+			t.Fatalf("lost suffix of accepted batch at capacity %d, width %d: %v", cap(q.output), w, e)
+		case <-time.After(10 * time.Millisecond):
+		}
+		for i := 0; i < 131; i++ {
+			select {
+			case p := <-q.output:
+				if !bytes.Equal(p, queuePacket(byte(i))) {
+					t.Fatalf("changed or reordered packet at %d", i)
+				}
+				q.releaseOutput(p)
+			case <-time.After(time.Second):
+				t.Fatalf("packet %d was not received", i)
+			}
+		}
+		if e := <-done; e != nil || len(q.output) != 0 {
+			t.Fatalf("remaining queue %d: %v", len(q.output), e)
+		}
+		for i, p := range group {
+			if !bytes.Equal(p, queuePacket(byte(i+127))) {
+				t.Fatal("producer-owned packet was modified")
+			}
+		}
+	}
+}
+func TestRouterVPNQueueValidation(t *testing.T) {
+	q := queueFixture(t, 1)
+	for _, bad := range [][]byte{{0x45}, bytes.Repeat([]byte{0x45}, 1281), bytes.Repeat([]byte{0x60}, 39), bytes.Repeat([]byte{0x30}, 120)} {
+		if err := q.inject([][]byte{queuePacket(0), bad, queuePacket(2)}, t.Context().Done()); err == nil || len(q.output) != 0 {
+			t.Fatal("accepted a partial malformed batch")
+		}
+	}
+}
+func TestRouterVPNQueueCancel(t *testing.T) {
+	for _, closeOwner := range []bool{true, false} {
+		q := queueFixture(t, 1)
+		for i := 0; i < 127; i++ {
+			q.output <- queuePacket(byte(i))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- q.inject([][]byte{queuePacket(127), queuePacket(128)}, ctx.Done()) }()
+		awaitFull(t, q)
+		if closeOwner {
+			if e := q.Close(); e != nil {
+				t.Fatal(e)
+			}
+		}
+		cancel()
+		select {
+		case e := <-done:
+			if !errors.Is(e, net.ErrClosed) {
+				t.Fatal("wrong interruption", e)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("producer never joined")
+		}
+		_ = q.Close()
+		if len(q.output) != 0 {
+			t.Fatal("stale packet retained on shutdown")
+		}
+		if !errors.Is(q.inject([][]byte{queuePacket(1)}, ctx.Done()), net.ErrClosed) {
+			t.Fatal("admission after close")
+		}
+	}
+}
+func TestRouterVPNQueueCloseRace(t *testing.T) {
+	for range 48 {
+		q := queueFixture(t, 1)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range 5 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for j := range 96 {
+					e := q.inject([][]byte{queuePacket(byte(i + j))}, t.Context().Done())
+					if e != nil {
+						if !errors.Is(e, net.ErrClosed) {
+							t.Error(e)
+						}
+						return
+					}
+				}
+			}()
+		}
+		close(start)
+		awaitFull(t, q)
+		_ = q.Close()
+		wg.Wait()
+		if len(q.output) != 0 {
+			t.Fatal("a packet escaped producer join")
+		}
+	}
+}

@@ -283,6 +283,21 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	return len(buffers), nil
 }
 func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
+	// Join any admitted producer before Close releases the buffered output.
+	// Hold the lifecycle lock only for admission, never across a channel send.
+	t.returnMu.Lock()
+	select {
+	case <-t.done:
+		t.returnMu.Unlock()
+		return net.ErrClosed
+	case <-cancelled:
+		t.returnMu.Unlock()
+		return net.ErrClosed
+	default:
+	}
+	t.pumps.Add(1)
+	t.returnMu.Unlock()
+	defer t.pumps.Done()
 	mtu, err := t.MTU()
 	if err != nil {
 		return err
@@ -300,6 +315,20 @@ func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
 		if packet[0]>>4 == 6 && len(packet) < 40 {
 			return errors.New("short native AWG IPv6 packet")
 		}
+	}
+	// Validate the entire input before accepting its first packet. A later
+	// rejection must not ask the dispatcher to resubmit a partial prefix.
+	for _, packet := range packets {
+		if len(packet) == 0 {
+			continue
+		}
+		select {
+		case <-t.done:
+			return net.ErrClosed
+		case <-cancelled:
+			return net.ErrClosed
+		default:
+		}
 		copyPacket := t.copyOutput(packet)
 		select {
 		case <-t.done:
@@ -309,23 +338,9 @@ func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
 			t.releaseOutput(copyPacket)
 			return net.ErrClosed
 		case t.output <- copyPacket:
-		default:
-			if t.Device.BatchSize() == 1 {
-				t.releaseOutput(copyPacket)
-				return errors.New("bounded native AWG packet queue is full")
-			}
-			// Only the fixed stream has an ordered consumer with backpressure.
-			// Keep the existing 128 slots. A full queue must not discard or
-			// replay the prefix of a group that was already accepted.
-			select {
-			case t.output <- copyPacket:
-			case <-cancelled:
-				t.releaseOutput(copyPacket)
-				return net.ErrClosed
-			case <-t.done:
-				t.releaseOutput(copyPacket)
-				return net.ErrClosed
-			}
+			// The encrypted sender is an independent consumer on raw UDP
+			// as well as on a stream. The full queue now waits for one
+			// credit or cancellation instead of rejecting the rest of the batch.
 		}
 	}
 	return nil
@@ -382,6 +397,16 @@ func (t *nativeTun) Close() error {
 		// Never hold the owner lock across upstream teardown or packet pumps.
 		_ = t.Device.Close()
 		t.pumps.Wait()
+		// All senders have left. A concurrent consumer owns any item it
+		// has already removed. Retire only the remaining queued packets.
+		for {
+			select {
+			case b := <-t.output:
+				clear(b)
+			default:
+				return
+			}
+		}
 	})
 	return nil
 }
