@@ -157,7 +157,7 @@ func (s *supervisor) nativeSpec(deviceID string, job enrollment.Job, directory s
 		}
 		spec.env = []string{"XDG_DATA_HOME=" + data, "XDG_CONFIG_HOME=" + data}
 	case "ssserver":
-		spec.executable, spec.args = "/usr/bin/ssserver", []string{"--log-without-time", "-c", config}
+		spec.executable, spec.args = "/usr/bin/ssserver", []string{"--log-without-time", "--tcp-no-delay", "-c", config}
 	case "v2ray-plugin":
 		spec.executable = "/usr/bin/v2ray-plugin"
 		spec.args = []string{"-server", "-localAddr", "127.0.0.1", "-localPort", strconv.Itoa(job.Options.ListenPort), "-remoteAddr", "127.0.0.1", "-remotePort", strconv.Itoa(job.Options.TargetPort), "-tls", "-mux=0", "-host", job.Options.TLSName, "-path", job.Options.Path, "-cert", "cert.pem", "-key", "key.pem"}

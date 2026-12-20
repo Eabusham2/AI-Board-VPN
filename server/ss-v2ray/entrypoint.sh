@@ -31,7 +31,7 @@ while :; do
   sleep 2
 done
 
-ssserver --log-without-time \
+ssserver --log-without-time --tcp-no-delay \
   -s "[::]:${SS_V2RAY_PORT}" \
   -m "$SS_V2RAY_METHOD" \
   -k "$SS_V2RAY_PASSWORD" \
