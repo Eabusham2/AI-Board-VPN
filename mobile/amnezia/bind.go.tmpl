@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/uot"
 )
 
 // A client bind dials only the captured peer through the existing protected
@@ -147,6 +148,26 @@ func (b *peerBind) Send(packets [][]byte, remote awgconn.Endpoint) error {
 	b.mu.Unlock()
 	if c == nil || b.ctx.Err() != nil {
 		return net.ErrClosed
+	}
+	// Only group datagrams that this exact paired transport already
+	// supplied together. The first request and all packet boundaries stay
+	// intact. Never repeat a failed grouped write on another connection.
+	if stream, ok := c.(*uot.Conn); ok && len(packets) > 1 {
+		if factory, ok := any(stream).(N.PacketBatchWriteCreator); ok {
+			if writer, ok := factory.CreatePacketBatchWriter(); ok {
+				frames := make([]*buf.Buffer, len(packets))
+				peers := make([]M.Socksaddr, len(packets))
+				peer := M.SocksaddrFromNetIP(b.target)
+				for i, packet := range packets {
+					if len(packet) > 65535 {
+						return errors.New("oversized AWG datagram")
+					}
+					frames[i] = buf.As(packet)
+					peers[i] = peer
+				}
+				return writer.WritePacketBatch(frames, peers)
+			}
+		}
 	}
 	for _, packet := range packets {
 		if len(packet) > 65535 {

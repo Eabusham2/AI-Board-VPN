@@ -547,12 +547,98 @@ type clientBindGeneration struct {''', 1).replace(
 		eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
 	}''', 1)
 
+
+# Preserve the previous generation-aware bind as an exact upgrade input.
+SINGLE_PACKET_NEW = NEW
+NEW = NEW.replace(
+    '	"github.com/sagernet/sing/common/bufio"',
+    '''	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"''', 1
+).replace(
+    '	"github.com/sagernet/sing/service"',
+    '''	"github.com/sagernet/sing/common/uot"
+	"github.com/sagernet/sing/service"''', 1
+).replace(
+    'type clientBindGeneration struct {',
+    '''// The original connected adapter owns reads, cancellation and close.
+// Only a fixed authenticated UoT connection can provide this batch writer.
+type readyUOTPacket struct {
+	*bufio.UnbindPacketConn
+	writer N.PacketBatchWriter
+}
+
+type clientBindGeneration struct {''', 1
+).replace(
+    '''			candidate = bufio.NewUnbindPacketConn(udpConn)
+		}''',
+    '''			bound := bufio.NewUnbindPacketConn(udpConn)
+			candidate = bound
+			if stream, ok := udpConn.(*uot.Conn); ok {
+				if owner, ok := bound.(*bufio.UnbindPacketConn); ok {
+					if writer, ok := bufio.CreatePacketBatchWriter(stream); ok {
+						candidate = &readyUOTPacket{owner, writer}
+					}
+				}
+			}
+		}''', 1
+).replace(
+    '''	destination := netip.AddrPort(ep.(remoteEndpoint))
+	for _, buf := range bufs {''',
+    '''	destination := netip.AddrPort(ep.(remoteEndpoint))
+	var writer N.PacketBatchWriter
+	var frames []*buf.Buffer
+	var peers []M.Socksaddr
+	if ready, ok := udpConn.PacketConn.(*readyUOTPacket); ok && destination == c.connectAddr && len(bufs) > 1 && len(bufs) <= 128 {
+		writer = ready.writer
+		frames = make([]*buf.Buffer, 0, len(bufs))
+		peers = make([]M.Socksaddr, 0, len(bufs))
+	}
+	for _, packet := range bufs {''', 1
+)
+_send, _rest = NEW.split('	for _, packet := range bufs {', 1)
+_rest = _rest.replace('buf = buf[offset:]', 'packet = packet[offset:]', 1).replace(
+    'len(buf) > 3', 'len(packet) > 3', 1).replace('copy(buf[1:4]', 'copy(packet[1:4]', 1)
+_rest = _rest.replace(
+    '		_, err = udpConn.WriteToUDPAddrPort(buf, destination)',
+    '''		if writer != nil {
+			// The queue owns these bytes until Send returns. No retained
+			// payload, no timer and no second attempt on a partial write.
+			frames = append(frames, buf.As(packet))
+			peers = append(peers, M.SocksaddrFromNetIP(destination))
+			continue
+		}
+		_, err = udpConn.WriteToUDPAddrPort(packet, destination)''', 1
+).replace(
+    '''	}
+	return nil
+}
+
+''',
+    '''	}
+	if writer != nil {
+		if err = g.ctx.Err(); err != nil {
+			return errors.Join(net.ErrClosed, err)
+		}
+		if err = writer.WritePacketBatch(frames, peers); err != nil {
+			udpConn.Close()
+			return err
+		}
+	}
+	return nil
+}
+
+''', 1
+)
+NEW = _send + '	for _, packet := range bufs {' + _rest
+
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
 def patch(source):
     original=source
     if source.count(NEW)==1:
         original=source.replace(NEW,OLD,1)
+    elif source.count(SINGLE_PACKET_NEW)==1:
+        original=source.replace(SINGLE_PACKET_NEW,OLD,1)
     elif source.count(PREVIOUS_NEW)==1:
         original=source.replace(PREVIOUS_NEW,OLD,1)
     elif source.count(LEGACY_NEW)==1:
@@ -562,7 +648,8 @@ def patch(source):
     result=original.replace(OLD,NEW,1)
     legacy=original.replace(LEGACY_OLD,LEGACY_NEW,1)
     previous=original.replace(OLD,PREVIOUS_NEW,1)
-    if source not in (original,legacy,previous,result):raise ValueError("Partial WireGuard bind correction")
+    single=original.replace(OLD,SINGLE_PACKET_NEW,1)
+    if source not in (original,legacy,previous,single,result):raise ValueError("Partial WireGuard bind correction")
     return result
 
 ENDPOINT_SOURCE_SHA = '20edc21a2c31b34075e529621c337a9f0b2a775b'

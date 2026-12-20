@@ -284,7 +284,7 @@ PATCHES.update(CONNECT_FILES)
 
 # Connected UoT uses a single framed write on the pinned buffered fallback.
 # Keep first-request, unconnected, and genuine vector writes on the original path.
-UOT_FILES = {
+PREVIOUS_UOT_FILES = {
     'common/uot/conn.go': ('c04a5d74e07147e4ee1d1f492e948353c3179066', (
         ('''func (c *Conn) Read(p []byte) (n int, err error) {
 	n, _, err = c.ReadFrom(p)''',
@@ -385,6 +385,224 @@ func (c *Conn) writeConnectedFrame(frame []byte) error {
 	if !c.isConnect {'''),
     )),
 }
+
+# Native MAX, ALL and CUSTOM can use the same fixed SS stream. Keep
+# address-bearing packets and the first request on the negotiated path.
+_uot_blob, _uot_edits = PREVIOUS_UOT_FILES['common/uot/conn.go']
+UOT_FILES = {
+    'common/uot/conn.go': (_uot_blob, _uot_edits + (
+        ('\t"net"\n', '\t"net"\n\t"net/netip"\n'),
+        ('// The existing write lock covers one complete frame.',
+         '''// Retain both locks. The lazy UoT request must be complete and the
+// authenticated owner itself must accept an owned buffer. Never unwrap a
+// transport, infer a route from a mode name or expose the cipher.
+type guardedFrameWriter interface {
+	N.ExtendedWriter
+	N.FrontHeadroom
+	N.RearHeadroom
+	WriteAuthenticatedStream(func(net.Conn) error) error
+}
+
+func (c *Conn) fixedWriter() guardedFrameWriter {
+	if !c.bufferedConnect() || c.destination.Fqdn != "" || c.destination.Port == 0 || c.destination.Port == 53 {
+		return nil
+	}
+	ip := c.destination.Addr
+	if !ip.Is4() || (!ip.IsPrivate() && ip != netip.AddrFrom4([4]byte{127, 0, 0, 1})) {
+		return nil
+	}
+	w, _ := c.Conn.(*LazyClientConn).Conn.(guardedFrameWriter)
+	return w
+}
+
+// Reserve cipher space once. WriteBuffer consumes the frame, including
+// on errors. Never reuse the caller's borrowed plaintext for encryption.
+func (c *Conn) writeOwnedFrame(p []byte, owned *buf.Buffer) (bool, error) {
+	n := len(p)
+	if n == 0 || n > 65533 {
+		return false, nil
+	}
+	w := c.fixedWriter()
+	if w == nil {
+		return false, nil
+	}
+	front, rear := w.FrontHeadroom(), w.RearHeadroom()
+	if front < 0 || rear < 0 || front > 65535 || rear > 65535 || front+2+n+rear > 65535 {
+		return false, nil
+	}
+	if owned == nil || owned.Start() < front+2 || owned.FreeLen() < rear {
+		frame := buf.NewSize(front + 2 + n + rear)
+		frame.Resize(front+2, 0)
+		copy(frame.Extend(n), p)
+		if owned != nil {
+			owned.Release()
+		}
+		owned = frame
+	}
+	binary.BigEndian.PutUint16(owned.ExtendHeader(2), uint16(n))
+	return true, w.WriteBuffer(owned)
+}
+
+// The existing write lock covers one complete frame.'''),
+        ('''		common.Must1(buffer.Write(p))
+		return c.Conn.Write(buffer.Bytes())''',
+         '''		common.Must1(buffer.Write(p))
+		if c.isConnect {
+			// Report only the payload length to the caller.
+			// A short frame cannot be retried on the same stream.
+			if err := c.writeConnectedFrame(buffer.Bytes()); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+		return c.Conn.Write(buffer.Bytes())'''),
+        ('''	if c.bufferedConnect() {
+		frame := buf.NewSize(2 + len(p))''',
+         '''	if handled, writeErr := c.writeOwnedFrame(p, nil); handled {
+		if writeErr != nil {
+			return 0, writeErr
+		}
+		return len(p), nil
+	}
+	if c.bufferedConnect() {
+		frame := buf.NewSize(2 + len(p))'''),
+        ('''	if buffer.Start() >= 2 && c.bufferedConnect() {''',
+         '''	if handled, err := c.writeOwnedFrame(buffer.Bytes(), buffer); handled {
+		return err
+	}
+	if buffer.Start() >= 2 && c.bufferedConnect() {'''),
+    )),
+    'common/uot/conn_wait.go': ('7341c882add226f0ccfb011d3c092b16223c5c5d', (
+        ('''	buffer = c.readWaitOptions.NewPacketBuffer()''',
+         '''	// The authenticated length is known. Limit this allocation only,
+	// retaining the configured MTU and downstream prefix/trailer space.
+	options := c.readWaitOptions
+	if length > 0 && options.MTU == 0 && c.fixedWriter() != nil &&
+		options.FrontHeadroom >= 0 && options.RearHeadroom >= 0 && options.ReadOverhead >= 0 &&
+		options.FrontHeadroom <= buf.UDPBufferSize && options.RearHeadroom <= buf.UDPBufferSize &&
+		options.ReadOverhead <= buf.UDPBufferSize &&
+		int(length)+options.FrontHeadroom+options.RearHeadroom+options.ReadOverhead <= buf.UDPBufferSize {
+		options.MTU = int(length)
+	}
+	buffer = options.NewPacketBuffer()'''),
+    )),
+}
+# Also validate a prepared copy containing the scalar-only guard.
+SCALAR_UOT_FILES = UOT_FILES
+_uot_blob, _uot_edits = SCALAR_UOT_FILES['common/uot/conn.go']
+UOT_FILES = dict(SCALAR_UOT_FILES)
+UOT_FILES['common/uot/conn.go'] = (_uot_blob, _uot_edits + (
+    ('''func (c *Conn) fixedWriter() guardedFrameWriter {
+	if !c.bufferedConnect() || c.destination.Fqdn != "" || c.destination.Port == 0 || c.destination.Port == 53 {
+		return nil
+	}
+	ip := c.destination.Addr
+	if !ip.Is4() || (!ip.IsPrivate() && ip != netip.AddrFrom4([4]byte{127, 0, 0, 1})) {
+		return nil
+	}
+	w, _ := c.Conn.(*LazyClientConn).Conn.(guardedFrameWriter)
+	return w
+}''',
+     '''func (c *Conn) fixedOwner() guardedFrameWriter {
+	lazy, ok := c.Conn.(*LazyClientConn)
+	if !ok || !c.isConnect || c.writer != lazy || !lazy.request.IsConnect ||
+		lazy.request.Destination != c.destination || c.destination.Fqdn != "" ||
+		c.destination.Port == 0 || c.destination.Port == 53 {
+		return nil
+	}
+	ip := c.destination.Addr
+	if !ip.Is4() || (!ip.IsPrivate() && ip != netip.AddrFrom4([4]byte{127, 0, 0, 1})) {
+		return nil
+	}
+	if _, ok = lazy.writer.(*bufio.BufferedVectorisedWriter); !ok {
+		return nil
+	}
+	w, _ := lazy.Conn.(guardedFrameWriter)
+	return w
+}
+
+func (c *Conn) fixedWriter() guardedFrameWriter {
+	if w := c.fixedOwner(); w != nil && c.Conn.(*LazyClientConn).requestWritten.Load() {
+		return w
+	}
+	return nil
+}
+
+// CalculateFrontHeadroom already walks the guard for the cipher prefix.
+// Reserve the two additional bytes the tunnel packet writer needs.
+func (c *Conn) FrontHeadroom() int {
+	if c.fixedOwner() != nil {
+		return 2
+	}
+	return 0
+}
+
+type connectedFrames struct {
+	conn *Conn
+}
+
+// Expose batching only on the fixed authenticated path. The caller supplies
+// an already available set. No extra read, timer, queue or socket is added.
+func (c *Conn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	if c.fixedOwner() == nil {
+		return nil, false
+	}
+	return connectedFrames{c}, true
+}
+
+func (b connectedFrames) WritePacketBatch(packets []*buf.Buffer, peers []M.Socksaddr) error {
+	defer buf.ReleaseMulti(packets)
+	if len(packets) == 0 || len(packets) != len(peers) {
+		return io.ErrShortBuffer
+	}
+	for _, packet := range packets {
+		if packet == nil || packet.Len() > 65535 {
+			return io.ErrShortBuffer
+		}
+	}
+	c := b.conn
+	for start := 0; start < len(packets); {
+		end, size := start, 0
+		w := c.fixedWriter()
+		if w != nil {
+			for end < len(packets) && end-start < 8 && peers[end] == c.destination {
+				cost := packets[end].Len() + 2
+				if cost > 16384-34-size {
+					break
+				}
+				size += cost
+				end++
+			}
+		}
+		if end-start < 2 {
+			// The original authenticated request is always a standalone write.
+			if _, err := c.Write(packets[start].Bytes()); err != nil {
+				return err
+			}
+			start++
+			continue
+		}
+		front, rear := w.FrontHeadroom(), w.RearHeadroom()
+		if front < 0 || rear < 0 || front > 4096 || rear > 4096 {
+			return io.ErrShortBuffer
+		}
+		frame := buf.NewSize(front + size + rear)
+		frame.Resize(front, 0)
+		for _, p := range packets[start:end] {
+			binary.BigEndian.PutUint16(frame.Extend(2), uint16(p.Len()))
+			copy(frame.Extend(p.Len()), p.Bytes())
+		}
+		c.writeAccess.Lock()
+		err := w.WriteBuffer(frame)
+		c.writeAccess.Unlock()
+		if err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}'''),
+))
 PATCHES.update(UOT_FILES)
 
 
@@ -436,6 +654,7 @@ def verify_tree(directory, allow_packet_only=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared sing must be an owned directory')
     rows, total, upgrades, pristine_upgrades = [], 0, {}, set()
+    uot_versions = {}
     for path in sorted(directory.rglob('*')):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):
             raise ValueError('Prepared sing contains a linked or special entry')
@@ -448,7 +667,28 @@ def verify_tree(directory, allow_packet_only=False):
         if total > MAX_BYTES or len(rows) >= 5000:
             raise ValueError('Prepared sing exceeds source bounds')
         data = path.read_bytes()
-        if allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES | UOT_FILES) and git_blob(data) == PATCHES[relative][0]:
+        if allow_packet_only and relative in UOT_FILES:
+            if path.stat().st_nlink != 1:
+                raise ValueError('Cannot upgrade an aliased UoT file')
+            if git_blob(data) == UOT_FILES[relative][0]:
+                original, state = data, 'original'
+            else:
+                try:
+                    original = transform(relative, data, reverse=True)
+                    state = 'current'
+                except ValueError:
+                    if relative not in PREVIOUS_UOT_FILES:
+                        raise
+                    try:
+                        original = _transform(relative, data, SCALAR_UOT_FILES, reverse=True)
+                        state = 'scalar'
+                    except ValueError:
+                        original = _transform(relative, data, PREVIOUS_UOT_FILES, reverse=True)
+                        state = 'previous'
+            uot_versions[relative] = state
+            if state != 'current':
+                upgrades[relative] = transform(relative, original)
+        elif allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES) and git_blob(data) == PATCHES[relative][0]:
             # A prior owned copy may predate either complete fix group. Only
             # exact pristine files may be upgraded, and only after every group
             # and the entire module reverse to the original pinned checksum.
@@ -476,7 +716,13 @@ def verify_tree(directory, allow_packet_only=False):
         rows.append((PREFIX + relative, hashlib.sha256(original).hexdigest()))
     if h1(rows) != SUM:
         raise ValueError('Prepared sing differs from its pinned module plus packet synchronization')
-    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES, UOT_FILES):
+    if allow_packet_only:
+        # The first release edited conn.go alone. Reject a half-applied
+        # upgrade before any on-disk write, even if both blobs are known.
+        pair = uot_versions['common/uot/conn.go'], uot_versions['common/uot/conn_wait.go']
+        if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('current', 'current')):
+            raise ValueError('Prepared sing has a partial UoT policy')
+    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES):
         changed = pristine_upgrades.intersection(group)
         if changed and changed != set(group):
             raise ValueError('Prepared sing has a partial UDP capacity, association or authentication policy')
