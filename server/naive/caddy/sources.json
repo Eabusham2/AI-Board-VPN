@@ -27,7 +27,7 @@
     "go_mod_sum": "h1:JoqZJvZjKFmc9I1yYM699wZx4WxTCQE2R8RFNgMQQk8=",
     "zip_sha256": "4b7a6354bb9cd8e09bd465cb1ed62e88a8ae6f2a247a51e6825844685aa9ce63",
     "source_sha256": "fd0ba8ee3c737460748ea8b59dcd4e12d146225687f68e116fe8fd1f6677721a",
-    "patched_sha256": "916034915260f944a15652ed85360035eb085d4024f07f97d11752a740bc1c74"
+    "patched_sha256": "491457ab3499d50ee02e7fe7d93f7e00d0ab69ce1a4d6d24c6ed57acd468fd93"
   },
   "sing_uot": {
     "module": "github.com/sagernet/sing",
@@ -36,6 +36,6 @@
     "sum": "h1:RulJqs59FFyEs2pPprr1++pseyFbg/FEasLPAmq6ap4=",
     "go_mod_sum": "h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo="
   },
-  "patch_sha256": "2a7cff42c5cfe6c368611d183a52d2417ffb82e3c7c05aed9cf3943195e764aa",
+  "patch_sha256": "ae45a3a991fa148828da1560b21e06726e57a8d8c1c5b98a4b34d108611f486e",
   "caddy_patch_sha256": "0159b7ad94ed8ba328c8ddcf8e0bde29c0b7eb052c7d43c681d6e65e28b18961"
 }

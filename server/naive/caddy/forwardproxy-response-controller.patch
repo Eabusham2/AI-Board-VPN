@@ -24,7 +24,20 @@
  
  		hostPort := r.URL.Host
  		if hostPort == "" {
-@@ -472,13 +470,17 @@
+@@ -333,6 +331,12 @@
+ 			fallthrough
+ 		case 3:
+ 			defer r.Body.Close()
++			if packet, ok := targetConn.(*uot.ServerConn); ok {
++				// Cancellation may arrive while a partial UoT frame blocks a
++				// pipe writer. Unblock both halves of just this UDP exchange.
++				stop := context.AfterFunc(r.Context(), func() { _ = packet.Close() })
++				defer stop()
++			}
+ 			return dualStream(targetConn, r.Body, w, r.Header.Get("Padding") != "")
+ 		}
+ 
+@@ -472,13 +476,17 @@
  		return nil, caddyhttp.Error(http.StatusBadRequest, err)
  	}
  
@@ -44,7 +57,7 @@
  	}
  
  	if h.upstream != nil {
-@@ -584,12 +586,7 @@
+@@ -584,12 +592,7 @@
  // Hijacks the connection from ResponseWriter, writes the response and proxies data between targetConn
  // and hijacked connection.
  func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
@@ -58,7 +71,18 @@
  	if err != nil {
  		return caddyhttp.Error(http.StatusInternalServerError,
  			fmt.Errorf("hijack failed: %v", err))
-@@ -661,10 +658,13 @@
+@@ -644,6 +647,10 @@
+ 		bufferPool.Put(buf)
+ 		if cw, ok := w.(closeWriter); ok {
+ 			cw.CloseWrite()
++		} else if packet, ok := w.(*uot.ServerConn); ok {
++			// UDP has no write half-close. A final request EOF would
++			// otherwise leave the downstream Read waiting forever.
++			_ = packet.Close()
+ 		}
+ 		return _err
+ 	}
+@@ -661,10 +668,13 @@
  }
  
  // flushingIoCopy is analogous to buffering io.Copy(), but also attempts to flush on each iteration.
@@ -74,7 +98,7 @@
  	var numPadding int
  	for {
  		var nr int
-@@ -700,9 +700,6 @@
+@@ -700,9 +710,6 @@
  		}
  		if nr > 0 {
  			nw, ew := dst.Write(buf[0:nr])
@@ -84,7 +108,7 @@
  			if nw > 0 {
  				written += int64(nw)
  			}
-@@ -713,6 +710,12 @@
+@@ -713,6 +720,12 @@
  			if nr != nw {
  				err = io.ErrShortWrite
  				break

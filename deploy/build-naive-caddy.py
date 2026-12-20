@@ -97,7 +97,7 @@ def prepare(work, go, env):
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         raise ValueError('Use an empty owned Naive build workspace')
-    for name in ('go.mod', 'go.sum', 'main.go'):
+    for name in ('go.mod', 'go.sum', 'main.go', 'session_test.go'):
         shutil.copyfile(INPUT / name, work / name)
     modules = {name: download(go, lock[name], env, work) for name in ('caddy', 'forwardproxy', 'sing_uot')}
     record = lock['forwardproxy']
