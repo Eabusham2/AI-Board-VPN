@@ -350,6 +350,9 @@ func (s *supervisor) start(deviceID string, job *jobRuntime) error {
 	if err != nil {
 		return err
 	}
+	if job.job.Engine == "rosenpass" && s.watchOutput != nil {
+		s.watchOutput(job.directory)
+	}
 	p, err := startOwned(spec, job.directory, filepath.Join(s.state, "processes"))
 	if err != nil {
 		return err

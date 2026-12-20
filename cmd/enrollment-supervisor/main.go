@@ -47,6 +47,7 @@ type deviceRuntime struct {
 }
 
 type supervisor struct {
+	watchOutput  func(string)
 	family       string
 	input        string
 	state        string
@@ -503,6 +504,15 @@ func run(ctx context.Context, family, input, state string) error {
 	}
 	s := &supervisor{family: family, input: input, state: state, devices: make(map[string]*deviceRuntime)}
 	defer s.shutdown()
+	// A key can be produced between two ordinary desired-state refreshes.
+	// Keep the periodic reconciliation as the fall-back and never accept
+	// an event as permission to act on a particular path or peer.
+	var updated <-chan struct{}
+	if family == "rosenpass" {
+		var stop func()
+		s.watchOutput, updated, stop = watchRosenpassOutputs()
+		defer stop()
+	}
 	var descriptor enrollment.Descriptor
 	for {
 		err := readPrivateJSON(filepath.Join(input, "control.json"), 4096, &descriptor)
@@ -538,13 +548,16 @@ func run(ctx context.Context, family, input, state string) error {
 		case err := <-errors:
 			return err
 		case <-ticker.C:
-			var current enrollment.Descriptor
-			if readPrivateJSON(filepath.Join(input, "control.json"), 4096, &current) != nil || current != descriptor {
-				_ = server.Close()
-				return fmt.Errorf("%s enrollment control descriptor changed; restart required", family)
-			}
-			s.refresh()
+		case <-updated:
 		}
+		// Both paths re-read the same authorized control record. Key
+		// application stays under the existing job and revision lock.
+		var current enrollment.Descriptor
+		if readPrivateJSON(filepath.Join(input, "control.json"), 4096, &current) != nil || current != descriptor {
+			_ = server.Close()
+			return fmt.Errorf("%s enrollment control descriptor changed; restart required", family)
+		}
+		s.refresh()
 	}
 }
 
