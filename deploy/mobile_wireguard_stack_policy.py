@@ -430,11 +430,57 @@ func (r *routerVPNMeasuredReceive) DeliverNetworkPacket(proto tcpip.NetworkProto
 func (w *stackDevice) Flush() error {'''),
 ]
 
+OUTPUT_EDITS = [
+ ('''	dispatcherAccess sync.RWMutex''', '''	outputAccess sync.RWMutex
+	dispatcherAccess sync.RWMutex'''),
+ ('''		close(w.done)
+		// Delivery can acquire''', '''		close(w.done)
+		// A blocked writer can now retire. Wait for its last send
+		// before reclaiming unread packets. New calls observe done.
+		// Keep packet release callbacks outside both link locks.
+		w.outputAccess.Lock()
+		w.outputAccess.Unlock()
+	drainOutput:
+		for {
+			select {
+			case p := <-w.outbound:
+				p.DecRef()
+			default:
+				break drainOutput
+			}
+		}
+		// Delivery can acquire'''),
+ ('''	for _, packetBuffer := range list.AsSlice() {
+		packetBuffer.IncRef()
+		select {
+		case <-ep.done:
+			return 0, &tcpip.ErrClosedForSend{}
+		case ep.outbound <- packetBuffer:
+		}
+	}''', '''	ep.outputAccess.RLock()
+	defer ep.outputAccess.RUnlock()
+	for i, packetBuffer := range list.AsSlice() {
+		select {
+		case <-ep.done:
+			return i, &tcpip.ErrClosedForSend{}
+		default:
+		}
+		packetBuffer.IncRef()
+		select {
+		case <-ep.done:
+			// The pending queue never took ownership of this reference.
+			packetBuffer.DecRef()
+			return i, &tcpip.ErrClosedForSend{}
+		case ep.outbound <- packetBuffer:
+		}
+	}'''),
+]
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
- for old,new in reversed(LAYER_EDITS + SEGMENT_EDITS + GROUP_EDITS):
+ for old,new in reversed(LAYER_EDITS + SEGMENT_EDITS + GROUP_EDITS + OUTPUT_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  original=original.replace(STREAM_CALL,GONET_CALL,1)
  for old,new in reversed(OWNER_EDITS):
@@ -466,7 +512,11 @@ def patch(source):
  for old,new in GROUP_EDITS:
   if result.count(old)!=1:raise ValueError('Unexpected desktop receive boundary')
   result=result.replace(old,new,1)
- if source not in (original,prior,previous_full,fixed,scoped,last,old_result,old_segments,result):raise ValueError('Partial WireGuard stack delivery drain')
+ old_grouped=result
+ for old,new in OUTPUT_EDITS:
+  if result.count(old)!=1:raise ValueError('Changed protected link queue boundary')
+  result=result.replace(old,new,1)
+ if source not in (original,prior,previous_full,fixed,scoped,last,old_result,old_segments,old_grouped,result):raise ValueError('Partial WireGuard stack delivery drain')
  return result
 
 # The application TCP endpoint belongs to the same user-mode WG stack for

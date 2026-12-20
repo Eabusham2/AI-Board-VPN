@@ -384,3 +384,98 @@ func TestRouterVPNJoinedObservation(t *testing.T) {
 		t.Fatal("inherited another caller's observations")
 	}
 }
+
+// Keep the caller's reference until WritePackets returns. Only the
+// reference acquired by the device belongs to the queue.
+func TestRouterVPNJoinedWriterClosesPartialGroup(t *testing.T) {
+	for _, capacity := range []int{0, 1, 4} {
+		w := &stackDevice{done: make(chan struct{}), outbound: make(chan *stack.PacketBuffer, capacity)}
+		var list stack.PacketBufferList
+		released := make(chan struct{}, 6)
+		for i := 0; i < 6; i++ {
+			list.PushBack(stack.NewPacketBuffer(stack.PacketBufferOptions{OnRelease: func() { released <- struct{}{} }}))
+		}
+		result := make(chan int, 1)
+		go func() {
+			written, err := (*wireEndpoint)(w).WritePackets(list)
+			if err == nil {
+				written = -1
+			}
+			result <- written
+		}()
+		until := time.Now().Add(time.Second)
+		for len(w.outbound) != capacity && time.Now().Before(until) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(w.outbound) != capacity {
+			t.Fatal("test writer never reached the bound")
+		}
+		close(w.done)
+		select {
+		case n := <-result:
+			if n != capacity {
+				t.Errorf("accepted %d packets, reported %d", capacity, n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("queue writer stuck after retirement")
+		}
+		list.DecRef()
+		for len(w.outbound) > 0 {
+			(<-w.outbound).DecRef()
+		}
+		if len(released) != 6 {
+			t.Errorf("retirement leaked a link reference, got %d of 6 releases", len(released))
+		}
+	}
+}
+
+func TestRouterVPNJoinedCloseReleasesReadyData(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		w, err := newStackDevice(DeviceOptions{Context: context.Background(), MTU: 1420, Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.readyPackets = ordered
+		var list stack.PacketBufferList
+		count := cap(w.outbound) + 2
+		released := make(chan struct{}, count)
+		for i := 0; i < count; i++ {
+			list.PushBack(stack.NewPacketBuffer(stack.PacketBufferOptions{OnRelease: func() { released <- struct{}{} }}))
+		}
+		result := make(chan int, 1)
+		go func() {
+			n, e := (*wireEndpoint)(w).WritePackets(list)
+			if e == nil {
+				n = -1
+			}
+			result <- n
+		}()
+		until := time.Now().Add(time.Second)
+		for len(w.outbound) < cap(w.outbound) && time.Now().Before(until) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(w.outbound) != cap(w.outbound) {
+			t.Fatal("writer never filled the ready queue")
+		}
+		done := make(chan error, 1)
+		go func() { done <- w.Close() }()
+		select {
+		case e := <-done:
+			if e != nil {
+				t.Fatal(e)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("permanent write blocked device close")
+		}
+		if n := <-result; n != cap(w.outbound) {
+			t.Errorf("prefix length %d want %d", n, cap(w.outbound))
+		}
+		list.DecRef()
+		if len(w.outbound) != 0 || len(released) != count {
+			t.Errorf("owner did not release every queued frame, queued %d, released %d/%d", len(w.outbound), len(released), count)
+		}
+		if e := w.Close(); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
