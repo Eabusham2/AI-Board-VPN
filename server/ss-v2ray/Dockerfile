@@ -44,7 +44,7 @@ RUN mkdir -p /src/v2ray-plugin /out \
  && git -C /src/v2ray-core apply --check --unidiff-zero --whitespace=error-all /patches/frames-reader.patch \
  && git -C /src/v2ray-core apply --unidiff-zero --whitespace=error-all /patches/frames-reader.patch \
  && echo "469f1a3ce35c0f3694aaae6b70701c3f191d2b154433df6785e5d68d70038221  /src/v2ray-core/proxy/freedom/freedom.go" | sha256sum -c - \
- && go mod edit -replace github.com/v2fly/v2ray-core/v5=/src/v2ray-core \
+ && go mod edit -replace github.com/v2fly/v2ray-core/v5=../v2ray-core \
  && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/v2ray-plugin .
 
 FROM ghcr.io/shadowsocks/ssserver-rust:v1.25.0
