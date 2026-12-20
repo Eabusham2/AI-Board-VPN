@@ -625,7 +625,7 @@ func measureSpeedLabDirectionWithClock(ctx context.Context, direction string, mi
 		// Try eight independent Linux downloads once four have qualified.
 		// Keep the round's byte budget constant. Revert to four when the extra
 		// requests fail to improve that direction. Never cap application flows.
-		if monitor != nil && direction == "download" && !retryPressure && streams == 4 && fourRate > 0 && (eightRate == 0 || eightRate > fourRate) {
+		if speedLabWideDownloads && direction == "download" && !retryPressure && streams == 4 && fourRate > 0 && (eightRate == 0 || eightRate > fourRate) {
 			streams = 8
 		}
 		if streams > maxStreamsUsed {

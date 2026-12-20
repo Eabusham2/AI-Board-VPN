@@ -440,6 +440,15 @@ func (a *app) speedLabTemporary(r *http.Request, q speedLabRequest, duration spe
 	return path, measurement, hops, nil
 }
 
+// Diagnostics are scoped to this request. Normal transfers and background
+// ranking never install a TCP observer or sample controller CPU usage.
+func (q speedLabRequest) withSpeedLabDiagnostics(r *http.Request) *http.Request {
+	if !q.StabilityTest {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), speedLabStabilityKey{}, true))
+}
+
 func (a *app) speedLabRun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -450,6 +459,7 @@ func (a *app) speedLabRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
+	r = q.withSpeedLabDiagnostics(r)
 	duration, minDuration, maxDuration, err := normalizeSpeedLabDuration(q.DurationMode, q.MinSeconds, q.MaxSeconds)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

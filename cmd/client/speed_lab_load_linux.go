@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const speedLabWideDownloads = true
+
 // The transfer client is private to one direction. Keep its existing dialer,
 // TLS verification and route owner. Separate HTTP/1.1 connections expose
 // overlapping flows to the tunnel instead of multiplexing them on one socket.
@@ -29,6 +31,9 @@ func speedLabBulkContext(ctx context.Context, client *http.Client) (context.Cont
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
 		transport.Protocols = protocols
+	}
+	if ctx.Value(speedLabStabilityKey{}) != true {
+		return ctx, nil
 	}
 	m := &speedLabLoad{active: make(map[*net.TCPConn]*speedLabTCPFlow), started: time.Now(), cpu: controllerCPUTime()}
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: m.gotConn}), m
@@ -105,6 +110,9 @@ func (f *speedLabTCPFlow) observe(tcp *net.TCPConn) bool {
 }
 
 func (m *speedLabLoad) sample() bool {
+	if m == nil {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for c, flow := range m.active {
@@ -122,6 +130,9 @@ func (m *speedLabLoad) sample() bool {
 }
 
 func (m *speedLabLoad) result() *speedLabLocalStats {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	result := &speedLabLocalStats{Partial: m.unavailable || len(m.flows) == 0}

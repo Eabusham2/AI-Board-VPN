@@ -15,7 +15,10 @@ import (
 	"router-vpn/internal/routechoice"
 )
 
+type speedLabStabilityKey struct{}
+
 type speedLabRequest struct {
+	StabilityTest          bool `json:"stability_test,omitempty"`
 	preparedExternal       *speedLabExternalPreparation
 	preparedMultihop       *speedLabMultihopPreparation
 	Scope                  string            `json:"scope,omitempty"`
