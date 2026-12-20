@@ -1,0 +1,301 @@
+//go:build darwin && !ios
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/transport/wireguard"
+	SJ "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
+	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
+)
+
+func init() {
+	mainCommand.AddCommand(&cobra.Command{
+		Use: "routervpn-speed-lab", Hidden: true, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if os.Geteuid() == 0 || os.Getuid() != os.Geteuid() || globalCtx == nil {
+				return mobilemultihop.ErrTransportMeasurement
+			}
+			const limit = 32 << 20
+			var request mobilemultihop.TransportMeasurement
+			raw, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
+			defer clear(raw)
+			if err != nil || len(raw) > limit || json.Unmarshal(raw, &request) != nil {
+				return mobilemultihop.ErrTransportMeasurement
+			}
+			result := routerVPNTransportRun(request)
+			return json.NewEncoder(os.Stdout).Encode(result)
+		},
+	})
+}
+
+type routerVPNTransportReport struct {
+	mobilemultihop.TransportResult
+	Stability *routerVPNLabStats `json:"physical,omitempty"`
+}
+type routerVPNLabStats struct {
+	TCPSockets          int    `json:"tcp_sockets"`
+	TCPInspected        int    `json:"tcp_inspected"`
+	TCPRetries          uint64 `json:"tcp_retries"`
+	TCPRetryBytes       uint64 `json:"tcp_retry_bytes"`
+	UDPSockets          int    `json:"udp_sockets"`
+	SendBufferErrors    int    `json:"send_buffer_errors"`
+	ReceiveBufferErrors int    `json:"receive_buffer_errors"`
+}
+type routerVPNLabUplink struct {
+	outbound.Adapter
+	enabled atomic.Bool
+	used    atomic.Bool
+	address netip.Addr
+	dest    netip.Addr
+	ports   map[uint16]uint8
+	mu      sync.Mutex
+	stats   *routerVPNLabStats
+}
+
+func (u *routerVPNLabUplink) observe(c net.Conn) net.Conn {
+	if u.stats == nil {
+		return c
+	}
+	u.mu.Lock()
+	if _, ok := c.(*net.TCPConn); ok {
+		u.stats.TCPSockets++
+	} else {
+		u.stats.UDPSockets++
+	}
+	u.mu.Unlock()
+	return &routerVPNLabConn{Conn: c, owner: u}
+}
+
+// Counters exist only on an explicit stability pass. Read each originating
+// TCP socket at its own close, independent of activity on other Mac sockets.
+type routerVPNLabConn struct {
+	net.Conn
+	once  sync.Once
+	owner *routerVPNLabUplink
+}
+
+func (c *routerVPNLabConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if errors.Is(err, unix.ENOBUFS) {
+		c.owner.mu.Lock()
+		c.owner.stats.ReceiveBufferErrors++
+		c.owner.mu.Unlock()
+	}
+	return n, err
+}
+func (c *routerVPNLabConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if errors.Is(err, unix.ENOBUFS) {
+		c.owner.mu.Lock()
+		c.owner.stats.SendBufferErrors++
+		c.owner.mu.Unlock()
+	}
+	return n, err
+}
+func (c *routerVPNLabConn) Close() error {
+	c.once.Do(func() {
+		tcp, ok := c.Conn.(*net.TCPConn)
+		if !ok {
+			return
+		}
+		fd, err := tcp.SyscallConn()
+		if err != nil {
+			return
+		}
+		_ = fd.Control(func(n uintptr) {
+			info, e := unix.GetsockoptTCPConnectionInfo(int(n), unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO)
+			if e != nil {
+				return
+			}
+			c.owner.mu.Lock()
+			defer c.owner.mu.Unlock()
+			c.owner.stats.TCPInspected++
+			c.owner.stats.TCPRetries += info.Txretransmitpackets
+			c.owner.stats.TCPRetryBytes += info.Txretransmitbytes
+		})
+	})
+	return c.Conn.Close()
+}
+
+func (u *routerVPNLabUplink) DialContext(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+	if !u.enabled.Load() || dst.Addr != u.address || dst.Fqdn != "" || dst.Port == 0 ||
+		!(network == "udp" && u.ports[dst.Port]&1 != 0 || network == "tcp" && u.ports[dst.Port]&2 != 0) {
+		return nil, mobilemultihop.ErrTransportMeasurement
+	}
+	conn, err := (&net.Dialer{Timeout: 6 * time.Second}).DialContext(ctx, network, netip.AddrPortFrom(u.dest, dst.Port).String())
+	if err != nil {
+		return nil, err
+	}
+	if !u.enabled.Load() {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	u.used.Store(true)
+	return u.observe(conn), nil
+}
+func (u *routerVPNLabUplink) ListenPacket(ctx context.Context, dst M.Socksaddr) (net.PacketConn, error) {
+	c, err := u.DialContext(ctx, "udp", dst)
+	if err != nil {
+		return nil, err
+	}
+	return &routerVPNLabPacket{Conn: c, peer: net.UDPAddrFromAddrPort(dst.AddrPort())}, nil
+}
+func (u *routerVPNLabUplink) Close() error { u.enabled.Store(false); return nil }
+
+type routerVPNLabPacket struct {
+	net.Conn
+	peer *net.UDPAddr
+}
+
+func (p *routerVPNLabPacket) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := p.Read(b)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, p.peer, nil
+}
+func (p *routerVPNLabPacket) WriteTo(b []byte, to net.Addr) (int, error) {
+	if to == nil || M.SocksaddrFromNet(to).AddrPort() != p.peer.AddrPort() {
+		return 0, mobilemultihop.ErrTransportMeasurement
+	}
+	return p.Write(b)
+}
+
+func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTransportReport) {
+	r.Mode, r.Phase, r.Streams = m.Mode, m.Phase, m.Streams
+	plan, err := m.MeasurementGraph("darwin")
+	if err != nil {
+		r.Fail("profile")
+		return
+	}
+	address := netip.MustParseAddr(m.EnrolledHost)
+	dest := netip.MustParseAddr(m.Host)
+	target := M.SocksaddrFrom(dest, 18086)
+	ctx, cancel := context.WithTimeout(globalCtx, 52*time.Second)
+	defer cancel()
+	u := &routerVPNLabUplink{Adapter: outbound.NewAdapter(mobilemultihop.MeasurementUplink, mobilemultihop.DesktopNodePhysicalTag, []string{"tcp", "udp"}, nil),
+		address: address, dest: dest, ports: map[uint16]uint8{}}
+	if m.Phase == "stability" {
+		u.stats = &routerVPNLabStats{}
+		defer func() {
+			u.mu.Lock()
+			copy := *u.stats
+			u.mu.Unlock()
+			r.Stability = &copy
+			if copy.TCPInspected != copy.TCPSockets && r.OK {
+				r.Fail("socket-sample")
+			}
+		}()
+	}
+	if m.Mode == "direct" {
+		if m.Phase == "check" {
+			r.OK = true
+			return
+		}
+		m.Measure(ctx, func(c context.Context, network string) (net.Conn, error) {
+			conn, e := (&net.Dialer{Timeout: 6 * time.Second}).DialContext(c, network, target.String())
+			if e != nil {
+				return nil, e
+			}
+			return u.observe(conn), nil
+		}, &r.TransportResult)
+		return
+	}
+	for _, d := range plan.Physical {
+		if d.Network == "udp" {
+			u.ports[uint16(d.Port)] |= 1
+		} else {
+			u.ports[uint16(d.Port)] |= 2
+		}
+	}
+	// Use a new registry for this command. A normal desktop connection
+	// cannot select this private, destination-bound LAN connector.
+	registry := include.OutboundRegistry()
+	claimed := false
+	outbound.Register[struct{}](registry, mobilemultihop.MeasurementUplink,
+		func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
+			if claimed || tag != mobilemultihop.DesktopNodePhysicalTag {
+				return nil, mobilemultihop.ErrTransportMeasurement
+			}
+			claimed = true
+			return u, nil
+		})
+	graph := service.ContextWithDefaultRegistry(service.ExtendContext(ctx))
+	graph = service.ContextWith[option.OutboundOptionsRegistry](graph, registry)
+	graph = service.ContextWith[adapter.OutboundRegistry](graph, registry)
+	cfg, err := json.Marshal(plan.Config)
+	if err != nil {
+		r.Fail("configuration")
+		return
+	}
+	defer clear(cfg)
+	parsed, err := SJ.UnmarshalExtendedContext[option.Options](graph, cfg)
+	if err != nil || parsed.Route == nil || parsed.Route.Final != "proxy" || len(parsed.Inbounds) != 0 || len(parsed.Services) != 0 {
+		r.Fail("options")
+		return
+	}
+	if f := plan.Feedback; f.StreamParent != "" && plan.Root != "" {
+		graph = hysteria2.RouterVPNWithMeasuredStreamEdge(graph, parsed, plan.Root, f.StreamParent, f.StreamCarrier)
+	}
+	if plan.Feedback.ReadyOwners[0] != "" {
+		graph = wireguard.RouterVPNWithReadyPackets(graph, plan.Feedback.ReadyOwners[:]...)
+	}
+	parsed.Log = &option.LogOptions{Disabled: true}
+	if m.Phase == "check" {
+		r.OK = true
+		return
+	}
+	instance, err := box.New(box.Options{Context: graph, Options: parsed})
+	if instance != nil {
+		defer func() {
+			if closeErr := instance.Close(); closeErr != nil {
+				r.Fail("shutdown")
+			}
+			r.Uplink = u.used.Load()
+			if !r.Uplink && r.OK {
+				r.Fail("route")
+			}
+		}()
+	}
+	if err != nil || instance == nil || !claimed {
+		r.Fail("constructor")
+		return
+	}
+	u.enabled.Store(true)
+	if instance.RouterVPNStrategyStart() != nil {
+		r.Fail("startup")
+		return
+	}
+	exit, ok := instance.Outbound().Outbound("proxy")
+	if !ok || exit == nil || exit == u {
+		r.Fail("routing")
+		return
+	}
+	m.Measure(ctx, func(c context.Context, network string) (net.Conn, error) {
+		call := adapter.WithContext(c, &adapter.InboundContext{Network: network, Destination: target})
+		return exit.DialContext(call, network, target)
+	}, &r.TransportResult)
+	return
+}

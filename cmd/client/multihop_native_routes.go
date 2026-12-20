@@ -133,6 +133,41 @@ func (a *app) nativeMultihopStatus(w http.ResponseWriter, r *http.Request) {
 		actualEntry, actualExit = graph.EntryID, graph.ExitID
 		actualBase, actualMode = graph.Base, graph.ExitMode
 	}
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	// The map and live telemetry only need the current route. Loading the
+	// full capabilities list repeatedly verifies several large executables.
+	// Keep it on explicit catalog requests and retain the route checks below.
+	payload := make(map[string]any)
+	if r.URL.RawQuery != "view=route" {
+		payload = a.nativeMultihopCatalog(control, profiles, graph, entryID, exitID, actualBase, actualMode)
+	}
+	payload["connected"] = state.Connected && state.Mode == "multihop" && graphOK
+	payload["actual_entry_id"], payload["actual_exit_id"] = actualEntry, actualExit
+	payload["nodes"] = multihopNodeSummaries(profiles)
+	if state.Connected && state.Mode == "multihop" && (!graphOK || graph.ChainNodes != 0 || nativeOrderedRuntimeRetained(a)) {
+		execution, err := nativeOrderedExecutionStatusContext(r.Context(), a, command, graph, mtuStateSnapshotToken(state))
+		if err != nil {
+			http.Error(w, "ordered native route changed or is not ready for measurement", http.StatusConflict)
+			return
+		}
+		identity, capture, count, err := captureOrderedThroughputContext(r.Context(), a)
+		if err == nil && identity.Graph == graph && identity.Command == command && identity.StateToken == mtuStateSnapshotToken(state) {
+			payload["ordered_capture"], payload["ordered_nodes"] = capture, count
+			identity.addOrderedPerformanceSource(payload)
+		} else if !execution {
+			http.Error(w, "ordered native route changed or is not ready for measurement", http.StatusConflict)
+			return
+		}
+		// An already-proved selected route still supplies map/status while its
+		// independent measurement publication is unavailable. POST requires the
+		// complete matching preflight before any bytes can be transferred.
+	}
+	graph.addMapRoute(payload)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (a *app) nativeMultihopCatalog(control common.RouterProfile, profiles []common.RouterProfile, graph activeMultihopGraph, entryID, exitID, actualBase, actualMode string) map[string]any {
 	store, storeErr := loadStandardExitStore()
 	standard := []standardExitSummary{}
 	if storeErr == nil {
@@ -146,9 +181,7 @@ func (a *app) nativeMultihopStatus(w http.ResponseWriter, r *http.Request) {
 			external = append(external, map[string]any{"id": p.ID, "profile_token": publicProfileToken(p), "name": p.Name, "protocol": p.External.Protocol, "endpoint": p.Endpoint, "expected_public_ip": p.External.ExpectedPublicIP, "location": p.Location, "latitude": p.Latitude, "longitude": p.Longitude})
 		}
 	}
-	w.Header().Set("content-type", "application/json")
-	w.Header().Set("cache-control", "no-store")
-	payload := map[string]any{
+	return map[string]any{
 		"platform":                             runtime.GOOS,
 		"platform_supported":                   nativeMultihopPlatformSupported(),
 		"ordered_nodes_supported":              nativeNodeChainPlatformSupported(),
@@ -171,8 +204,6 @@ func (a *app) nativeMultihopStatus(w http.ResponseWriter, r *http.Request) {
 		"configured_entry_id":                  control.MultihopEntryID,
 		"configured_entry_mode":                control.MultihopEntryMode,
 		"configured_exit_id":                   control.MultihopExitID,
-		"actual_entry_id":                      actualEntry,
-		"actual_exit_id":                       actualExit,
 		"enabled":                              control.MultihopEnabled,
 		"comparison":                           comparisonProgress(a),
 		"execution":                            graph.Execution,
@@ -194,32 +225,10 @@ func (a *app) nativeMultihopStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			return ""
 		}(),
-		"connected":          state.Connected && state.Mode == "multihop" && graphOK,
 		"runtime_entry_base": actualBase,
 		"runtime_entry_mode": graph.EntryMode,
 		"runtime_exit_mode":  actualMode,
-		"nodes":              multihopNodeSummaries(profiles),
 	}
-	if state.Connected && state.Mode == "multihop" && (!graphOK || graph.ChainNodes != 0 || nativeOrderedRuntimeRetained(a)) {
-		execution, err := nativeOrderedExecutionStatusContext(r.Context(), a, command, graph, mtuStateSnapshotToken(state))
-		if err != nil {
-			http.Error(w, "ordered native route changed or is not ready for measurement", http.StatusConflict)
-			return
-		}
-		identity, capture, count, err := captureOrderedThroughputContext(r.Context(), a)
-		if err == nil && identity.Graph == graph && identity.Command == command && identity.StateToken == mtuStateSnapshotToken(state) {
-			payload["ordered_capture"], payload["ordered_nodes"] = capture, count
-			identity.addOrderedPerformanceSource(payload)
-		} else if !execution {
-			http.Error(w, "ordered native route changed or is not ready for measurement", http.StatusConflict)
-			return
-		}
-		// An already-proved selected route still supplies map/status while its
-		// independent measurement publication is unavailable. POST requires the
-		// complete matching preflight before any bytes can be transferred.
-	}
-	graph.addMapRoute(payload)
-	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func nativeMultihopPlatformCommand(a *app, sel multihopSelection) (*desktopNodeLaunch, error) {

@@ -530,7 +530,7 @@ extension ProductWindowController {
             defer { DispatchQueue.main.async { delivery.running = false } }
             // The globe observer owns the sole active multihop request and publishes
             // its proved final response to the Connect, hop and globe labels together.
-            let route = (try? self.api.json("/api/multihop/status", timeout: 4)) as? [String: Any]
+            let route = (try? self.api.json("/api/multihop/status?view=route", timeout: 4)) as? [String: Any]
             guard let connected = route?["connected"] as? Bool, !connected else {
                 DispatchQueue.main.async {
                     if delivery.generation == generation && delivery.liveRoute == nil { self.clearLiveHTTPS() }
@@ -545,7 +545,7 @@ extension ProductWindowController {
             if let value, let first = RouterVPNLiveHTTPSReceipt.decode(value,started:started),let request = first.binding["request_id"],
                let checked = (try? self.api.json("/api/connection/live-latency?request_id="+request,timeout:3)) as? [String:Any],
                let next = RouterVPNLiveHTTPSReceipt.decode(checked,started:started),first.matches(next) {receipt=next}
-            let currentRoute = (try? self.api.json("/api/multihop/status", timeout: 4)) as? [String: Any]
+            let currentRoute = (try? self.api.json("/api/multihop/status?view=route", timeout: 4)) as? [String: Any]
             let outsideMultihop = currentRoute?["connected"] as? Bool == false
             let captured = receipt
             DispatchQueue.main.async {

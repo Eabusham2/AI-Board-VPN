@@ -339,7 +339,7 @@ extension ProductWindowController {
         chrome.mutationGeneration = mutation
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let status = try? self.api.json("/api/multihop/status", timeout: 4) as? [String: Any]
+            let status = try? self.api.json("/api/multihop/status?view=route", timeout: 4) as? [String: Any]
             let connected = status?["connected"] as? Bool
             let ids = status?["active_node_ids"] as? [String] ?? []
             let token = status?["active_route_id"] as? String ?? ""
@@ -363,7 +363,7 @@ extension ProductWindowController {
             }
             // Re-observe the graph after a potentially slow probe. A reconnect
             // with identical public node IDs has a new route instance.
-            let current = valid ? (try? self.api.json("/api/multihop/status", timeout: 4) as? [String: Any]) : nil
+            let current = valid ? (try? self.api.json("/api/multihop/status?view=route", timeout: 4) as? [String: Any]) : nil
             let retained = valid && current?["connected"] as? Bool == true &&
                 current?["active_route_id"] as? String == token && current?["active_node_ids"] as? [String] == ids
             let direct = connected == false ? (try? self.api.json("/api/status", timeout: 4) as? [String: Any]) : nil

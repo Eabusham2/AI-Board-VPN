@@ -575,30 +575,9 @@ type profileBundle struct {
 	Profiles         map[string]map[string]string `json:"profiles"`
 }
 
-func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	release, guardErr := a.beginMutationOperation(r)
-	if guardErr != nil {
-		http.Error(w, guardErr.Error(), http.StatusConflict)
-		return
-	}
-	defer release()
-	var b profileBundle
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&b); err != nil {
-		http.Error(w, "invalid router bundle", http.StatusBadRequest)
-		return
-	}
-	a.mu.Lock()
-	busy := a.state.Connected || a.state.Phase == "starting" || a.state.Phase == "checking"
-	a.mu.Unlock()
-	if busy {
-		http.Error(w, "disconnect before importing a router", http.StatusConflict)
-		return
-	}
-
+// The import and opt-in transport test use the same selection, defaults,
+// local consent reset and original WireGuard identity check.
+func (b profileBundle) selectedProfile() (common.RouterProfile, error) {
 	p := common.RouterProfile{ID: newID(), Name: "Home Router"}
 	if len(b.RouterProfiles) > 0 {
 		selected := b.RouterProfiles[0]
@@ -624,26 +603,22 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(b.Endpoint) != "" {
 		endpoint, err := normalizeEndpoint(b.Endpoint)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+			return common.RouterProfile{}, err
 		}
 		p.Endpoint = endpoint
 	} else if strings.TrimSpace(p.Endpoint) != "" {
 		endpoint, err := normalizeEndpoint(p.Endpoint)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+			return common.RouterProfile{}, err
 		}
 		p.Endpoint = endpoint
 	}
 	if top := strings.TrimSpace(b.NodeProofID); top != "" {
 		if !common.ValidNodeProofID(top) {
-			http.Error(w, "invalid router bundle node proof id", http.StatusBadRequest)
-			return
+			return common.RouterProfile{}, errors.New("invalid router bundle node proof id")
 		}
 		if p.NodeProofID != "" && p.NodeProofID != top {
-			http.Error(w, "router bundle node proof ids disagree", http.StatusBadRequest)
-			return
+			return common.RouterProfile{}, errors.New("router bundle node proof ids disagree")
 		}
 		p.NodeProofID = top
 	}
@@ -680,6 +655,59 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 		p.FastestDNSLatencyMs = b.DNSBenchmark.Winner.LatencyMs
 	}
 	applyProfileDefaults(&p)
+	return p, nil
+}
+
+func (stage *stagedBundle) validateNodeProfile(p *common.RouterProfile) error {
+	wgPath := filepath.Join(stage.profileDir, "wg", "wg.conf")
+	wgData, err := os.ReadFile(wgPath)
+	if err != nil {
+		return errors.New("router bundle has no standard WireGuard identity profile")
+	}
+	defer clear(wgData)
+	derivedNodeID, err := nodeProofIDFromWGConfig(wgData)
+	if err != nil {
+		return fmt.Errorf("router bundle identity proof failed: %w", err)
+	}
+	if p.NodeProofID != "" && p.NodeProofID != derivedNodeID {
+		return errors.New("router bundle node proof id does not match its WireGuard server public key")
+	}
+	p.NodeProofID = derivedNodeID
+	if err := common.NormalizeRouterProfile(p); err != nil {
+		return fmt.Errorf("invalid router profile: %w", err)
+	}
+	return nil
+}
+
+func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	release, guardErr := a.beginMutationOperation(r)
+	if guardErr != nil {
+		http.Error(w, guardErr.Error(), http.StatusConflict)
+		return
+	}
+	defer release()
+	var b profileBundle
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&b); err != nil {
+		http.Error(w, "invalid router bundle", http.StatusBadRequest)
+		return
+	}
+	a.mu.Lock()
+	busy := a.state.Connected || a.state.Phase == "starting" || a.state.Phase == "checking"
+	a.mu.Unlock()
+	if busy {
+		http.Error(w, "disconnect before importing a router", http.StatusConflict)
+		return
+	}
+
+	p, err := b.selectedProfile()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	root := filepath.Clean(getenv("HOMEVPN_ROOT", "/opt/router-vpn-client"))
 	stage, err := newStagedBundle(root, p.ID)
@@ -692,24 +720,8 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid router bundle profiles: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	wgPath := filepath.Join(stage.profileDir, "wg", "wg.conf")
-	wgData, err := os.ReadFile(wgPath)
-	if err != nil {
-		http.Error(w, "router bundle has no standard WireGuard identity profile", http.StatusBadRequest)
-		return
-	}
-	derivedNodeID, err := nodeProofIDFromWGConfig(wgData)
-	if err != nil {
-		http.Error(w, "router bundle identity proof failed: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if p.NodeProofID != "" && p.NodeProofID != derivedNodeID {
-		http.Error(w, "router bundle node proof id does not match its WireGuard server public key", http.StatusBadRequest)
-		return
-	}
-	p.NodeProofID = derivedNodeID
-	if err := common.NormalizeRouterProfile(&p); err != nil {
-		http.Error(w, "invalid router profile: "+err.Error(), http.StatusBadRequest)
+	if err := stage.validateNodeProfile(&p); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 

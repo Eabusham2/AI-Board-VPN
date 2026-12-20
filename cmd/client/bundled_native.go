@@ -273,7 +273,16 @@ func nativeLibraryEnvironment(environment []string, directory string) []string {
 	return result
 }
 
+// Set only by platforms shipping the optional transport-only Speed Lab.
+var speedLabTransportUtility func() error
+
 func bundledNativeUtility(args []string) (bool, error) {
+	if len(args) != 0 && args[0] == "--speed-lab-transport" {
+		if len(args) != 1 || speedLabTransportUtility == nil {
+			return true, errors.New("transport-only measurement requires the supported app and a private input pipe")
+		}
+		return true, speedLabTransportUtility()
+	}
 	if len(args) == 0 || args[0] != "--verify-native-runtime" {
 		return false, nil
 	}

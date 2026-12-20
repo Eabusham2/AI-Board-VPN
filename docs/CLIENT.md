@@ -202,3 +202,39 @@ Explicit inbound forwarding from a daily AI-Board-VPN app requires an authentica
 ## Availability / truth rule
 
 Do not hide a broken mode and do not force it green. Generated configuration/runtime checks decide readiness. `Connected` requires the selected path's node, DNS and exit/circuit proofs, not generic Internet reachability. Unsupported platform features remain unfinished requirements with an exact reason until their real dataplane is present and validated. Native compilation, exact-SHA publication, physical acceptance and private deployment require separate evidence; an older release cannot certify later source changes.
+
+### Mac transport-only diagnostics
+
+The packaged Mac controller accepts `--speed-lab-transport` as a one-shot
+diagnostic for an explicitly authorized, private LAN benchmark. Run it as the
+signed-in desktop user. It has no HTTP API. Supply the matching pairing
+bundle and test request through a private stdin pipe. Never put credentials
+or a bundle in a command line, terminal transcript, or shared directory.
+
+The input object contains `bundle`, `allow_test_lan` (true), and `test`.
+The latter specifies `enrolled_host` (the exact paired IPv4 literal),
+`host` (that board's private IPv4 address), `mode`, `phase`, `streams`
+(1, 2, 4 or 8) and `seconds` (2–12). The `check` phase validates the
+compiled graph without sending traffic. The `speed` and `stability` phases
+require the disposable test server's pinned PEM leaf in `ca` and current
+24-character lowercase hex `nonce`. The server must implement the private
+HTTPS and UDP challenge protocol on port 18086. Normal routers do not
+publish this service. Only test a board and peer you control while the
+paired test identity is idle elsewhere.
+
+For `custom`, give the ordered `transports` array beside `test`. For
+`all`, give `base` as `wg` or `awg`. A second Naive H3 session requires
+an explicit local `mac_naive_h3_parallel` choice and may be more visible.
+Use `direct` exclusively as the matching LAN control. Each other mode
+requires its authenticated app outbound. A failed tunnel cannot fall back
+to the direct measurement.
+
+This check does not start a system VPN or protect other applications.
+It requires LAN access enabled and the test profile's kill switch, app
+routing, optional local services and extra start layer off. It preserves
+the original protocol assets and maps only the captured outer sockets
+to the board's LAN address. It reports application download throughput
+and total HTTPS round-trip time under load, excluding device TUN routing.
+Stability runs instead verify complete finite downloads, 64 independent
+UDP challenges and available per-socket counters. Check peer counters
+separately. Absent counters do not establish zero loss.

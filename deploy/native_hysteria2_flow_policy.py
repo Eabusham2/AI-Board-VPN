@@ -19,7 +19,8 @@ OUTBOUND = 'protocol/hysteria2/outbound.go'
 ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
 PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
-PREPARED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
+PREPARED = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
+PRIOR_ISOLATED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
@@ -420,6 +421,29 @@ ISOLATION_PATCH = {'guards': {OUTBOUND: '24f832cd68b11d0ada1f4a3d2da23ce2fba3185
 '''),
 )}}
 
+# Only the one-shot Darwin command registers the measurement uplink.
+# Both paths apply the same admission and session policy to the original
+# protocol nodes. Normal launchers still require the protected physical owner.
+LAB_PATCH = {'guards': {OUTBOUND: '8fb53a2445ede6ef7499e1fc2ddd932f98fda2e0'}, 'patches': {OUTBOUND: (
+    ('''func RouterVPNWithStreamEdge(ctx context.Context, graph option.Options, layer, root, parent, carrier string) context.Context {
+''',
+     '''func RouterVPNWithStreamEdge(ctx context.Context, graph option.Options, layer, root, parent, carrier string) context.Context {
+	return routerVPNStreamEdge(ctx, graph, layer, root, parent, carrier, "routervpn-desktop-node-physical")
+}
+
+func RouterVPNWithMeasuredStreamEdge(ctx context.Context, graph option.Options, root, parent, carrier string) context.Context {
+	if runtime.GOOS != "darwin" {
+		return ctx
+	}
+	return routerVPNStreamEdge(ctx, graph, "off", root, parent, carrier, "routervpn-speed-lab-uplink")
+}
+
+func routerVPNStreamEdge(ctx context.Context, graph option.Options, layer, root, parent, carrier, physicalType string) context.Context {
+'''),
+    ('if found || row.Type != "routervpn-desktop-node-physical" {',
+     'if found || row.Type != physicalType {'),
+)}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -453,6 +477,8 @@ def plan(vendor):
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
     if prepared:
+        raw = OWNER.transform(LAB_PATCH, OUTBOUND, raw, reverse=True)
+    if hashlib.sha256(raw).hexdigest() == PRIOR_ISOLATED:
         raw = OWNER.transform(ISOLATION_PATCH, OUTBOUND, raw, reverse=True)
     if hashlib.sha256(raw).hexdigest() == PRIOR_EDGE:
         raw = OWNER.transform(EDGE_PATCH, OUTBOUND, raw, reverse=True)
@@ -474,6 +500,9 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_EDGE:
         raise ValueError('Native Hysteria2 carrier baseline changed')
     expected = OWNER.transform(ISOLATION_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PRIOR_ISOLATED:
+        raise ValueError('Native Hysteria2 UDP isolation changed')
+    expected = OWNER.transform(LAB_PATCH, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
@@ -495,7 +524,7 @@ def upgrade_pair(vendor, spec):
     before = path.read_bytes()
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE):
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
