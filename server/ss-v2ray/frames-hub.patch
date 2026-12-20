@@ -1,0 +1,15 @@
+--- a/transport/internet/websocket/hub.go
++++ b/transport/internet/websocket/hub.go
+@@ -70 +70,11 @@
+-	conn, err := upgrader.Upgrade(writer, request, responseHeader)
++	// One complete non-multiplexed WebSocket message fits this writer.
++	// Keep each upgrade local so a concurrent request keeps its own options.
++	u := upgrader
++	if request.TLS != nil && !h.earlyDataEnabled {
++		if JoinStreamWrites.Load() {
++			u.WriteBufferSize = frameLimit
++		} else if JoinMuxWrites.Load() {
++			u.WriteBufferSize = muxBufferSize
++		}
++	}
++	conn, err := u.Upgrade(writer, request, responseHeader)

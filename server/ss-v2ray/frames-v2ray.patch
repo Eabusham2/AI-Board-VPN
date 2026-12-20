@@ -1,0 +1,104 @@
+--- a/transport/internet/websocket/connection.go
++++ b/transport/internet/websocket/connection.go
+@@ -6,0 +7,2 @@
++	"sync"
++	"sync/atomic"
+@@ -130,0 +133,88 @@
++// Only the authenticated non-multiplexed MAX stream opts in. Work with
++// the bytes already returned by the upstream reader. Never wait for more.
++var JoinStreamWrites atomic.Bool
++
++// The ordinary server has a different framing budget because it uses mux.
++var JoinMuxWrites atomic.Bool
++
++const muxBufferSize = 8*1024 + 16
++const muxFrameLimit = 16 * 1024
++
++var frameBuffers = sync.Pool{New: func() any { return new([muxFrameLimit]byte) }}
++
++// Leave space for the four-byte server WebSocket header.
++const frameLimit = 16*1024 - 4
++
++func writeReadyBatch(c *connection, mb buf.MultiBuffer) (bool, error) {
++	mux := JoinMuxWrites.Load()
++	if (!mux && !JoinStreamWrites.Load()) || len(mb) < 2 || c.shouldWait || c.conn == nil {
++		return false, nil
++	}
++	size := 0
++	for _, b := range mb {
++		if b == nil || b.IsEmpty() || (mux && int(b.Len()) > muxFrameLimit-size) {
++			return false, nil
++		}
++		size += int(b.Len())
++	}
++	if size <= buf.Size {
++		return false, nil
++	}
++	limit := frameLimit
++	if mux {
++		if size > muxBufferSize {
++			data := frameBuffers.Get().(*[muxFrameLimit]byte)
++			defer func() {
++				clear(data[:size])
++				frameBuffers.Put(data)
++				buf.ReleaseMulti(mb)
++			}()
++			if mb.Copy(data[:size]) != size {
++				return true, io.ErrShortWrite
++			}
++			n, err := c.Write(data[:size])
++			if err == nil && n != size {
++				err = io.ErrShortWrite
++			}
++			return true, err
++		}
++		limit = muxBufferSize
++	}
++	defer buf.ReleaseMulti(mb)
++	var w io.WriteCloser
++	available := 0
++	for _, b := range mb {
++		body := b.Bytes()
++		for len(body) > 0 {
++			if w == nil {
++				var err error
++				w, err = c.conn.NextWriter(websocket.BinaryMessage)
++				if err != nil {
++					return true, err
++				}
++				available = limit
++			}
++			count := min(available, len(body))
++			n, err := w.Write(body[:count])
++			if err != nil {
++				return true, err
++			}
++			if n != count {
++				return true, io.ErrShortWrite
++			}
++			body = body[count:]
++			available -= n
++			if available == 0 {
++				if err = w.Close(); err != nil {
++					return true, err
++				}
++				w = nil
++			}
++		}
++	}
++	if w != nil {
++		return true, w.Close()
++	}
++	return true, nil
++}
++
+@@ -131,0 +222,9 @@
++	if JoinStreamWrites.Load() && len(mb) == 1 && mb[0] != nil && !mb[0].IsEmpty() && mb[0].Len() <= frameLimit && !c.shouldWait && c.conn != nil {
++		defer buf.ReleaseMulti(mb)
++		_, err := c.Write(mb[0].Bytes())
++		return err
++	}
++
++	if used, err := writeReadyBatch(c, mb); used {
++		return err
++	}

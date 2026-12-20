@@ -1,0 +1,52 @@
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -6,0 +7,2 @@
++	"io"
++	"sync/atomic"
+@@ -23,0 +26,43 @@
++// Only the local TCP service behind the non-multiplexed TLS plugin can opt in.
++var MAXLocalReply atomic.Bool
++
++type maxStreamReader struct {
++	source io.Reader
++	size   int32
++}
++
++// The upper bound leaves the four-byte WebSocket header within 16 KiB.
++// One TCP read returns whatever is available; short records never wait for a fill.
++func (r *maxStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	const limit = 16*1024 - 4
++	if r.size == 0 {
++		r.size = buf.Size
++	}
++	b := buf.NewWithSize(r.size)
++	n, err := r.source.Read(b.Extend(r.size))
++	if n <= 0 || int64(n) > int64(r.size) {
++		b.Release()
++		if n != 0 {
++			return nil, io.ErrUnexpectedEOF
++		}
++		if err == nil {
++			return nil, io.ErrNoProgress
++		}
++		return nil, err
++	}
++	b.Resize(0, int32(n))
++	if int32(n) == r.size {
++		r.size = min(limit, 4*r.size)
++	}
++	return buf.MultiBuffer{b}, err
++}
++
++func maxReplyReader(c internet.Connection) buf.Reader {
++	if MAXLocalReply.Load() {
++		if local, ok := c.RemoteAddr().(*net.TCPAddr); ok && local != nil && local.IP.String() == "127.0.0.1" {
++			return &maxStreamReader{source: c}
++		}
++	}
++	return buf.NewReader(c)
++}
++
+@@ -168 +213 @@
+-			reader = buf.NewReader(conn)
++			reader = maxReplyReader(conn)

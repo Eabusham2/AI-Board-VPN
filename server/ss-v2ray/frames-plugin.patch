@@ -1,0 +1,9 @@
+--- a/main.go
++++ b/main.go
+@@ -175,0 +176,6 @@
++		// One server process has one transport. Only MAX's fixed loopback
++		// target may change the TCP reader. Preserve the configured mux mode.
++		localMAX := *server && *tlsEnabled && *mux == 0 && *remoteAddr == "127.0.0.1"
++		websocket.JoinStreamWrites.Store(localMAX)
++		websocket.JoinMuxWrites.Store(*server && *tlsEnabled && *mux != 0)
++		freedom.MAXLocalReply.Store(localMAX)
