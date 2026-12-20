@@ -834,12 +834,92 @@ _rest = _rest.replace(
 )
 NEW = _send + '	for _, packet := range bufs {' + _rest
 
+# The previous complete bind already had the ordered UoT writer. Keep that
+# source as an upgrade input, and leave its send path byte-identical.
+ORDERED_NEW = NEW
+BATCH_OLD = """func (c *ClientBind) BatchSize() int {
+	return 1
+}"""
+BATCH_NEW = """// The protected Linux launcher selects a single direct WG or WG-PQ exit.
+// Reserve receive slots before Open. Only the current authenticated dial
+// can populate more than one slot. The TUN reader keeps its own bound.
+type routerVPNDirectReceiveKey struct{}
+
+func RouterVPNWithDirectReceive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNDirectReceiveKey{}, true)
+}
+
+func (c *ClientBind) BatchSize() int {
+	if c.isConnect && c.ctx != nil && c.ctx.Value(routerVPNDirectReceiveKey{}) == true &&
+		c.connectAddr.Port() != 0 && (c.connectAddr.Addr().IsPrivate() || c.connectAddr.Addr().IsLoopback()) {
+		return 4
+	}
+	return 1
+}"""
+DIRECT_RECEIVE = (
+    ("""	endpoint conn.Endpoint
+}""", """	endpoint  conn.Endpoint
+	readReady func([][]byte, []int) (int, error)
+}"""),
+    ("""				candidate = &directAESWirePacket{bound, remoteEndpoint(addr)}""",
+     """				direct := &directAESWirePacket{UnbindPacketConn: bound, endpoint: remoteEndpoint(addr)}
+				if c.BatchSize() > 1 {
+					if reader, ok := udpConn.(interface {
+						RouterVPNReadyPackets(context.Context, net.Conn, uint16) func([][]byte, []int) (int, error)
+					}); ok {
+						// Bind the inner service port to this exact dial. The outer
+						// endpoint above remains the address reported to WireGuard.
+						direct.readReady = reader.RouterVPNReadyPackets(g.ctx, udpConn, c.connectAddr.Port())
+					}
+				}
+				candidate = direct"""),
+    ("""	direct, fixed := udpConn.PacketConn.(*directAESWirePacket)
+	if fixed {""",
+     """	direct, fixed := udpConn.PacketConn.(*directAESWirePacket)
+	if fixed && direct.readReady != nil {
+		// The first record can block. The owner only drains an immediately
+		// available suffix through the same authenticated receive path.
+		if len(packets) == 0 || len(packets) > 4 || len(sizes) < len(packets) || len(eps) < len(packets) {
+			return 0, errors.New("invalid WireGuard receive capacity")
+		}
+		count, err = direct.readReady(packets, sizes)
+		if g.ctx.Err() != nil {
+			return 0, errors.Join(net.ErrClosed, g.ctx.Err(), err)
+		}
+		if err != nil {
+			udpConn.Close()
+			c.logger.Error(E.Cause(err, "read packet"))
+			return 0, nil
+		}
+		if count < 1 || count > len(packets) {
+			return 0, errors.New("invalid WireGuard receive count")
+		}
+		for i := 0; i < count; i++ {
+			if sizes[i] < 0 || sizes[i] > len(packets[i]) {
+				return 0, errors.New("invalid WireGuard datagram size")
+			}
+			if sizes[i] > 3 {
+				clear(packets[i][1:4])
+			}
+			eps[i] = direct.endpoint
+		}
+		return count, nil
+	}
+	if fixed {"""),
+)
+for _before, _after in DIRECT_RECEIVE:
+    if NEW.count(_before) != 1:
+        raise ValueError("Unexpected WireGuard Direct AES receive source")
+    NEW = NEW.replace(_before, _after, 1)
+
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
 def patch(source):
     original=source
     if source.count(NEW)==1:
-        original=source.replace(NEW,OLD,1)
+        original=source.replace(NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
+    elif source.count(ORDERED_NEW)==1:
+        original=source.replace(ORDERED_NEW,OLD,1)
     elif source.count(SINGLE_PACKET_NEW)==1:
         original=source.replace(SINGLE_PACKET_NEW,OLD,1)
     elif source.count(PREVIOUS_NEW)==1:
@@ -848,11 +928,13 @@ def patch(source):
         original=source.replace(LEGACY_NEW,LEGACY_OLD,1)
     if blobsha(original.encode())!=SOURCE_SHA or original.count(OLD)!=1:
         raise ValueError("Pinned WireGuard bind source differs; refusing a partial or unrelated edit")
-    result=original.replace(OLD,NEW,1)
+    if original.count(BATCH_OLD)!=1:raise ValueError("Missing exact WireGuard receive capacity")
+    result=original.replace(OLD,NEW,1).replace(BATCH_OLD,BATCH_NEW,1)
+    ordered=original.replace(OLD,ORDERED_NEW,1)
     legacy=original.replace(LEGACY_OLD,LEGACY_NEW,1)
     previous=original.replace(OLD,PREVIOUS_NEW,1)
     single=original.replace(OLD,SINGLE_PACKET_NEW,1)
-    if source not in (original,legacy,previous,single,result):raise ValueError("Partial WireGuard bind correction")
+    if source not in (original,legacy,previous,single,ordered,result):raise ValueError("Partial WireGuard bind correction")
     return result
 
 ENDPOINT_SOURCE_SHA = '20edc21a2c31b34075e529621c337a9f0b2a775b'

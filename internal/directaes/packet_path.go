@@ -120,6 +120,13 @@ func WithQueuePressure(ctx context.Context) (context.Context, func() bool) {
 	return context.WithValue(ctx, pressureKey{}, q), q.take
 }
 
+// WithReadyImmediateQueuePressure lets a selected WG bind drain records
+// that have already arrived. Keep the original first-sample feedback.
+func WithReadyImmediateQueuePressure(ctx context.Context) (context.Context, func() bool) {
+	q := &queuePressure{origin: time.Now(), readyPackets: true}
+	return context.WithValue(ctx, pressureKey{}, q), q.take
+}
+
 // WithSustainedQueuePressure filters short queue spikes on protected
 // AWG links. The reader never waits for a sample or delays a packet.
 func WithSustainedQueuePressure(ctx context.Context) (context.Context, func() bool) {
@@ -128,7 +135,7 @@ func WithSustainedQueuePressure(ctx context.Context) (context.Context, func() bo
 }
 
 // WithReadyQueuePressure opts the captured single AWG data path into
-// returning records together. PQ and other transports retain their readers.
+// returning records together with sustained feedback.
 func WithReadyQueuePressure(ctx context.Context) (context.Context, func() bool) {
 	q := &queuePressure{origin: time.Now(), sustained: true, readyPackets: true}
 	return context.WithValue(ctx, pressureKey{}, q), q.take

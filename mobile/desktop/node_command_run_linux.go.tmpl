@@ -419,7 +419,13 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 					case "wg", "wg-pq":
 						graph = directaes.WithPacketExit(graph)
 						var pressure func() bool
-						graph, pressure = directaes.WithQueuePressure(graph)
+						if meta.Mode == "wg-pq" && hints.DirectPacketMode == "wg-pq" && len(parsed.Endpoints) == 1 &&
+							parsed.Endpoints[0].Tag == meta.FinalTag {
+							graph = wireguard.RouterVPNWithDirectReceive(graph)
+							graph, pressure = directaes.WithReadyImmediateQueuePressure(graph)
+						} else {
+							graph, pressure = directaes.WithQueuePressure(graph)
+						}
 						graph = tun.RouterVPNWithReceiverPressure(graph, pressure)
 					}
 				}
