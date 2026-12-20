@@ -36,7 +36,7 @@ class ServerPolicy:
     # Exact upstream and complete corrected bytes. Unchanged TLS access files
     # retain upstream's type checks and immediate, GC-safe pointer conversion.
     HASHES={
-        'proxy/freedom/freedom.go': ('c3b162c361d114612616fe0067ff47e63bf3b0f212ed66f1a2d1b02c608cc48a', 'a4d2023ed0601ad5966bc7a9d7567001edbc3dee789a5a034e81ea3df4328cff'),
+        'proxy/freedom/freedom.go': ('c3b162c361d114612616fe0067ff47e63bf3b0f212ed66f1a2d1b02c608cc48a', '92a1ef41c202a7aacf3285dda853fbc10766a098631c931a6ab9923711ca86da'),
         'common/xudp/xudp.go': ('b34735e9297496e671f957b609b04008f4314b30661a2439d8aae505bcd39a73', 'a3526b3d22bdb024b611cfc5dee469a3bb127347a50487188e9dd96b3fbcc567'),
         'common/mux/reader.go': ('5c9d351301aea7e45d60f0ea1ef3cc39758fabd314c3a7d5d7731bf5bb2d9b57', '2b24dc6e90be56437643fc23f3a0f709a52d7ee5cbae434ad637bb7e05ee523b'),
         'common/buf/reader.go': ('240248dc3b9001477a46ae471eaedde858ca4cd6c7fd10870f30f974211b5a4c', 'b44e53d3eb85529df88dbec6cdc4b47927d59b72de909c5cebf9f9e1b71c1332'),
@@ -79,6 +79,88 @@ class ServerPolicy:
         return text.replace(anchor,anchor+'\tc.closed.Store(true)\n',1)
 
     @staticmethod
+    def local_udp_reply(text):
+        # Reserve space only for replies from a service on this node.
+        anchors=(
+            ('	"sync/atomic"', '	"sync/atomic"\n	"syscall"'),
+            ('		return &PacketReader{', '''		if !isOverridden && h != nil && !h.usesDialerProxy {
+			reserveLocalUDPReplies(c, DialDest)
+		}
+		return &PacketReader{'''),
+            ('type PacketReader struct {', '''// This is only a buffer grant. Preserve the original packet reader,
+// destination checks, per-datagram rules, traffic counters and close.
+func reserveLocalUDPReplies(c *net.PacketConnWrapper, target net.Destination) {
+	if c == nil || target.Network != net.Network_UDP || target.Address == nil ||
+		!target.Address.Family().IsIP() || target.Port < 1024 {
+		return
+	}
+	remote, ok := c.Dest.(*net.UDPAddr)
+	if !ok || remote == nil || remote.Zone != "" || remote.Port != int(target.Port) ||
+		!remote.IP.Equal(target.Address.IP()) {
+		return
+	}
+	udp, ok := c.PacketConn.(*net.UDPConn)
+	if !ok || udp == nil {
+		return
+	}
+	if !remote.IP.IsLoopback() {
+		if !remote.IP.IsPrivate() {
+			return
+		}
+		all, err := net.InterfaceAddrs()
+		if err != nil {
+			return
+		}
+		local := false
+		for _, a := range all {
+			if ifaddr, ok := a.(*net.IPNet); ok && ifaddr.IP.Equal(remote.IP) {
+				local = true
+				break
+			}
+		}
+		if !local {
+			return
+		}
+	}
+
+	// A local sender can run far ahead of the HTTP stream. Only raise
+	// the inherited Linux default, within the existing host ceiling.
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return
+	}
+	probe, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(probe)
+	initial, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil || initial <= 0 || initial >= 256<<10 {
+		return
+	}
+	if syscall.SetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1<<20) != nil {
+		return
+	}
+	maximum, err := syscall.GetsockoptInt(probe, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil || maximum <= initial {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		current, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err == nil && current == initial {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, maximum/2)
+		}
+	})
+}
+
+type PacketReader struct {'''))
+        for before, after in anchors:
+            if text.count(before)!=1:
+                raise ValueError('Changed Xray local UDP reply source')
+            text=text.replace(before,after,1)
+        return text
+
+    @staticmethod
     def prepare(root):
         root=Path(root).resolve()
         ServerPolicy.checkout(root)
@@ -93,6 +175,8 @@ class ServerPolicy:
                 raise ValueError('Server Xray source boundary changed: '+relative)
             if relative in CLIENT_POLICY.DATAGRAMS.PATCHES:
                 text=CLIENT_POLICY.DATAGRAMS.patch_text(relative,text)
+                if relative=='proxy/freedom/freedom.go':
+                    text=ServerPolicy.local_udp_reply(text)
             elif relative=='transport/internet/splithttp/client.go':
                 text=ServerPolicy.http_publication(text)
             elif relative in CLIENT_POLICY.CONNECTIONS.PATCHES:

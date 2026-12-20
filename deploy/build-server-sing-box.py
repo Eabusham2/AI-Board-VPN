@@ -465,6 +465,12 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {'
 		!metadata.FakeIP && len(metadata.DestinationAddresses) == 0 {
 		if uot.IsMAXReply(ctx, conn, metadata.Destination) {
 			drainMAX = m.reserveMAXReplyBurst(this, remotePacketConn)
+		} else if isLocalHY2Reply(&metadata) {
+			// The private first hop can deliver a full burst while the
+			// authenticated QUIC writer is waiting for send credit.
+			// Reserve on this direct reply socket only. Do not change
+			// this connection's counters, deadline, or forwarding path.
+			m.reserveMAXReplyBurst(this, remotePacketConn)
 		} else if isLocalSSReply(conn, &metadata) {
 			// Confirm this exact raw socket before selecting the bounded reader.
 			drainSS = m.reserveMAXReplyBurst(this, remotePacketConn)
@@ -518,6 +524,35 @@ func isLocalSSReply(conn N.PacketConn, metadata *adapter.InboundContext) bool {
 // independent of the original eligibility threshold. Linux reports twice
 // the request and can grant less, so use the same per-namespace probe.
 const localReplyReadRequest = 1 << 20
+
+// Accept only an authenticated Hysteria2 datagram handed to the
+// original direct outbound for a numeric service on this same machine.
+func isLocalHY2Reply(m *adapter.InboundContext) bool {
+	dst := m.Destination
+	if m.Inbound != "hy2-in" || m.InboundType != C.TypeHysteria2 || m.LastInbound != "" ||
+		m.Network != N.NetworkUDP || m.RouteOutbound != "direct" || m.RouteRule != "" ||
+		len(m.OutboundChain) != 1 || m.Protocol == C.ProtocolDNS || m.Domain != "" ||
+		m.UDPConnect || m.RouteOriginalDestination.IsValid() || m.FakeIP || len(m.DestinationAddresses) != 0 ||
+		!dst.IsIP() || dst.Port < 1024 || dst.Addr.Is4In6() || dst.Addr.Zone() != "" {
+		return false
+	}
+	if dst.Addr.IsLoopback() {
+		return true
+	}
+	if !dst.Addr.IsPrivate() {
+		return false
+	}
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range interfaces {
+		if local, ok := a.(*net.IPNet); ok && M.AddrFromIP(local.IP).Unmap() == dst.Addr {
+			return true
+		}
+	}
+	return false
+}
 
 func maxReadRequest(current, limit int) int {
 	if current <= 0 || current >= 256<<10 || limit <= current/2 {
