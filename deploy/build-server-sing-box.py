@@ -95,6 +95,28 @@ MAX_RX = {
 	"github.com/sagernet/sing-shadowsocks"'''),
             ('type Router struct {', '''type maxReplyKey struct{}
 
+// An authenticated carrier can reach its own SS service through the
+// node's private address. Require both ends of that accepted TCP socket
+// and the inner UDP service to be on the same exact address. A LAN peer
+// is never sufficient. This selects a reader only, after authentication.
+func sameNodeReply(stream net.Conn, metadata adapter.InboundContext, dst M.Socksaddr) bool {
+	src := metadata.Source
+	if stream == nil || metadata.Inbound != "ss-in" || metadata.User != "" ||
+		metadata.LastInbound != "" || metadata.InboundType != C.TypeShadowsocks ||
+		!dst.Addr.Is4() || !dst.Addr.IsPrivate() || dst.Port == 0 || dst.Port == 53 || dst.IsDomain() ||
+		src.Addr != dst.Addr || src.Port == 0 || src.IsDomain() {
+		return false
+	}
+	local, ok := stream.LocalAddr().(*net.TCPAddr)
+	if !ok || local == nil || local.Port < 1024 || local.Port > 65535 || local.Zone != "" ||
+		local.AddrPort().Addr().Unmap() != src.Addr {
+		return false
+	}
+	remote, ok := stream.RemoteAddr().(*net.TCPAddr)
+	return ok && remote != nil && remote.Zone == "" && remote.Port == int(src.Port) &&
+		remote.AddrPort().Addr().Unmap() == src.Addr
+}
+
 // Mark only the actual association created from a connected UoT-v2 request
 // on the local plugin's authenticated SS2022 service. The ordinary client
 // implements a method and a vector writer, but does not implement a service.
@@ -106,7 +128,8 @@ func maxRequest(ctx context.Context, stream net.Conn, request uot.Request, metad
 	localTunnel := metadata.Inbound == "ss-in" && metadata.User == "" &&
 		dst.Addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) && dst.Port != 53
 	if request.IsConnect && (dst.Addr.IsPrivate() || localTunnel) && !dst.Addr.Is4In6() && dst.Addr.Zone() == "" &&
-		dst.Port != 0 && !dst.IsDomain() && metadata.InboundType == C.TypeShadowsocks && metadata.Source.Addr.IsLoopback() {
+		dst.Port != 0 && !dst.IsDomain() && metadata.InboundType == C.TypeShadowsocks &&
+		(metadata.Source.Addr.IsLoopback() || sameNodeReply(stream, metadata, dst)) {
 		if server, ok := stream.(interface {
 			shadowsocks.Service
 			N.VectorisedWriter
