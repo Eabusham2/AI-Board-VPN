@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 )
@@ -112,6 +113,26 @@ func (s *desktopSocket) beginIO() error {
 	}
 	s.io.Add(1)
 	return nil
+}
+
+// Closing the broker interrupts a blocked packet read via SetDeadline
+// before waiting for the read to finish. Only that owned shutdown has
+// closed-socket semantics. Keep user deadlines and other errors intact.
+func (s *desktopSocket) packetReadError(err error) error {
+	cause := err
+	if op, ok := err.(*net.OpError); ok && op != nil {
+		cause = op.Err
+	}
+	if cause != os.ErrDeadlineExceeded {
+		return err
+	}
+	s.mu.Lock()
+	stopped := s.closing && s.ctx != nil && s.ctx.Err() != nil
+	s.mu.Unlock()
+	if stopped {
+		return net.ErrClosed
+	}
+	return err
 }
 
 func (s *desktopSocket) close() error { s.stop(); <-s.done; return nil }
@@ -225,7 +246,7 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 		}
 		if err != nil {
 			dirty = len(buffer)
-			return 0, netip.AddrPort{}, err
+			return 0, netip.AddrPort{}, s.packetReadError(err)
 		}
 		if remote.IsValid() && s.allowed(remote) && (!p.connected || remote == s.remote) {
 			if p.pressure != nil && p.countdown == 0 {
