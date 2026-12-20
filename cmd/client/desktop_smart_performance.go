@@ -27,6 +27,9 @@ type desktopSmartPerformance struct {
 	history, measured map[string]smartPerformanceSample
 	pending           []string
 	revisited         map[string]bool
+	// Only fresh, local socket observations can influence this run.
+	// A cached hint or an opaque tunnel dialer cannot certify delivery.
+	tcp map[string]smartTCPObservation
 }
 
 func smartPerformanceProfile(p common.RouterProfile) string {
@@ -228,11 +231,38 @@ func (p *desktopSmartPerformance) observe(mode common.Mode) bool {
 		return false
 	}
 	p.measured[mode.ID], p.history[mode.ID] = s, s
+	if p.tcp == nil {
+		p.tcp = make(map[string]smartTCPObservation)
+	}
+	p.tcp[mode.ID] = smartTCPObservationFor(m)
 	p.pending = append(p.pending, mode.SmartSimplify...)
 	// Only Speed Lab's source-checked observation hook may cache a sample.
 	// This run can still rank a proved current path without transferable hints.
 	sessionTrackerFor(p.a).strategyEvent("smart-performance", mode.ID+" measured speed, idle latency and latency under download/upload load")
 	return true
+}
+
+type smartTCPObservation struct {
+	known, pressure bool
+}
+
+func smartTCPObservationFor(m speedLabMeasurement) smartTCPObservation {
+	down, up := m.Download.Local, m.Upload.Local
+	if down.observedRetries() || up.observedRetries() {
+		return smartTCPObservation{known: true, pressure: true}
+	}
+	covered := func(s *speedLabLocalStats) bool {
+		if s == nil || s.Partial || len(s.Flows) == 0 {
+			return false
+		}
+		for _, f := range s.Flows {
+			if f.Samples < 2 {
+				return false
+			}
+		}
+		return true
+	}
+	return smartTCPObservation{known: covered(down) && covered(up)}
 }
 
 func (p *desktopSmartPerformance) preferred() string {
@@ -244,7 +274,22 @@ func (p *desktopSmartPerformance) preferred() string {
 		samples = append(samples, s)
 	}
 	if order := rankSmartPerformance(samples, time.Now()); len(order) != 0 {
-		return order[0]
+		first := order[0]
+		// Prefer a measured alternative without observed TCP retries only
+		// when it keeps both rates and meets the total latency budget. This
+		// is not a claim about the outer connection or a direct-link ratio.
+		if p.tcp[first].pressure {
+			base := p.measured[first]
+			for _, id := range order[1:] {
+				row, sample := p.tcp[id], p.measured[id]
+				if row.known && !row.pressure && sample.Download >= base.Download &&
+					sample.Upload >= base.Upload && sample.Idle < 10 &&
+					sample.DownloadLoaded < 10 && sample.UploadLoaded < 10 {
+					return id
+				}
+			}
+		}
+		return first
 	}
 	return ""
 }

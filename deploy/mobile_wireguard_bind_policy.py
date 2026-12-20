@@ -7,7 +7,7 @@ _stack_spec=importlib.util.spec_from_file_location('routervpn_wireguard_stack',R
 STACK=importlib.util.module_from_spec(_stack_spec)
 _stack_spec.loader.exec_module(STACK)
 # Reuse the existing exact-module owner. Its ordinary QUIC/HY2 default stays
-# separate; this fixed WG spec changes only original GRO ancillary propagation.
+# separate. Both the inbound metadata and outbound vectors stay hash pinned.
 _module_spec=importlib.util.spec_from_file_location('routervpn_wireguard_module_owner',ROOT/'deploy/prepare-hysteria2-deadlines.py')
 MODULE_OWNER=importlib.util.module_from_spec(_module_spec)
 _module_spec.loader.exec_module(MODULE_OWNER)
@@ -31,6 +31,209 @@ GRO_MODULE={
     ),)},
     'extra': {},
 }
+# Existing prepared copies predate the IPv6 pool and partial-send fixes.
+# The pinned SagerNet writer already uses one iovec per datagram. Keep its
+# reserved-byte and egress-provider paths, and count individual datagrams
+# rather than sendmmsg entries when switching out of segmentation offload.
+GRO_ONLY = GRO_MODULE
+BIND_PATH = 'conn/bind_std.go'
+BIND_EDITS = (
+    ('\t"fmt"\n\t"net"', '\t"fmt"\n\t"io"\n\t"net"'),
+    ('\t\tcopy(ua.IP, as16[:])\n\t\tua.IP = ua.IP[:16]',
+     '\t\tua.IP = ua.IP[:16]\n\t\tcopy(ua.IP, as16[:])'),
+    ('''func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
+	for i := range *msgs {
+		buffers := (*msgs)[i].Buffers
+		for j := range buffers {
+			buffers[j] = nil
+		}''',
+     '''func (s *StdNetBind) putMessages(msgs *[]ipv6.Message, used int) {
+	resetWireGuardBatch((*msgs)[:used])
+	s.msgsPool.Put(msgs)
+}
+
+func resetWireGuardBatch(msgs []ipv6.Message) {
+	for i := range msgs {
+		buffers := msgs[i].Buffers
+		clear(buffers[:cap(buffers)])'''),
+    ('''		(*msgs)[i] = ipv6.Message{Buffers: buffers[:1], OOB: (*msgs)[i].OOB[:0]}
+	}
+	s.msgsPool.Put(msgs)''',
+     '''		msgs[i] = ipv6.Message{Buffers: buffers[:1], OOB: msgs[i].OOB[:0]}
+	}'''),
+    ('defer s.putMessages(msgs)\n\tua :=', 'defer s.putMessages(msgs, len(bufs))\n\tua :='),
+    ('''	msgs := s.getMessages()
+	for i := range bufs {
+		(*msgs)[i].Buffers[0] = bufs[i]
+		(*msgs)[i].OOB = (*msgs)[i].OOB[:cap((*msgs)[i].OOB)]
+	}
+	defer s.putMessages(msgs)
+	var numMsgs int
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		if rxOffload {
+			readAt := len(*msgs) - (IdealBatchSize / udpSegmentMaxDatagrams)
+			numMsgs, err = br.ReadBatch((*msgs)[readAt:], 0)
+			if err != nil {
+				return 0, err
+			}
+			numMsgs, err = splitCoalescedMessages(*msgs, readAt, getGSOSize)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			numMsgs, err = br.ReadBatch(*msgs, 0)
+			if err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		msg := &(*msgs)[0]
+		msg.N, msg.NN, _, msg.Addr, err = conn.ReadMsgUDP(msg.Buffers[0], msg.OOB)
+		if err != nil {
+			return 0, err
+		}
+		numMsgs = 1
+	}
+''',
+     '''	limit := min(IdealBatchSize, len(bufs), len(sizes), len(eps))
+	if limit == 0 {
+		return 0, io.ErrShortBuffer
+	}
+	msgs := s.getMessages()
+	batch := (*msgs)[:limit]
+	readAt := 0
+	multi := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	if multi && rxOffload {
+		readAt = limit - max(1, limit/udpSegmentMaxDatagrams)
+	}
+	for i := readAt; i < limit; i++ {
+		batch[i].Buffers[0] = bufs[i]
+		batch[i].OOB = batch[i].OOB[:cap(batch[i].OOB)]
+	}
+	var numMsgs int
+	defer func() {
+		// Expanded output may overlap the tail submitted to the kernel.
+		resetWireGuardBatch(batch[:min(numMsgs, readAt)])
+		resetWireGuardBatch(batch[readAt:])
+		s.msgsPool.Put(msgs)
+	}()
+	if multi {
+		count, readErr := br.ReadBatch(batch[readAt:], 0)
+		if readErr != nil {
+			return 0, readErr
+		}
+		if count < 0 || count > limit-readAt {
+			return 0, io.ErrUnexpectedEOF
+		}
+		if rxOffload {
+			numMsgs, err = splitCoalescedMessages(batch[:readAt+count], readAt, getGSOSize, bufs)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			numMsgs = count
+		}
+	} else {
+		msg := &batch[0]
+		msg.N, msg.NN, _, msg.Addr, err = conn.ReadMsgUDP(msg.Buffers[0], msg.OOB)
+		if err != nil {
+			return 0, err
+		}
+		numMsgs = 1
+	}
+'''),
+    ('firstMsgAt int, getGSO getGSOFunc)', 'firstMsgAt int, getGSO getGSOFunc, bufs [][]byte)'),
+    ('''		if msg.N == 0 {
+			return n, err
+		}''',
+     '''		if msg.N == 0 {
+			continue
+		}
+		if msg.N < 0 || msg.N > len(msg.Buffers[0]) || msg.NN < 0 || msg.NN > len(msg.OOB) {
+			return n, io.ErrShortBuffer
+		}'''),
+    ('end = gsoSize', 'end = min(gsoSize, msg.N)'),
+    ('''			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])''',
+     '''			if len(bufs[n]) < end-start {
+				return n, io.ErrShortBuffer
+			}
+			msgs[n].Buffers[0] = bufs[n]
+			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])'''),
+    ('''		err = s.send(conn, br, (*msgs)[:n])
+		if err != nil && offload && errShouldDisableUDPGSO(err) {''',
+     '''		accepted, sendErr := s.send(conn, br, (*msgs)[:n])
+		err = sendErr
+		if err != nil && (errShouldDisableUDPGSO(err) || errors.Is(err, syscall.EINVAL)) {
+			bufs = bufs[accepted:]'''),
+    ('\t\t\t(*msgs)[i].Buffers[0] = bufs[i][offset:]',
+     '''			(*msgs)[i].Buffers = (*msgs)[i].Buffers[:1]
+			(*msgs)[i].OOB = (*msgs)[i].OOB[:0]
+			(*msgs)[i].Buffers[0] = bufs[i][offset:]'''),
+    ('err = s.send(conn, br, (*msgs)[:len(bufs)])',
+     '_, err = s.send(conn, br, (*msgs)[:len(bufs)])'),
+    ('''func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) error {
+	var (
+		n     int
+		err   error
+		start int
+	)
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		for {
+			n, err = pc.WriteBatch(msgs[start:], 0)
+			if err != nil || n == len(msgs[start:]) {
+				break
+			}
+			start += n
+		}
+	} else {
+		if supportsMsgX {
+			return s.sendMsgX(conn, msgs)
+		}
+		for _, msg := range msgs {
+			_, _, err = conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr))
+			if err != nil {
+				break
+			}
+		}
+	}
+	return err
+}''',
+     '''func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) (int, error) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		if supportsMsgX {
+			return 0, s.sendMsgX(conn, msgs)
+		}
+		for i, msg := range msgs {
+			if _, _, err := conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr)); err != nil {
+				return i, err
+			}
+		}
+		return len(msgs), nil
+	}
+	accepted := 0
+	for len(msgs) > 0 {
+		n, err := pc.WriteBatch(msgs, 0)
+		if n > len(msgs) {
+			return accepted, io.ErrShortWrite
+		}
+		if n > 0 {
+			for _, msg := range msgs[:n] {
+				accepted += len(msg.Buffers)
+			}
+			msgs = msgs[n:]
+		}
+		if err != nil {
+			return accepted, err
+		}
+		if n <= 0 {
+			return accepted, io.ErrNoProgress
+		}
+	}
+	return accepted, nil
+}'''),
+)
+GRO_MODULE = dict(GRO_ONLY, upgrade_from=(GRO_ONLY, BIND_PATH), patches={BIND_PATH: GRO_ONLY['patches'][BIND_PATH] + BIND_EDITS})
+
 SOURCE_SHA='b423558e90f6aa2f1d14258ad9ea311c455cd038'
 LEGACY_OLD='''func (c *ClientBind) connect() (*wireConn, error) {
 	serverConn := c.conn
@@ -675,6 +878,8 @@ def patch_endpoint(source):
     return result
 
 def prepare(vendor):
+    # The module owner verifies the vendor identity and the complete old
+    # dependency before replacing the sole changed file in its private copy.
     MODULE_OWNER.prepare(vendor, modules=(GRO_MODULE,))
     STACK.prepare(vendor)
     file=Path(vendor)/"transport/wireguard/client_bind.go"

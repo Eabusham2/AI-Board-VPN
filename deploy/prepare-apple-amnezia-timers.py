@@ -80,7 +80,7 @@ def layout(kit):
     kit, source, originals = checkout(kit)
     digest = hashlib.sha256(b'RouterVPN Apple AWG timer dependency v1\0' + PIN.encode() + b'\0')
     inputs = [('go.mod', originals['go.mod']), ('go.sum', originals['go.sum'])]
-    for path in (Path(__file__).resolve(), ROOT / 'deploy/prepare-amnezia-timers.py', TIMERS.TEMPLATE):
+    for path in (Path(__file__).resolve(), *TIMERS.inputs()):
         inputs.append((path.relative_to(ROOT).as_posix(), regular(path, 1024 * 1024)))
     for name, data in inputs:
         digest.update(name.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)

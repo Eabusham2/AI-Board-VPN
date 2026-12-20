@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import base64
 import hashlib
 import json
+import re
 import stat
 import subprocess
 import tempfile
@@ -67,17 +68,144 @@ def window_edit(peer):
             b'\t\t\t' + peer + b'.observeUDPWindow(udpWindow)')
 
 
+# The Linux return adapter opts in per attached owner. Other devices
+# keep exactly one original container per write.
+RECEIVE_BEGIN = b'''	bufs := make([][]byte, 0, maxBatchSize)
+
+	for elemsContainer := range peer.queue.inbound.c {
+		if elemsContainer == nil {
+			return
+		}
+		elemsContainer.Lock()
+'''
+RECEIVE_GROUP = b'''	// Only an explicitly capable native TUN can accept a wider write.
+	sink, _ := device.tun.device.(interface{ RouterVPNReadyReturnLimit() int })
+	bufs := make([][]byte, 0, maxBatchSize)
+	var slots [8]*QueueInboundElementsContainer
+	var carry *QueueInboundElementsContainer
+	for {
+		first := carry
+		carry = nil
+		if first == nil {
+			first = <-peer.queue.inbound.c
+		}
+		if first == nil {
+			return
+		}
+		first.Lock()
+		limit := 1
+		if sink != nil {
+			limit = min(len(slots), sink.RouterVPNReadyReturnLimit())
+		}
+		n, pending, end := routerVPNReadyReceive(first, peer.queue.inbound.c, limit, &slots)
+		carry = pending
+		for _, elemsContainer := range slots[:n] {
+			bufs = peer.routerVPNAppendInbound(bufs, elemsContainer)
+		}
+		if len(bufs) > 0 {
+			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
+			if err != nil && !device.isClosed() {
+				device.log.Errorf("Failed to write packets to TUN device: %v", err)
+			}
+		}
+		clear(bufs)
+		bufs = bufs[:0]
+		for j, elemsContainer := range slots[:n] {
+			for _, elem := range elemsContainer.elems {
+				device.PutMessageBuffer(elem.buffer)
+				device.PutInboundElement(elem)
+			}
+			device.PutInboundElementsContainer(elemsContainer)
+			slots[j] = nil
+		}
+		if end {
+			return
+		}
+	}
+}
+
+// Take only containers whose decryption has already finished. A busy or
+// non-fitting head is held for the next cycle, never skipped or reordered.
+// The caller owns first, including its completion lock.
+func routerVPNReadyReceive(first *QueueInboundElementsContainer, q <-chan *QueueInboundElementsContainer, limit int, slots *[8]*QueueInboundElementsContainer) (count int, carry *QueueInboundElementsContainer, end bool) {
+	slots[0] = first
+	count = 1
+	left := limit - len(first.elems)
+	for count < len(slots) && left > 0 {
+		select {
+		case next := <-q:
+			if next == nil {
+				return count, nil, true
+			}
+			if !next.TryLock() {
+				return count, next, false
+			}
+			if len(next.elems) > left {
+				next.Unlock()
+				return count, next, false
+			}
+			slots[count] = next
+			count++
+			left -= len(next.elems)
+		default:
+			return count, nil, false
+		}
+	}
+	return count, nil, false
+}
+
+// Authentication, replay accounting and timers remain per original container.
+func (peer *Peer) routerVPNAppendInbound(bufs [][]byte, elemsContainer *QueueInboundElementsContainer) [][]byte {
+	device := peer.device
+'''
+RECEIVE_END = b'''		if len(bufs) > 0 {
+			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
+			if err != nil && !device.isClosed() {
+				device.log.Errorf("Failed to write packets to TUN device: %v", err)
+			}
+		}
+		for _, elem := range elemsContainer.elems {
+			device.PutMessageBuffer(elem.buffer)
+			device.PutInboundElement(elem)
+		}
+		bufs = bufs[:0]
+		device.PutInboundElementsContainer(elemsContainer)
+	}'''
+
+
+SAME_PATH = b'''// On a wildcard socket each datagram may have a new wrapper. Keep the
+// learned window only on the same remote, local address and interface.
+func sameUDPPath(previous, current conn.Endpoint) bool {
+	a, aOK := previous.(*conn.StdNetEndpoint)
+	b, bOK := current.(*conn.StdNetEndpoint)
+	if aOK && bOK && a != nil && b != nil {
+		return a.AddrPort == b.AddrPort && a.SrcIP() == b.SrcIP() && a.SrcIfidx() == b.SrcIfidx()
+	}
+	return previous == current
+}
+
+''' + OBSERVE
+
 WORKERS = {
     'device/send.go': ('4a303d261e3cb142f7b6f2123c0610af3cc74c1f', (
         (SEND_SETUP_OLD, SEND_SETUP_NEW), (SEND_FILL_OLD, SEND_FILL_NEW), window_edit(b'elem.peer'),
     )),
-    'device/receive.go': ('ec29b1a2501ce08263e42b538d2e485cb3a2d4ff', (window_edit(b'peer'),)),
-    'device/peer.go': ('2bcb16c33f379f5d2ab47f461eba2a42aa68ead6', ((WINDOW, OBSERVE),)),
+    'device/receive.go': ('ec29b1a2501ce08263e42b538d2e485cb3a2d4ff', (
+        window_edit(b'peer'), (RECEIVE_BEGIN, RECEIVE_GROUP), (RECEIVE_END, b'\treturn bufs'),
+    )),
+    'device/peer.go': ('2bcb16c33f379f5d2ab47f461eba2a42aa68ead6', (
+        (WINDOW, SAME_PATH),
+        (b'if peer.endpoint.val != endpoint {', b'if !sameUDPPath(peer.endpoint.val, endpoint) {'),
+    )),
 }
 
 
-def worker_source(relative, data, *, reverse=False):
+def worker_source(relative, data, *, reverse=False, previous=False):
     blob, changes = WORKERS[relative]
+    if previous and relative == 'device/receive.go':
+        changes = changes[:1]
+    if previous and relative == 'device/peer.go':
+        changes = ((WINDOW, OBSERVE),)
     if not reverse and git_blob(data) != blob:
         raise ValueError('Pinned AWG packet worker changed: ' + relative)
     for old, new in (reversed(changes) if reverse else changes):
@@ -109,7 +237,7 @@ MAX_FILES = 5000
 
 
 def inputs():
-    return [Path(__file__).resolve(), TEMPLATE]
+    return [Path(__file__).resolve(), TEMPLATE, GSO]
 
 
 def git_blob(data):
@@ -146,6 +274,45 @@ def original_bind(data):
     return restored
 
 
+# Native clients use the same verified scatter/gather and unsent-tail
+# fallback as the board. The server applies its own copy in its Dockerfile.
+GSO = ROOT / 'server/wireguard/gso-scatter-gather.patch'
+GSO_SHA = '80c48b86a022ec7e08ffc2a01d5ef6a1c8676bfe43a274dc2c1720bbc7dcee4a'
+BIND_TEST = 'conn/bind_std_test.go'
+BIND_TEST_BLOB = '34a3c9acfb37090a485d5f0384a76923c574dbec'
+
+
+def native_vectors(relative, data, *, reverse=False):
+    raw = GSO.read_bytes()
+    if GSO.is_symlink() or hashlib.sha256(raw).hexdigest() != GSO_SHA:
+        raise ValueError('Unverified AWG scatter/gather patch')
+    name = relative.encode()
+    header = b'--- a/' + name + b'\n+++ b/' + name + b'\n'
+    if relative not in (BIND, BIND_TEST) or raw.count(header) != 1:
+        raise ValueError('Unknown native AWG vector source')
+    body = raw.split(header, 1)[1].split(b'--- a/', 1)[0]
+    edits = []
+    for hunk in re.split(rb'^@@ [^\n]*@@[^\n]*\n', body, flags=re.M)[1:]:
+        lines = hunk.splitlines(keepends=True)
+        edits.append(tuple(b''.join(line[1:] for line in lines if line[:1] in prefix)
+                           for prefix in (b' -', b' +')))
+    if relative == BIND:
+        edits.extend((
+            (b'\t\tcopy(ua.IP, as16[:])\n\t\tua.IP = ua.IP[:16]',
+             b'\t\tua.IP = ua.IP[:16]\n\t\tcopy(ua.IP, as16[:])'),
+            (b'func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {\n\tfor i := range *msgs {',
+             b'func (s *StdNetBind) putMessages(msgs *[]ipv6.Message, used int) {\n\tfor i := range (*msgs)[:used] {'),
+            (b'defer s.putMessages(msgs)\n\tua :=', b'defer s.putMessages(msgs, len(bufs))\n\tua :='),
+            (b'defer s.putMessages(msgs)\n\tvar numMsgs', b'defer s.putMessages(msgs, len(*msgs))\n\tvar numMsgs'),
+        ))
+    for old, new in (reversed(edits) if reverse else edits):
+        before, after = (new, old) if reverse else (old, new)
+        if data.count(before) != 1:
+            raise ValueError('Unexpected native AWG vector boundary in ' + relative + ': ' + repr(before[:55]))
+        data = data.replace(before, after, 1)
+    return data
+
+
 def h1(rows):
     summary = ''.join(digest + '  ' + name + '\n' for name, digest in sorted(rows))
     return 'h1:' + base64.b64encode(hashlib.sha256(summary.encode()).digest()).decode()
@@ -163,11 +330,19 @@ def safe_relative(relative):
             '..' not in parts.parts and not any(c in relative for c in ('\\', ':', '\n', '\r')))
 
 
-def verify_tree(directory, *, allow_previous=False):
+def verify_tree(directory, *, allow_previous=False, _legacy=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared AWG timers must belong to a private directory')
     rows, total, count, tested = [], 0, 0, False
     previous = set()
+    if allow_previous:
+        try:
+            return verify_tree(directory)
+        except ValueError:
+            # Only a complete previous projection can be upgraded. Restore
+            # the pinned input of every affected file before replacing any.
+            return verify_tree(directory, _legacy=True)
+    upgrade = {}
     expected_test = test_source()
     for path in sorted(directory.rglob('*')):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):
@@ -188,19 +363,40 @@ def verify_tree(directory, *, allow_previous=False):
             continue
         if relative == TIMER:
             data = original(data)
-        elif relative == BIND:
-            data = original_bind(data)
+        elif relative in (BIND, BIND_TEST):
+            if not _legacy:
+                data = native_vectors(relative, data, reverse=True)
+            if relative == BIND:
+                data = original_bind(data)
+            elif git_blob(data) != BIND_TEST_BLOB:
+                raise ValueError('Unexpected AWG vector test source')
         elif relative in WORKERS:
-            if allow_previous and git_blob(data) == WORKERS[relative][0]:
+            if _legacy and git_blob(data) == WORKERS[relative][0]:
                 previous.add(relative)
             else:
-                data = worker_source(relative, data, reverse=True)
+                data = worker_source(relative, data, reverse=True, previous=_legacy)
+        if _legacy and (relative in WORKERS or relative in (BIND, BIND_TEST)):
+            upgrade[relative] = data
         rows.append((PREFIX + relative, hashlib.sha256(data).hexdigest()))
     if not tested or h1(rows) != SUM:
         raise ValueError('Prepared AWG module differs from its exact pinned corrections')
     if previous and previous != set(WORKERS):
         raise ValueError('Partially upgraded AWG workers')
-    return bool(previous)
+    return upgrade
+
+
+def project_native(relative, data):
+    if relative == TIMER:
+        return patch(data)
+    if relative in WORKERS:
+        return worker_source(relative, data)
+    if relative == BIND:
+        return native_vectors(relative, patch_bind(data))
+    if relative == BIND_TEST:
+        if git_blob(data) != BIND_TEST_BLOB:
+            raise ValueError('Unexpected AWG vector test source')
+        return native_vectors(relative, data)
+    return data
 
 
 def extract_verified(archive, target):
@@ -230,12 +426,7 @@ def extract_verified(archive, target):
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open('xb') as output:
-                if relative == TIMER:
-                    data = patch(data)
-                elif relative == BIND:
-                    data = patch_bind(data)
-                elif relative in WORKERS:
-                    data = worker_source(relative, data)
+                data = project_native(relative, data)
                 output.write(data)
         if h1(rows) != SUM:
             raise ValueError('Downloaded AWG archive does not match the pinned h1 checksum')
@@ -266,12 +457,13 @@ def prepare(vendor, go='go', *, env=None):
     if target.exists() or target.is_symlink():
         # Upgrade only an intact previous copy in this disposable core. All
         # digests and ownership checks run before the first file is replaced.
-        if verify_tree(target, allow_previous=True):
+        previous = verify_tree(target, allow_previous=True)
+        if previous:
             with tempfile.TemporaryDirectory(prefix='.routervpn-worker-', dir=vendor) as temporary:
-                for name in WORKERS:
+                for name, original_data in previous.items():
                     staged = Path(temporary) / Path(name).name
-                    staged.write_bytes(worker_source(name, (target / name).read_bytes()))
-                for name in WORKERS:
+                    staged.write_bytes(project_native(name, original_data))
+                for name in previous:
                     (Path(temporary) / Path(name).name).replace(target / name)
             verify_tree(target)
     else:

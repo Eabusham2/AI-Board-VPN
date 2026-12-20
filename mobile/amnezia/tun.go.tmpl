@@ -219,6 +219,16 @@ func tcpReturnTailroom(buffers [][]byte, offset, headroom int) (extra [peerRecei
 	return
 }
 
+// RouterVPNReadyReturnLimit lets the pinned AWG receiver hand off adjacent
+// already-decrypted packets to an attached Linux return path. This does not
+// increase the network read size or delay one packet waiting for another.
+func (t *nativeTun) RouterVPNReadyReturnLimit() int {
+	if runtime.GOOS == "linux" && t.returnPath.Load() != nil {
+		return peerReceiveLimit
+	}
+	return 1
+}
+
 func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	select {
 	case <-t.done:

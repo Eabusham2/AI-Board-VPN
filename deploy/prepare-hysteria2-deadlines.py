@@ -636,6 +636,10 @@ def prepare_existing(spec, directory):
         verify_tree(spec, directory)
         return
     except ValueError:
+        if 'upgrade_from' in spec:
+            legacy, relative = spec['upgrade_from']
+            verify_tree(legacy, directory)
+            return upgrade_prepared_file(spec, legacy, directory, relative)
         if spec['module'] != HY2['module'] or spec['version'] != HY2['version']:
             raise
     # Accept only a complete exact module from before either Salamander change.
@@ -652,18 +656,22 @@ def prepare_existing(spec, directory):
             continue
     else:
         raise ValueError('Prepared HY2 deadline source has unrelated changes')
-    path = directory / SALAMANDER
+    upgrade_prepared_file(spec, legacy, directory, SALAMANDER)
+
+
+def upgrade_prepared_file(spec, legacy, directory, relative):
+    path = directory / relative
     before = path.read_bytes()
-    after = transform(spec, SALAMANDER, transform(legacy, SALAMANDER, before, reverse=True))
+    after = transform(spec, relative, transform(legacy, relative, before, reverse=True))
     mode = stat.S_IMODE(path.stat().st_mode)
-    fd, name = tempfile.mkstemp(prefix='.routervpn-salamander-', dir=path.parent)
+    fd, name = tempfile.mkstemp(prefix='.routervpn-module-', dir=path.parent)
     temporary = Path(name)
     try:
         with os.fdopen(fd, 'wb') as output:
             output.write(after)
         temporary.chmod(mode)
         if path.is_symlink() or path.read_bytes() != before:
-            raise ValueError('Pinned Salamander source changed during its owned upgrade')
+            raise ValueError('Pinned module source changed during its owned upgrade')
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

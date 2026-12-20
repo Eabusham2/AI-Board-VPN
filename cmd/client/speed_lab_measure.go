@@ -30,18 +30,74 @@ type speedLabDuration struct {
 	MaxSeconds float64 `json:"max_seconds"`
 }
 
+type speedLabLatencySeries struct {
+	SamplesMs  []float64 `json:"samples_ms"`
+	AdjustedMs float64   `json:"adjusted_average_ms"`
+	ExcludedMs []float64 `json:"isolated_spikes_ms,omitempty"`
+}
+
+// Keep the raw statistics. Apply the chart rule in original time order,
+// so sustained high latency can never be removed as an isolated outlier.
+func speedLabSeries(values, sorted []float64) *speedLabLatencySeries {
+	series := &speedLabLatencySeries{SamplesMs: append([]float64(nil), values...)}
+	q1, q3 := percentile(sorted, 0.25), percentile(sorted, 0.75)
+	limit := math.Max(2*percentile(sorted, 0.5), q3+3*(q3-q1))
+	var sum float64
+	for i, v := range values {
+		if len(values) >= 8 && v > limit && (i == 0 || values[i-1] <= limit) && (i+1 == len(values) || values[i+1] <= limit) {
+			series.ExcludedMs = append(series.ExcludedMs, v)
+			continue
+		}
+		sum += v
+	}
+	series.AdjustedMs = roundMeasuredMilliseconds(sum / float64(len(values)-len(series.ExcludedMs)))
+	return series
+}
+
 type speedLabLatencyStats struct {
-	Samples   int     `json:"samples"`
-	Failed    int     `json:"failed"`
-	MinMs     float64 `json:"min_ms"`
-	MedianMs  float64 `json:"median_ms"`
-	AverageMs float64 `json:"average_ms"`
-	P90Ms     float64 `json:"p90_ms"`
-	MaxMs     float64 `json:"max_ms"`
-	JitterMs  float64 `json:"jitter_ms"`
+	Series    *speedLabLatencySeries `json:"series,omitempty"`
+	Samples   int                    `json:"samples"`
+	Failed    int                    `json:"failed"`
+	MinMs     float64                `json:"min_ms"`
+	MedianMs  float64                `json:"median_ms"`
+	AverageMs float64                `json:"average_ms"`
+	P90Ms     float64                `json:"p90_ms"`
+	MaxMs     float64                `json:"max_ms"`
+	JitterMs  float64                `json:"jitter_ms"`
+}
+
+// These are local TCP socket snapshots, not losses measured at the far end
+// of a tunnel. Reused connections contribute just one cumulative counter.
+type speedLabTCPFlow struct {
+	Samples      int    `json:"samples"`
+	RTTUs        uint32 `json:"rtt_us"`
+	RTTVarUs     uint32 `json:"rttvar_us"`
+	SendMSS      uint32 `json:"send_mss"`
+	ReceiveMSS   uint32 `json:"receive_mss"`
+	ReceiveSpace uint32 `json:"receive_space"`
+	PeakLost     uint32 `json:"peak_inferred_lost"`
+	Retransmits  uint32 `json:"total_retransmits"`
+}
+
+type speedLabLocalStats struct {
+	Partial              bool              `json:"partial"`
+	Flows                []speedLabTCPFlow `json:"tcp_flows,omitempty"`
+	ControllerCPUPercent *float64          `json:"controller_cpu_percent,omitempty"`
+}
+
+func (s *speedLabLocalStats) observedRetries() bool {
+	if s != nil {
+		for _, flow := range s.Flows {
+			if flow.Retransmits > 0 || flow.PeakLost > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type speedLabDirectionResult struct {
+	Local          *speedLabLocalStats  `json:"local_socket_stats,omitempty"`
 	Direction      string               `json:"direction"`
 	Mbps           float64              `json:"mbps"`
 	Bytes          int64                `json:"bytes"`
@@ -196,7 +252,7 @@ func computeSpeedLabLatencyStats(values []float64, failed int) (speedLabLatencyS
 	}
 	variance /= float64(len(sorted))
 	return speedLabLatencyStats{
-		Samples: len(sorted), Failed: failed,
+		Series: speedLabSeries(values, sorted), Samples: len(sorted), Failed: failed,
 		MinMs: roundMeasuredMilliseconds(sorted[0]), MedianMs: roundMeasuredMilliseconds(percentile(sorted, 0.50)),
 		AverageMs: roundMeasuredMilliseconds(mean), P90Ms: roundMeasuredMilliseconds(percentile(sorted, 0.90)), MaxMs: roundMeasuredMilliseconds(sorted[len(sorted)-1]),
 		JitterMs: roundMeasuredMilliseconds(math.Sqrt(variance)),
@@ -358,6 +414,12 @@ func finishSpeedLabTransfer(interval speedLabTransferInterval, bytes int64, tran
 	return bytes, elapsed, errors.Join(transferErr, clockErr)
 }
 
+// io.Discard implements ReaderFrom and would bypass CopyBuffer's 64 KiB
+// scratch. Keep the requested read size while checking the exact byte count.
+type speedLabSink struct{}
+
+func (speedLabSink) Write(p []byte) (int, error) { return len(p), nil }
+
 func speedLabDownloadRound(ctx context.Context, client *http.Client, bytesCount int64) (int64, time.Duration, error) {
 	return speedLabDownloadRoundWithClock(ctx, client, bytesCount, startSpeedLabTransferInterval)
 }
@@ -383,7 +445,7 @@ func speedLabDownloadRoundWithClock(ctx context.Context, client *http.Client, by
 	if resp.StatusCode/100 != 2 {
 		return finishSpeedLabTransfer(interval, 0, fmt.Errorf("download load returned HTTP %d", resp.StatusCode))
 	}
-	read, err := io.Copy(io.Discard, io.LimitReader(resp.Body, bytesCount+1))
+	read, err := io.CopyBuffer(speedLabSink{}, io.LimitReader(resp.Body, bytesCount+1), make([]byte, 64<<10))
 	if err != nil {
 		return finishSpeedLabTransfer(interval, read, err)
 	}
@@ -439,8 +501,8 @@ func speedLabParallelRoundWithClock(ctx context.Context, direction string, clien
 	if streams < 1 {
 		streams = 1
 	}
-	if streams > 4 {
-		streams = 4
+	if streams > 8 {
+		streams = 8
 	}
 	if bytesCount < int64(streams) {
 		bytesCount = int64(streams)
@@ -541,6 +603,9 @@ func measureSpeedLabDirectionWithClock(ctx context.Context, direction string, mi
 	defer cancelDirection()
 	loadedCtx, cancelLoaded := context.WithCancel(directionCtx)
 	loadedDone := speedLabLoadedLatencySampler(loadedCtx)
+	bulkCtx, monitor := speedLabBulkContext(directionCtx, client)
+	var fourRate, eightRate float64
+	var retryPressure bool
 	totalBytes := int64(0)
 	measuredRounds := 0
 	rates := make([]float64, 0, 16)
@@ -557,10 +622,17 @@ func measureSpeedLabDirectionWithClock(ctx context.Context, direction string, mi
 		}
 		bytesCount := speedLabRoundBytes(previous)
 		streams := speedLabStreamCount(previous)
+		// Try eight independent Linux downloads once four have qualified.
+		// Keep the round's byte budget constant. Revert to four when the extra
+		// requests fail to improve that direction. Never cap application flows.
+		if monitor != nil && direction == "download" && !retryPressure && streams == 4 && fourRate > 0 && (eightRate == 0 || eightRate > fourRate) {
+			streams = 8
+		}
 		if streams > maxStreamsUsed {
 			maxStreamsUsed = streams
 		}
-		bytesDone, roundElapsed, err := speedLabParallelRoundWithClock(directionCtx, direction, client, bytesCount, streams, pattern, startClock)
+		bytesDone, roundElapsed, err := speedLabParallelRoundWithClock(bulkCtx, direction, client, bytesCount, streams, pattern, startClock)
+		retryPressure = monitor.sample()
 		if ctx.Err() != nil {
 			cancelLoaded()
 			<-loadedDone
@@ -588,7 +660,14 @@ func measureSpeedLabDirectionWithClock(ctx context.Context, direction string, mi
 		}
 		totalBytes += bytesDone
 		measuredRounds++
-		rates = append(rates, float64(bytesDone*8)/1_000_000/roundElapsed.Seconds())
+		rate := float64(bytesDone*8) / 1_000_000 / roundElapsed.Seconds()
+		if streams == 4 && eightRate == 0 {
+			fourRate = rate
+		}
+		if streams == 8 {
+			eightRate = rate
+		}
+		rates = append(rates, rate)
 		if time.Since(started) >= minDuration && speedLabStable(rates) {
 			stoppedStable = true
 			break
@@ -618,6 +697,7 @@ func measureSpeedLabDirectionWithClock(ctx context.Context, direction string, mi
 		displaySeconds = seconds
 	}
 	return speedLabDirectionResult{
+		Local:     monitor.result(),
 		Direction: direction, Mbps: round3(mbps), Bytes: totalBytes, Seconds: displaySeconds, Rounds: measuredRounds,
 		LoadedLatency: loaded, BufferbloatMs: round3(math.Max(0, loaded.MedianMs-idleMedian)), StoppedStable: stoppedStable,
 		ProviderDetail: fmt.Sprintf("HTTPS transfer against Cloudflare's fixed speed test edge using adaptive 1-%d concurrent streams while independent 1-byte probes measure loaded latency", maxStreamsUsed),
