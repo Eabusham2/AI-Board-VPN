@@ -27,6 +27,7 @@ import (
 type TransportDial func(context.Context, string) (net.Conn, error)
 
 type TransportResult struct {
+	Component     string    `json:"component,omitempty"`
 	OK            bool      `json:"ok"`
 	Mode          string    `json:"mode"`
 	Phase         string    `json:"phase"`
@@ -115,8 +116,11 @@ func (s *transportSession) request(path string, size int64) (*http.Response, err
 }
 
 func (s *transportSession) health() (float64, error) {
+	return s.probe("/healthz")
+}
+func (s *transportSession) probe(path string) (float64, error) {
 	start := time.Now()
-	res, err := s.request("/healthz", 5)
+	res, err := s.request(path, 5)
 	if err != nil {
 		return 0, err
 	}
@@ -369,6 +373,15 @@ func (m TransportMeasurement) Measure(parent context.Context, dial TransportDial
 		return
 	}
 	if stability {
+		// Confirm consumption on every existing stream before shutdown.
+		// An observation taken on the next request includes ACK completion
+		// for the final body even if a close notification arrives late.
+		for _, s := range append(streams, control) {
+			if _, err := s.probe("/healthz?complete"); err != nil {
+				r.Fail("completion")
+				return
+			}
+		}
 		r.DigestOK = true
 	} else {
 		if len(r.Loaded) < 5 {

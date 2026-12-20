@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"router-vpn/internal/applexray"
 	"router-vpn/internal/common"
 	"router-vpn/internal/mobilepq"
 	"router-vpn/internal/multihoprelay"
@@ -79,22 +80,10 @@ func customUnitProfile(profile map[string]any) map[string]any {
 	return unit
 }
 
-// A named-device SS receiver and its Hysteria carrier share the paired Router.
-// The source declaration binds the original endpoint, port and key to that
-// exact node. Once inside its encrypted carrier, use that same receiver's
-// loopback endpoint rather than depending on the router's WAN hairpin NAT.
-func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, profile map[string]any) bool {
-	if unit.Mode != "shadowsocks" || node == nil || carrier == nil || carrier.mode != "hysteria2" ||
-		profile["node_kind"] != "router-vpn" {
-		return false
-	}
-	direct := carrier.profile["start_layer"] == common.StartLayerDirectAES256GCM
-	if direct {
-		normalized, _ := json.Marshal(customUnitProfile(carrier.profile))
-		if node.inputs.ProfileJSON != string(normalized) {
-			return false
-		}
-	} else if node.inputs.ProfileJSON != carrier.inputs.ProfileJSON {
+// A saved service must identify this node, its exact original source, key
+// and endpoint before it can carry a same-node transport over a private hop.
+func customNamedSS(unit customTransportUnit, profile map[string]any) bool {
+	if unit.Mode != "shadowsocks" || profile["node_kind"] != "router-vpn" {
 		return false
 	}
 	endpoint := predecessorText(profile, "endpoint")
@@ -117,6 +106,117 @@ func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, pro
 	var authority map[string]any
 	if exactJSON(claim, &authority, 16384) != nil || authority["schema"] != float64(2) ||
 		authority["owner_kind"] != "named-device-native" || authority["endpoint"] != endpoint {
+		return false
+	}
+	return true
+}
+
+// A packet service reached *through* another transport on the same paired
+// router has the same private address as the authenticated Router API. This
+// is the address used by MAX. A public WAN endpoint here would ask the
+// server to traverse its own NAT for every packet and Rosenpass exchange.
+func customPrivateDestination(pos int, units []customTransportUnit, compiled []*NodeProfile, profile map[string]any) string {
+	if pos < 0 || pos+1 >= len(units) || len(units) != len(compiled) {
+		return ""
+	}
+	current, carrier := units[pos], units[pos+1]
+	api, err := privateAPI(predecessorText(profile, "router_api"))
+	if err != nil || !wireGuardServerIP(api.Hostname()) {
+		return ""
+	}
+	left, right := compiled[pos], compiled[pos+1]
+	if left == nil || right == nil || left.mode != current.Mode || right.mode != carrier.Mode || left.inputs.ProfileJSON != right.inputs.ProfileJSON {
+		return ""
+	}
+	switch current.Mode {
+	case "wg", "awg2-fast", "awg2-strong", "wg-pq", "awg2-pq":
+		if customNamedSS(carrier, profile) {
+			return api.Hostname()
+		}
+	case "shadowsocks":
+		if !XrayEntryMode(carrier.Mode) || !customNamedSS(current, profile) {
+			return ""
+		}
+		var graph map[string]any
+		if exactJSON([]byte(right.config), &graph, 4<<20) != nil {
+			return ""
+		}
+		out, _ := graph["outbounds"].([]any)
+		for _, value := range out {
+			row, _ := value.(map[string]any)
+			if row["tag"] != "proxy" || row["type"] != applexray.Type || row["detour"] != nil || row["mode"] != carrier.Mode {
+				continue
+			}
+			plan, e := applexray.Prepare(carrier.Mode, []byte(predecessorText(row, "config_json")))
+			if e == nil && plan.ServerHost == predecessorText(profile, "endpoint") {
+				return api.Hostname()
+			}
+		}
+	}
+	return ""
+}
+
+// Called only on a newly compiled transport root with its verified detour.
+// Never open a local socket, rewrite a top-level peer or change the service
+// port. The independent PQ handshake must move with the data peer.
+func customBindPrivateDestination(row map[string]any, endpoint, service string) error {
+	ip, err := netip.ParseAddr(service)
+	if predecessorText(row, "detour") == "" || err != nil || !ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() || !wireGuardServerIP(endpoint) {
+		return customTransportError
+	}
+	if row["type"] == "shadowsocks" {
+		if row["server"] != endpoint || row["plugin"] != nil {
+			return customTransportError
+		}
+		row["server"] = service
+		return nil
+	}
+	if row["type"] != "wireguard" && row["type"] != AmneziaType && row["type"] != PQType {
+		return customTransportError
+	}
+	peers, _ := row["peers"].([]any)
+	if len(peers) != 1 {
+		return customTransportError
+	}
+	peer, _ := peers[0].(map[string]any)
+	if peer["address"] != endpoint || !externalPort(peer["port"]) {
+		return customTransportError
+	}
+	if row["type"] == PQType {
+		pq, _ := row["pq"].(map[string]any)
+		target, err := netip.ParseAddrPort(predecessorText(pq, "endpoint"))
+		if err != nil || target.Addr().String() != endpoint || target.Port() == 0 {
+			return customTransportError
+		}
+		pq["endpoint"] = netip.AddrPortFrom(ip, target.Port()).String()
+	}
+	peer["address"] = service
+	return nil
+}
+
+// A named-device SS receiver and its Hysteria carrier share the paired Router.
+// The source declaration binds the original endpoint, port and key to that
+// exact node. Once inside its encrypted carrier, use that same receiver's
+// loopback endpoint rather than depending on the router's WAN hairpin NAT.
+func customLocalSSPeer(unit customTransportUnit, node, carrier *NodeProfile, profile map[string]any) bool {
+	if unit.Mode != "shadowsocks" || node == nil || carrier == nil || carrier.mode != "hysteria2" ||
+		profile["node_kind"] != "router-vpn" {
+		return false
+	}
+	direct := carrier.profile["start_layer"] == common.StartLayerDirectAES256GCM
+	if direct {
+		normalized, _ := json.Marshal(customUnitProfile(carrier.profile))
+		if node.inputs.ProfileJSON != string(normalized) {
+			return false
+		}
+	} else if node.inputs.ProfileJSON != carrier.inputs.ProfileJSON {
+		return false
+	}
+	endpoint := predecessorText(profile, "endpoint")
+	if !wireGuardServerIP(endpoint) {
+		return false
+	}
+	if !customNamedSS(unit, profile) {
 		return false
 	}
 	var next map[string]any
@@ -190,6 +290,7 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 	}
 	for position, unit := range source.Units {
 		compiled := compiledUnits[position]
+		service := customPrivateDestination(position, source.Units, compiledUnits, neutral)
 		localPeer := position+1 < len(compiledUnits) && customLocalSSPeer(unit, compiled, compiledUnits[position+1], neutral)
 		var original map[string]any
 		if exactJSON([]byte(compiled.Config()), &original, 4<<20) != nil {
@@ -244,6 +345,11 @@ func compileCustomTransportSource(files map[string][]byte, profile map[string]an
 						return "", customTransportError
 					}
 					row["detour"] = next
+					if service != "" && old == "proxy" {
+						if err := customBindPrivateDestination(row, predecessorText(profile, "endpoint"), service); err != nil {
+							return "", err
+						}
+					}
 					if localPeer && old == "proxy" && row["type"] == "shadowsocks" && row["server"] == profile["endpoint"] {
 						row["server"] = "127.0.0.1"
 					}

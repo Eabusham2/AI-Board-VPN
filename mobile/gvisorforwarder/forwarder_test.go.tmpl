@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/checksum"
 	"github.com/sagernet/gvisor/pkg/tcpip/faketime"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
@@ -34,6 +35,9 @@ type routerVPNForwarderPair struct {
 	errors                     chan error
 	deny                       atomic.Bool
 	requests                   atomic.Int32
+	offerECN                   atomic.Bool
+	peerSYNBits                atomic.Uint32
+	peerMark                   atomic.Uint32
 	holdSYN                    atomic.Bool
 	heldSYN                    chan []byte
 	retainRequest              atomic.Bool
@@ -122,6 +126,9 @@ func newRouterVPNForwarderPairWithFactory(t *testing.T, factory stack.TransportP
 			data := append([]byte(nil), view.AsSlice()...)
 			view.Release()
 			packet.DecRef()
+			if !client {
+				routerVPNPeerMark(data, header.TCPFlags(f.peerSYNBits.Load()), f.peerMark.Load())
+			}
 			f.wireMu.Lock()
 			if client {
 				f.clientWire = append(f.clientWire, append([]byte(nil), data...))
@@ -226,6 +233,9 @@ func (f *routerVPNForwarderPair) beginConnect(t *testing.T) *Endpoint {
 		t.Fatal(err)
 	}
 	client := endpoint.(*Endpoint)
+	if f.offerECN.Load() {
+		client.RouterVPNEnableReceiveECN(false)
+	}
 	t.Cleanup(client.Close)
 	if err := client.Bind(tcpip.FullAddress{NIC: 1, Addr: f.clientAddress, Port: 43484}); err != nil {
 		t.Fatal("fixed original tuple bind", err)
@@ -845,5 +855,118 @@ func TestRouterVPNForwarderTimeWaitQueuedEligibility(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+// Apply a synthetic router CE mark or a peer CWR to a real in-memory packet.
+// Wire checksums remain mandatory at the receiving endpoint.
+func routerVPNPeerMark(data []byte, synBits header.TCPFlags, mark uint32) {
+	if synBits == 0 && mark == 0 {
+		return
+	}
+	ip := header.IPv4(data)
+	tcp := header.TCP(ip.Payload())
+	if tcp.Flags().Contains(header.TCPFlagSyn) {
+		tcp.SetFlags(uint8(tcp.Flags() | synBits))
+	} else if len(tcp.Payload()) > 0 {
+		if mark&1 != 0 {
+			ip.SetTOS(3, 0)
+			ip.SetChecksum(0)
+			ip.SetChecksum(^ip.CalculateChecksum())
+		}
+		if mark&2 != 0 {
+			tcp.SetFlags(uint8(tcp.Flags() | header.TCPFlagCwr))
+		}
+	} else {
+		return
+	}
+	tcp.SetChecksum(0)
+	sum := header.PseudoHeaderChecksum(ProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(tcp)))
+	tcp.SetChecksum(^tcp.CalculateChecksum(checksum.Checksum(tcp.Payload(), sum)))
+}
+
+func TestRouterVPNReceiveECN(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		offer      bool
+		response   header.TCPFlags
+		negotiated bool
+	}{
+		{"ordinary", false, 0, false},
+		{"not-offered", false, header.TCPFlagEce, false},
+		{"legacy", true, 0, false},
+		{"reflected", true, header.TCPFlagEce | header.TCPFlagCwr, false},
+		{"accepted", true, header.TCPFlagEce, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRouterVPNForwarderPairWithFactory(t, NewProtocolWithProcessISN)
+			f.offerECN.Store(tt.offer)
+			f.peerSYNBits.Store(uint32(tt.response))
+			c := f.connect(t)
+			peer := f.accept(t)
+			defer peer.Close()
+			f.wireMu.Lock()
+			syn := f.clientWire[0]
+			f.wireMu.Unlock()
+			want := header.TCPFlagSyn
+			if tt.offer {
+				want |= header.TCPFlagEce | header.TCPFlagCwr
+			}
+			if routerVPNForwarderFlags(syn) != want || syn[1]&3 != 0 {
+				t.Fatal("unexpected setup bits")
+			}
+			c.LockUser()
+			actual := c.routerVPNReceiveECN
+			c.UnlockUser()
+			if actual != tt.negotiated {
+				t.Fatal("wrong handshake eligibility")
+			}
+			for _, test := range []struct {
+				mark uint32
+				echo bool
+			}{{0, false}, {1, true}, {0, true}, {2, false}, {3, true}, {2, false}} {
+				f.peerMark.Store(test.mark)
+				routerVPNForwarderBytes(t, peer, c, "answer")
+				// Exercise an actual data-bearing ACK, rather than calling a helper.
+				routerVPNForwarderBytes(t, c, peer, "next request")
+				f.wireMu.Lock()
+				var frame []byte
+				for i := len(f.clientWire) - 1; i >= 0; i-- {
+					candidate := f.clientWire[i]
+					if bytes.Equal(header.TCP(header.IPv4(candidate).Payload()).Payload(), []byte("next request")) {
+						frame = candidate
+						break
+					}
+				}
+				f.wireMu.Unlock()
+				if len(frame) == 0 || frame[1]&3 != 0 || routerVPNForwarderFlags(frame).Contains(header.TCPFlagEce) != (test.echo && tt.negotiated) {
+					t.Fatalf("unexpected feedback on mark %d", test.mark)
+				}
+			}
+		})
+	}
+}
+
+func TestRouterVPNStreamBudget(t *testing.T) {
+	ms := time.Millisecond
+	if v := routerVPNStreamBudget(2*ms, 6*ms, 1<<20, 0); v != 0 {
+		t.Fatal("healthy flow limited")
+	}
+	if v := routerVPNStreamBudget(100*ms, 150*ms, 2<<20, 0); v != 0 {
+		t.Fatal("WAN propagation mistaken for congestion")
+	}
+	low := routerVPNStreamBudget(3*ms, 80*ms, 1<<20, 0)
+	fast := routerVPNStreamBudget(3*ms, 80*ms, 2<<20, 0)
+	if low != 65536 || fast != low*2 {
+		t.Fatal("credit not proportional to actual delivery", low, fast)
+	}
+	for i := 0; i < 64 && low != 0; i++ {
+		low = routerVPNStreamBudget(3*ms, 5*ms, low, low)
+	}
+	if low != 0 {
+		t.Fatal("failed to relinquish temporary limit")
+	}
+	if routerVPNStreamBudget(2*ms, time.Second, 30000, fast) != 0 {
+		t.Fatal("idle sample retained credit")
 	}
 }

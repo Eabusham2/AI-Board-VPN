@@ -204,10 +204,14 @@ func routerVPNReadyForHandler(options DeviceOptions) bool {
 ]
 
 
+GONET_CALL = 'DialTCPWithBind(ctx, w.stack, bind, addr, networkProtocol)'
+STREAM_CALL = 'routerVPNDialBoundTCP(ctx, w.stack, bind, addr, networkProtocol, w.readyPackets)'
+
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
- original=source
+ original=source.replace(STREAM_CALL,GONET_CALL,1)
  for old,new in reversed(OWNER_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  if original.count(PREVIOUS_SIZE)==1:original=original.replace(PREVIOUS_SIZE,BATCH_EDITS[-1][0],1)
@@ -223,19 +227,60 @@ def patch(source):
  for old,new in OWNER_EDITS:
   if scoped.count(old)!=1:raise ValueError('Missing WireGuard endpoint selection')
   scoped=scoped.replace(old,new,1)
- if source not in (original,prior,previous_full,fixed,scoped):raise ValueError('Partial WireGuard stack delivery drain')
- return scoped
+ if scoped.count(GONET_CALL)!=1:raise ValueError("Unexpected gVisor TCP caller")
+ result=scoped.replace(GONET_CALL,STREAM_CALL,1)
+ if source not in (original,prior,previous_full,fixed,scoped,result):raise ValueError('Partial WireGuard stack delivery drain')
+ return result
+
+# The application TCP endpoint belongs to the same user-mode WG stack for
+# plain, Amnezia, PQ and composed graph dials. Never rewrite forwarded bytes.
+DIAL_SOURCE = 'bc695205b3b7d0393df1268b43c1894258160559'
+DIAL_START = """	// Create TCP endpoint, then connect.
+"""
+DIAL_CONTEXT = """	return routerVPNDialBoundTCP(ctx, s, localAddr, remoteAddr, network, false)
+}
+
+func routerVPNDialBoundTCP(ctx context.Context, s *stack.Stack, localAddr, remoteAddr tcpip.FullAddress, network tcpip.NetworkProtocolNumber, ordered bool) (*gonet.TCPConn, error) {
+	// Create TCP endpoint, then connect.
+"""
+DIAL_OLD = """	// Create wait queue entry that notifies a channel.
+"""
+DIAL_NEW = """	// Offer return-path feedback only on a newly created TCP endpoint.
+	if owned, ok := ep.(*tcp.Endpoint); ok {
+		owned.RouterVPNEnableReceiveECN(ordered)
+	}
+
+	// Create wait queue entry that notifies a channel.
+"""
+
+
+def dial_patch(source):
+    if source.count(DIAL_NEW) > 1:
+        raise ValueError('Duplicate TCP feedback switch')
+    original = source.replace(DIAL_NEW, DIAL_OLD, 1).replace(DIAL_CONTEXT, DIAL_START, 1)
+    if blobsha(original.encode()) != DIAL_SOURCE or original.count(DIAL_OLD) != 1:
+        raise ValueError('Unexpected native TCP dial source')
+    result = original.replace(DIAL_OLD, DIAL_NEW, 1).replace(DIAL_START,DIAL_CONTEXT,1)
+    if source not in (original,result):
+        raise ValueError('Partial TCP feedback projection')
+    return result
+
 
 def prepare(vendor):
  vendor=Path(vendor).resolve(strict=True)
  if subprocess.check_output(['git','-C',str(vendor),'rev-parse','HEAD'],text=True).strip()!=PIN:raise ValueError('WireGuard stack drain requires the exact core pin')
  source=vendor/'transport/wireguard/device_stack.go'
- for p in (source,):
+ dial=source.with_name('device_stack_gonet.go')
+ for p in (source,dial):
   if p.is_symlink() or not p.resolve().is_relative_to(vendor):raise ValueError('Unsafe WireGuard stack drain target')
  fixed=patch(source.read_text())
+ new_dial=dial_patch(dial.read_text())
+ dial.write_text(new_dial)
  source.write_text(fixed)
  print('Verified native WG/AWG link drains before gVisor stack teardown')
 
 def verify(vendor):
  vendor=Path(vendor).resolve(strict=True);source=vendor/'transport/wireguard/device_stack.go'
+ dial=source.with_name('device_stack_gonet.go')
+ if dial.is_symlink() or not dial.resolve().is_relative_to(vendor) or dial.read_text()!=dial_patch(dial.read_text()):raise ValueError('Changed native TCP feedback projection')
  if source.is_symlink() or source.read_text()!=patch(source.read_text()):raise ValueError('Changed native WireGuard stack drain projection')

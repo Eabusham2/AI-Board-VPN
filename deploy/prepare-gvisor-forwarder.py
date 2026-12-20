@@ -67,6 +67,66 @@ PATCHES = {
     'pkg/tcpip/transport/tcp/connect.go': {
         'blob': 'a735d9dcf56bfaae85639900b63101b5db590952',
         'changes': (
+            (b'''	h.state = handshakeSynSent
+	h.flags = header.TCPFlagSyn
+''', b'''	h.state = handshakeSynSent
+	h.flags = header.TCPFlagSyn
+	h.ep.routerVPNReceiveECN, h.ep.routerVPNEchoCE = false, false
+	h.ep.routerVPNBaseRTT, h.ep.routerVPNBudget = 0, 0
+'''),
+            (b'''	h.sendSYNOpts = synOpts
+	h.ep.sendSynTCP(h.ep.route, tcpFields{
+''', b'''	h.sendSYNOpts = synOpts
+	// Only the first active SYN carries the offer. h.flags stays plain
+	// for timeout fallback, passive opens and simultaneous open.
+	flags := h.flags
+	if h.active && h.state == handshakeSynSent && h.ep.routerVPNOfferECN {
+		flags |= header.TCPFlagEce | header.TCPFlagCwr
+	}
+	h.ep.sendSynTCP(h.ep.route, tcpFields{
+'''),
+            (b'''		flags:     h.flags,
+		seq:       h.iss,
+		ack:       h.ackNum,
+		rcvWnd:    h.rcvWnd,
+		df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
+		expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
+	}, synOpts)
+}
+
+// retransmitHandler handles retransmissions of un-acked SYNs.
+''', b'''		flags:     flags,
+		seq:       h.iss,
+		ack:       h.ackNum,
+		rcvWnd:    h.rcvWnd,
+		df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
+		expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
+	}, synOpts)
+}
+
+// retransmitHandler handles retransmissions of un-acked SYNs.
+'''),
+            (b'''	// and the handshake is completed.
+	if s.flags.Contains(header.TCPFlagAck) {
+		h.state = handshakeCompleted
+''', b'''	// and the handshake is completed.
+	if s.flags.Contains(header.TCPFlagAck) {
+		// A middlebox reflecting both flags did not accept the offer.
+		h.ep.routerVPNReceiveECN = h.active && h.ep.routerVPNOfferECN &&
+			s.flags&(header.TCPFlagEce|header.TCPFlagCwr) == header.TCPFlagEce
+		if h.ep.routerVPNStream {
+			h.ep.routerVPNBaseRTT = s.rcvdTime.Sub(h.startTime)
+		}
+		h.state = handshakeCompleted
+'''),
+            (b'''	pkt.ReserveHeaderBytes(hdrSize)
+	return e.sendTCP(e.route, tcpFields{
+''', b'''	pkt.ReserveHeaderBytes(hdrSize)
+	if e.routerVPNEchoCE && flags&(header.TCPFlagAck|header.TCPFlagSyn|header.TCPFlagRst) == header.TCPFlagAck {
+		flags |= header.TCPFlagEce
+	}
+	return e.sendTCP(e.route, tcpFields{
+'''),
             (b'''	h.iss = generateSecureISN(h.ep.TransportEndpointInfo.ID, h.ep.stack.Clock(), h.ep.protocol.seqnumSecret)
 ''', b'''	h.iss = h.ep.protocol.initialSequenceNumber(h.ep.TransportEndpointInfo.ID)
 '''),
@@ -108,6 +168,46 @@ PATCHES = {
     'pkg/tcpip/transport/tcp/endpoint.go': {
         'blob': '5479212cf24eef5031f6a15473597812ba2d4de9',
         'changes': (
+            (b'''	sendTOS uint8
+''', b'''	sendTOS uint8
+
+	// Active TCP opens made by the native WG/AWG application dialer
+	// can return ECN feedback. No forwarding or listening socket opts in.
+	// +checklocks:mu
+	routerVPNOfferECN bool
+	// +checklocks:mu
+	routerVPNReceiveECN bool
+	// +checklocks:mu
+	routerVPNEchoCE bool
+	// The following state belongs only to ordered UoT connections.
+	// +checklocks:mu
+	routerVPNStream bool
+	// +checklocks:mu
+	routerVPNBaseRTT time.Duration
+	// +checklocks:mu
+	routerVPNWindowStart seqnum.Value
+	// +checklocks:mu
+	routerVPNBudget seqnum.Size
+'''),
+            (b'''func (e *Endpoint) EndpointState() EndpointState {
+	return EndpointState(e.state.Load())
+}
+''', b'''func (e *Endpoint) EndpointState() EndpointState {
+	return EndpointState(e.state.Load())
+}
+
+// RouterVPNEnableReceiveECN must precede Bind and Connect. This endpoint
+// advertises its ability to echo peer congestion, not ECT on its own sends.
+// RFC 3168 section 6.1.1 permits asymmetric use of ECT.
+func (e *Endpoint) RouterVPNEnableReceiveECN(ordered bool) {
+	e.LockUser()
+	defer e.UnlockUser()
+	if e.EndpointState() == StateInitial {
+		e.routerVPNOfferECN = true
+		e.routerVPNStream = ordered
+	}
+}
+'''),
             (b'''	// listenCtx is used by listening endpoints to store state used while listening for
 	// connections. Nil otherwise.
 	listenCtx *listenContext `state:"nosave"`
@@ -303,9 +403,121 @@ func (p *protocol) Close() {
 '''),
         ),
     },
+    'pkg/tcpip/transport/tcp/rcv.go': {
+        'blob': '8f734f1357c1f171a743d24e97950811763f5fb9',
+        'changes': (
+            (b'''	"container/heap"
+	"math"
+''', b'''	"container/heap"
+	"math"
+	"time"
+'''),
+            (b'''	newWnd := r.ep.selectWindow()
+	curWnd := r.currentWindow()
+''', b'''	newWnd := r.ep.selectWindow()
+	// Only constrain new credit. Preserve gVisor's window checks below:
+	// bytes previously promised on the wire can still arrive in full.
+	if limit := r.ep.routerVPNBudget; limit != 0 && newWnd > limit {
+		newWnd = limit
+	}
+	curWnd := r.currentWindow()
+'''),
+            (b'''		r.ep.RcvAutoParams.RTTMeasureTime = rcvdTime
+		r.ep.RcvAutoParams.RTTMeasureSeqNumber = r.RcvNxt.Add(r.rcvWnd)
+''', b'''		r.ep.RcvAutoParams.RTTMeasureTime = rcvdTime
+		r.ep.RcvAutoParams.RTTMeasureSeqNumber = r.RcvNxt.Add(r.rcvWnd)
+		if r.ep.routerVPNStream {
+			r.ep.routerVPNWindowStart = r.RcvNxt
+		}
+'''),
+            (b'''	rtt := rcvdTime.Sub(r.ep.RcvAutoParams.RTTMeasureTime)
+''', b'''	rtt := rcvdTime.Sub(r.ep.RcvAutoParams.RTTMeasureTime)
+	if r.ep.routerVPNStream {
+		delivered := r.ep.routerVPNWindowStart.Size(r.RcvNxt)
+		r.ep.routerVPNWindowStart = r.RcvNxt
+		r.ep.routerVPNBudget = routerVPNStreamBudget(r.ep.routerVPNBaseRTT, rtt, delivered, r.ep.routerVPNBudget)
+	}
+'''),
+            (b'''// updateRTT estimates a receiver-side RTT for receive-buffer autotuning, based
+''', b'''// A tunnel carried by an ordered encrypted stream has two independent
+// receive windows. Bound the inner window only after measuring queueing.
+// Size it from actual delivered bytes, preserving long-path flight time.
+// Probe upward again as delay recovers. No rate limiter, extra timer or
+// buffering of application data is introduced.
+func routerVPNStreamBudget(base, elapsed time.Duration, delivered, prior seqnum.Size) seqnum.Size {
+	if base <= 0 || base > time.Second || elapsed <= 0 {
+		return 0
+	}
+	goal := max(5*time.Millisecond, base+base/2)
+	// Idle or application-limited traffic is not a capacity sample.
+	if elapsed > max(500*time.Millisecond, 8*goal) || delivered < 16<<10 {
+		return 0
+	}
+	if elapsed > 2*goal {
+		credit := int64(delivered) * int64(goal) / int64(elapsed)
+		return seqnum.Size(max(32<<10, credit))
+	}
+	if prior == 0 || elapsed > goal+goal/2 {
+		return prior
+	}
+	if prior >= 8<<20 {
+		return 0
+	}
+	return prior + max(prior/8, 4096)
+}
+
+// updateRTT estimates a receiver-side RTT for receive-buffer autotuning, based
+'''),
+            (b'''	// Store the time of the last ack. Use the segment's ingress time rather than
+''', b'''	// Apply feedback only to validated in-window data, before any early
+	// ACK for a sequence gap. A new CE on the CWR packet wins.
+	if r.ep.routerVPNReceiveECN && segLen != 0 {
+		if s.flags.Contains(header.TCPFlagCwr) {
+			r.ep.routerVPNEchoCE = false
+		}
+		tos, _ := s.pkt.Network().TOS()
+		if tos&3 == 3 {
+			r.ep.routerVPNEchoCE = true
+		}
+	}
+
+	// Store the time of the last ack. Use the segment's ingress time rather than
+'''),
+        ),
+    },
     'pkg/tcpip/transport/tcp/tcp_state_autogen.go': {
         'blob': '334c2984657b49c81cef77a8cf738356eb50f6ea',
         'changes': (
+            (b'''		"terminateAtRestore",
+''', b'''		"terminateAtRestore",
+		"routerVPNOfferECN",
+		"routerVPNReceiveECN",
+		"routerVPNEchoCE",
+		"routerVPNStream",
+		"routerVPNBaseRTT",
+		"routerVPNWindowStart",
+		"routerVPNBudget",
+'''),
+            (b'''	stateSinkObject.Save(57, &e.terminateAtRestore)
+''', b'''	stateSinkObject.Save(57, &e.terminateAtRestore)
+	stateSinkObject.Save(58, &e.routerVPNOfferECN)
+	stateSinkObject.Save(59, &e.routerVPNReceiveECN)
+	stateSinkObject.Save(60, &e.routerVPNEchoCE)
+	stateSinkObject.Save(61, &e.routerVPNStream)
+	stateSinkObject.Save(62, &e.routerVPNBaseRTT)
+	stateSinkObject.Save(63, &e.routerVPNWindowStart)
+	stateSinkObject.Save(64, &e.routerVPNBudget)
+'''),
+            (b'''	stateSourceObject.Load(57, &e.terminateAtRestore)
+''', b'''	stateSourceObject.Load(57, &e.terminateAtRestore)
+	stateSourceObject.Load(58, &e.routerVPNOfferECN)
+	stateSourceObject.Load(59, &e.routerVPNReceiveECN)
+	stateSourceObject.Load(60, &e.routerVPNEchoCE)
+	stateSourceObject.Load(61, &e.routerVPNStream)
+	stateSourceObject.Load(62, &e.routerVPNBaseRTT)
+	stateSourceObject.Load(63, &e.routerVPNWindowStart)
+	stateSourceObject.Load(64, &e.routerVPNBudget)
+'''),
             (b'''		"dispatcher",
 	}
 }

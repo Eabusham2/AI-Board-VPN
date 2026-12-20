@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/routervpn/mobiletor"
 	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
@@ -152,6 +153,11 @@ func (u *routerVPNLabUplink) DialContext(ctx context.Context, network string, ds
 		_ = conn.Close()
 		return nil, net.ErrClosed
 	}
+	if udp, ok := conn.(*net.UDPConn); ok {
+		if raw, err := udp.SyscallConn(); err == nil {
+			mobiletor.DarwinDatagramHeadroom(raw)
+		}
+	}
 	u.used.Store(true)
 	return u.observe(conn), nil
 }
@@ -184,6 +190,7 @@ func (p *routerVPNLabPacket) WriteTo(b []byte, to net.Addr) (int, error) {
 }
 
 func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTransportReport) {
+	r.Component = m.Component
 	r.Mode, r.Phase, r.Streams = m.Mode, m.Phase, m.Streams
 	plan, err := m.MeasurementGraph("darwin")
 	if err != nil {
@@ -288,7 +295,7 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		r.Fail("startup")
 		return
 	}
-	exit, ok := instance.Outbound().Outbound("proxy")
+	exit, ok := instance.Outbound().Outbound(plan.ProbeTag)
 	if !ok || exit == nil || exit == u {
 		r.Fail("routing")
 		return

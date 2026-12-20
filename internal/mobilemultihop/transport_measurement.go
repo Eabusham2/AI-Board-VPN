@@ -8,6 +8,7 @@ import (
 // TransportMeasurement is a single, process-local Speed Lab request. The node
 // constructor input contains private material and must travel only over stdin.
 type TransportMeasurement struct {
+	Component    string `json:"component,omitempty"`
 	EnrolledHost string `json:"enrolled_host"`
 	Mode         string `json:"mode"`
 	Phase        string `json:"phase"`
@@ -30,6 +31,7 @@ func (m TransportMeasurement) Validate() error {
 	if peerErr != nil || !peer.Is4() || !peer.IsGlobalUnicast() || peer.String() != m.EnrolledHost ||
 		err != nil || !ip.Is4() || !ip.IsPrivate() || ip.String() != m.Host ||
 		(m.Mode != "direct" && !NodeProfileMode(m.Mode)) ||
+		(m.Component != "" && (!MAXMode(m.Mode) || (m.Component != "carrier" && m.Component != "middle"))) ||
 		(m.Phase != "check" && m.Phase != "speed" && m.Phase != "stability") ||
 		(m.Streams != 1 && m.Streams != 2 && m.Streams != 4 && m.Streams != 8) ||
 		m.Seconds < 2 || m.Seconds > 12 {
@@ -55,6 +57,7 @@ func (m TransportMeasurement) Validate() error {
 const MeasurementUplink = "routervpn-speed-lab-uplink"
 
 type MeasurementPlan struct {
+	ProbeTag string
 	Config   map[string]any
 	Feedback LinuxLayerFeedback
 	Physical []PhysicalEgress
@@ -95,7 +98,21 @@ func (m TransportMeasurement) MeasurementGraph(targetOS string) (*MeasurementPla
 	if tun["type"] != "tun" || tun["tag"] != cap.TUNTag {
 		return nil, ErrTransportMeasurement
 	}
-	plan := &MeasurementPlan{Config: cfg, Feedback: linuxLayerFeedback(node.Config(), mode)}
+	plan := &MeasurementPlan{Config: cfg, Feedback: linuxLayerFeedback(node.Config(), mode), ProbeTag: "proxy"}
+	// Optional adjacent controls address the actual carrier and wrapped
+	// middle of the already authenticated MAX instance. Always start the
+	// full node, including Rosenpass. No synthetic profile or open proxy.
+	if m.Component != "" {
+		if node.profile["auto_require_pq"] == true || len(cap.PhysicalRoots) != 1 || cap.PhysicalRoots[0].Tag != MAXOuterTag {
+			return nil, ErrTransportMeasurement
+		}
+		switch m.Component {
+		case "carrier":
+			plan.ProbeTag = MAXOuterTag
+		case "middle":
+			plan.ProbeTag = MAXShadowsocksTag
+		}
+	}
 	if len(cap.PhysicalRoots) == 1 {
 		plan.Root = cap.PhysicalRoots[0].Tag
 	}

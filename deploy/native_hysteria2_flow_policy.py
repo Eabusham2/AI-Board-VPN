@@ -29,6 +29,25 @@ HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b0218
 SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
+
+# Public Hysteria2 server builds use OWNER.HY2 unchanged. For native masked
+# clients, start with credit for a short burst. The QUIC implementation
+# increases the windows as data is consumed, up to its original ceilings.
+# Keep explicit limits and specialized transports on their selected policy.
+CLIENT_SOURCE = 'hysteria2/client.go'
+BASE_PAIR = OWNER.previous_module_copy(HY2)
+HY2['upgrade_from'] = (BASE_PAIR, CLIENT_SOURCE)
+HY2['patches'][CLIENT_SOURCE] += (
+    ('''	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+''', '''	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	if options.SalamanderPassword != "" && options.GeckoPassword == "" && options.RealmOptions == nil &&
+		len(options.ServerPorts) == 0 && options.SendBPS == 0 && options.ReceiveBPS == 0 &&
+		options.QUICOptions.StreamReceiveWindow == 0 && options.QUICOptions.ConnectionReceiveWindow == 0 {
+		quicConfig.InitialStreamReceiveWindow = min(256<<10, quicConfig.MaxStreamReceiveWindow)
+		quicConfig.InitialConnectionReceiveWindow = min(1<<20, quicConfig.MaxConnectionReceiveWindow)
+	}
+'''),
+)
 MODULES = (OWNER.QUIC, HY2)
 
 EDITS = (
@@ -527,6 +546,7 @@ def upgrade_pair(vendor, spec):
     if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
+        OWNER.prepare_existing(spec, vendor/spec['copy'])
         OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
         if path.read_bytes() != before:
             raise ValueError('Hysteria2 outbound changed during upgrade')
@@ -536,6 +556,7 @@ def upgrade_pair(vendor, spec):
         raise ValueError('Unexpected previous Hysteria2 flow helper')
     helper.write_bytes(template)
     try:
+        OWNER.prepare_existing(spec, vendor/spec['copy'])
         OWNER.verify(vendor, modules=(OWNER.QUIC, spec))
         if path.read_bytes() != before:
             raise ValueError('Hysteria2 outbound changed during upgrade')
@@ -548,6 +569,8 @@ def upgrade_pair(vendor, spec):
 
 def prepare(vendor):
     vendor, path, expected, template, prepared, upgrading = plan(vendor)
+    if prepared:
+        OWNER.prepare_existing(HY2, vendor/HY2['copy'])
     if prepared or upgrading and upgrade_pair(vendor, HY2):
         verify(vendor)
         return

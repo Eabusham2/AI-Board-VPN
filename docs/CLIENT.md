@@ -229,6 +229,14 @@ Use `direct` exclusively as the matching LAN control. Each other mode
 requires its authenticated app outbound. A failed tunnel cannot fall back
 to the direct measurement.
 
+For an explicit MAX mode, a separate diagnostic can set `test.component`
+to `carrier` or `middle` to measure the corresponding authenticated
+outbound in the running graph. The rest of the node still starts and
+negotiates its keys. Test traffic through a component omits the layers
+above it. The result identifies this narrower measurement. Leave the field
+absent for full transport tests. A profile requiring PQ cannot select a
+partial path.
+
 This check does not start a system VPN or protect other applications.
 It requires LAN access enabled and the test profile's kill switch, app
 routing, optional local services and extra start layer off. It preserves

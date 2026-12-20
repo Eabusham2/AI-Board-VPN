@@ -37,6 +37,9 @@ func (q macTransportTest) modes() ([]string, error) {
 		return nil, mobilemultihop.ErrTransportMeasurement
 	}
 	if q.Test.Mode == "all" {
+		if q.Test.Component != "" {
+			return nil, mobilemultihop.ErrTransportMeasurement
+		}
 		var result []string
 		for _, v := range desktopNodeALLCandidates([]string{q.Base}) {
 			result = append(result, v.RuntimeID)
@@ -151,12 +154,13 @@ func runMacTransportLab() error {
 			return errors.New("the native measurement did not retire normally")
 		}
 		var receipt struct {
-			Mode    string `json:"mode"`
-			Phase   string `json:"phase"`
-			OK      bool   `json:"ok"`
-			Failure string `json:"failure"`
+			Component string `json:"component"`
+			Mode      string `json:"mode"`
+			Phase     string `json:"phase"`
+			OK        bool   `json:"ok"`
+			Failure   string `json:"failure"`
 		}
-		if output.Len() > 1<<20 || json.Unmarshal(output.Bytes(), &receipt) != nil || receipt.Mode != mode || receipt.Phase != spec.Phase {
+		if output.Len() > 1<<20 || json.Unmarshal(output.Bytes(), &receipt) != nil || receipt.Mode != mode || receipt.Component != spec.Component || receipt.Phase != spec.Phase {
 			return errors.New("measurement receipt unavailable")
 		}
 		// Retry only a clean, failed startup of the other authenticated ALL carrier.
