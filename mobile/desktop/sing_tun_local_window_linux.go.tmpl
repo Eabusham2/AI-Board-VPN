@@ -22,8 +22,9 @@ func (t *NativeTun) routervpnLocalWindow(s *System, accepted net.Conn) {
 	if s.ctx == nil || s.ctx.Value(routervpnLocalWindowKey{}) != true ||
 		s.tun != t || s.tunName != "router-vpn" || s.netNs != "" ||
 		t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration ||
-		t.options.GSO || t.options.NetNs != "" || t.options.Name != s.tunName ||
-		s.mtu < 1280 || s.mtu > 1500 || t.vnetHdr {
+		t.options.NetNs != "" || t.options.Name != s.tunName ||
+		s.mtu < 1280 || s.mtu > 1500 ||
+		(t.options.GSO || t.vnetHdr) && !t.routervpnNaiveTCPActive(s) {
 		return
 	}
 	conn, ok := accepted.(*net.TCPConn)
@@ -94,4 +95,29 @@ func (c *routervpnReplyCache) rewrite(ip header.IPv4, tcp header.TCP, session *T
 	}
 	ip.SetChecksum(^checksum.Combine(ipSum, entry.ipDelta))
 	tcp.SetChecksum(^checksum.Combine(tcpSum, entry.tcpDelta))
+}
+
+type routervpnNaiveTCPKey struct{}
+
+// RouterVPNWithNaiveTCP is bound to the validated node graph lifetime.
+// MTU replacement gets a new startup context but keeps that lifetime.
+func RouterVPNWithNaiveTCP(ctx context.Context, mode, start string) context.Context {
+	if mode == "naive-h2" && (start == "" || start == "off") &&
+		ctx.Value(routervpnLocalWindowKey{}) == true {
+		return context.WithValue(ctx, routervpnNaiveTCPKey{}, true)
+	}
+	return ctx
+}
+
+func (t *NativeTun) routervpnNaiveTCPActive(s *System) bool {
+	return t.routervpnNaiveVNET && t.vnetHdr && s.tun == t &&
+		s.ctx != nil && s.ctx.Value(routervpnNaiveTCPKey{}) == true &&
+		s.mtu >= 1280 && s.mtu <= 1500
+}
+
+// Only increase backing capacity. Keep the read length at the real MTU,
+// with enough room for sing-tun to append one more full segment and
+// account for its second virtio prefix check. No extra packet slots.
+func (t *NativeTun) routervpnPairReturns(s *System) bool {
+	return t.routervpnNaiveTCPActive(s) && s.frontHeadroom == virtioNetHdrLen
 }

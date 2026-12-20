@@ -48,6 +48,13 @@ def system_reader_patch(raw):
     if raw.count(original) != 1:
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
     edits = (
+        (b'\tfor i := range packetBuffers {\n\t\tpacketBuffers[i] = make([]byte, s.mtu+s.frontHeadroom)', b"""	slotLen := s.mtu + s.frontHeadroom
+	slotCap := slotLen
+	if link, ok := linuxTUN.(interface{ routervpnPairReturns(*System) bool }); ok && link.routervpnPairReturns(s) {
+		slotCap += slotLen
+	}
+	for i := range packetBuffers {
+		packetBuffers[i] = make([]byte, slotLen, slotCap)"""),
         (b'type System struct {', b'type System struct {\n\troutervpnReply4      func(header.IPv4, header.TCP, *TCPSession)'),
         (b'\tpacketBuffer := make([]byte, s.mtu+PacketOffset)', b"""	if link, ok := s.tun.(interface {
 		routervpnStreamReplies(*System) func(header.IPv4, header.TCP, *TCPSession)
@@ -133,7 +140,10 @@ def linux_retirement_patch(raw):
             end = len(raw)
         raw = raw[:start]+body+raw[end:]
 
-    replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool')
+    replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool\n\troutervpnNaiveVNET bool')
+    # Preserve UDP and DNS datagram boundaries for the Naive TCP path.
+    replace(b'\t} else {\n\t\terr = setUDPOffload(t.tunFd)',
+            b'\t} else if t.routervpnNaiveVNET {\n\t\tt.gro.disableUDPGRO()\n\t} else {\n\t\terr = setUDPOffload(t.tunFd)')
     # Only the locally owned Linux virtual interface can receive this callback.
     replace(b'\t\terr := handleGRO(buffers, offset, t.tcpGROTable, t.udpGROTable, t.gro, &t.gsoToWrite)',
             b'\t\tif take := t.routervpnPressure; take != nil && offset >= virtioNetHdrLen && t.options.RouterVPNNetworkLifetime.Err() == nil {\n'

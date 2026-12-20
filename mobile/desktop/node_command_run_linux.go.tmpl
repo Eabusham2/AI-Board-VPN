@@ -383,6 +383,16 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 			}
 			if !hints.PacketExit {
 				graph = tun.RouterVPNWithStreamReplies(graph, meta.Mode, meta.StartLayer)
+				// Only the sealed bare Naive node's single system TUN may
+				// request TCP offload. Imported and chained graphs stay scalar.
+				if len(parsed.Inbounds) == 1 && parsed.Inbounds[0].Type == "tun" &&
+					parsed.Inbounds[0].Tag == capture.TUNTag && capture.TUNTag == meta.TUNTag {
+					if opt, ok := parsed.Inbounds[0].Options.(*option.TunInboundOptions); ok && opt != nil &&
+						opt.Stack == "system" && opt.InterfaceName == "router-vpn" &&
+						opt.AutoRoute && !opt.AutoRedirect && opt.Platform == nil && opt.NetNs == "" && !opt.GSO {
+						graph = tun.RouterVPNWithNaiveTCP(graph, meta.Mode, meta.StartLayer)
+					}
+				}
 			}
 			if hints.PacketStream && capture.LinuxMAXTCPFeedback {
 				graph = tun.RouterVPNWithMAXRouteWindow(graph)

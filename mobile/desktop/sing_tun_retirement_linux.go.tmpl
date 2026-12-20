@@ -74,6 +74,27 @@ type routerVPNLinuxRetirement struct {
 	absent   func(context.Context) error
 }
 
+// Try VNET only for a protected local system forwarder. A failed open
+// may retry without headers only before the kernel assigned a descriptor.
+// A partial constructor must retain its original descriptor and flags.
+func routervpnOpenNaiveTCP(o Options, openTun func(string, bool) (int, error)) (int, bool, error) {
+	life := o.RouterVPNNetworkLifetime
+	probe := !o.GSO && o.Name == "router-vpn" && o.AutoRoute && !o.EXP_ExternalConfiguration &&
+		o.FileDescriptor == 0 && o.NetNs == "" && o.MTU >= 1280 && o.MTU <= 1500 &&
+		life != nil && life.Value(routervpnNaiveTCPKey{}) == true &&
+		life.Value(routervpnLocalWindowKey{}) == true && life.Value(routerVPNRouteECNKey{}) == nil &&
+		life.Value(routerVPNMAXRouteKey{}) == nil && o.RouterVPNNetworkContext != nil
+	fd, err := openTun(o.Name, o.GSO || probe)
+	if probe && fd < 0 && (errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY)) {
+		if canceled := errors.Join(life.Err(), o.RouterVPNNetworkContext.Err()); canceled != nil {
+			return -1, false, canceled
+		}
+		fd, err = openTun(o.Name, false)
+		return fd, false, err
+	}
+	return fd, probe && fd >= 0, err
+}
+
 func routervpnNewLinuxNative(options Options) (Tun, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -98,7 +119,10 @@ func routervpnNewLinuxNative(options Options) (Tun, error) {
 		return t, err
 	}
 	t.routervpnNetwork.nonce = hex.EncodeToString(nonce[:])
-	t.tunFd, err = open(options.Name, options.GSO)
+	t.tunFd, t.routervpnNaiveVNET, err = routervpnOpenNaiveTCP(options, open)
+	if t.routervpnNaiveVNET {
+		t.options.GSO = true // Preserve the actual constructor flags for retirement.
+	}
 	openErr := err
 	if t.tunFd < 0 {
 		return t, err
@@ -133,6 +157,9 @@ func routervpnNewLinuxNative(options Options) (Tun, error) {
 		return t, err
 	}
 	err = t.configure(link)
+	if err == nil && t.routervpnNaiveVNET && (!t.vnetHdr || t.readRawConn == nil) {
+		return t, errors.New("native Naive TCP offload did not initialize")
+	}
 	return t, err
 }
 
@@ -1351,6 +1378,10 @@ func (t *NativeTun) UpdateRouteOptions(options Options) error {
 		defer func() { t.options.RouterVPNNetworkContext = originalContext }()
 		options.RouterVPNNetworkContext = ctx
 		options.RouterVPNNetworkLifetime = originalLifetime
+		if t.routervpnNaiveVNET {
+			// A route-only update never reopens the original descriptor.
+			options.GSO = true
+		}
 		return t.routervpnLinuxUpdateOriginal(options)
 	})
 }
