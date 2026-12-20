@@ -6,7 +6,8 @@ Del during a failed handshake or shutdown. Move only that clear into the same
 critical section. Keep callback execution and DelSync's joined lifetime intact.
 The original GRO splitter must also retain each datagram's ancillary data so a
 wildcard peer replies from the actual address on which it received the packet.
-The private module copy reverses both exact edits to verify the complete original
+Worker-local S4 padding and atomic packet-size observations use the same logic
+as the server. The private copy reverses the edits to verify the complete original
 Go h1 checksum. Neither the module cache nor unrelated replacements are changed.
 """
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,70 @@ VERSION = 'v3.1.20260814'
 SUM = 'h1:l2AhBD+sFycU8Im81n/bZORMxW7fWtlZJEuJ4Hh0+z0='
 COPY = 'routervpn-patched-amnezia'
 PREFIX = MODULE + '@' + VERSION + '/'
+# Shared with the separately pinned server. Only the data packet prefix
+# uses this buffer. Handshakes, keys, random trailers and nonces are untouched.
+SEND_SETUP_OLD = b'func (device *Device) RoutineEncryption(id int) {\n\tvar nonce [chacha20poly1305.NonceSize]byte\n'
+SEND_SETUP_NEW = SEND_SETUP_OLD + b'''
+\t// Each worker consumes independent bytes from the OS CSPRNG in batches.
+\t// S4 remains unchanged on the wire, including when updated at runtime.
+\tvar paddingRandom [4096]byte
+\tpaddingRandomOffset := len(paddingRandom)
+'''
+SEND_FILL_OLD = b'\t\t\t// fill crypto padding\n\t\t\tcrypt := elem.buffer[:elem.padding]\n\t\t\trand.Read(crypt)\n'
+SEND_FILL_NEW = b'''\t\t\t// fill crypto padding
+\t\t\tcrypt := elem.buffer[:elem.padding]
+\t\t\tif len(crypt) > len(paddingRandom) {
+\t\t\t\trand.Read(crypt)
+\t\t\t} else {
+\t\t\t\tif paddingRandomOffset+len(crypt) > len(paddingRandom) {
+\t\t\t\t\trand.Read(paddingRandom[:])
+\t\t\t\t\tpaddingRandomOffset = 0
+\t\t\t\t}
+\t\t\t\tpaddingRandomOffset += copy(crypt, paddingRandom[paddingRandomOffset:])
+\t\t\t}
+'''
+
+WINDOW = b'''func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {'''
+OBSERVE = b'''func (peer *Peer) observeUDPWindow(size uint32) {
+	for prev := peer.udpWindow.Load(); size > prev; prev = peer.udpWindow.Load() {
+		if peer.udpWindow.CompareAndSwap(prev, size) {
+			return
+		}
+	}
+}
+
+''' + WINDOW
+
+
+def window_edit(peer):
+    return (b'\t\t\tif ' + peer + b'.udpWindow.Load() < udpWindow {\n\t\t\t\t' +
+            peer + b'.udpWindow.Store(udpWindow)\n\t\t\t}',
+            b'\t\t\t' + peer + b'.observeUDPWindow(udpWindow)')
+
+
+WORKERS = {
+    'device/send.go': ('4a303d261e3cb142f7b6f2123c0610af3cc74c1f', (
+        (SEND_SETUP_OLD, SEND_SETUP_NEW), (SEND_FILL_OLD, SEND_FILL_NEW), window_edit(b'elem.peer'),
+    )),
+    'device/receive.go': ('ec29b1a2501ce08263e42b538d2e485cb3a2d4ff', (window_edit(b'peer'),)),
+    'device/peer.go': ('2bcb16c33f379f5d2ab47f461eba2a42aa68ead6', ((WINDOW, OBSERVE),)),
+}
+
+
+def worker_source(relative, data, *, reverse=False):
+    blob, changes = WORKERS[relative]
+    if not reverse and git_blob(data) != blob:
+        raise ValueError('Pinned AWG packet worker changed: ' + relative)
+    for old, new in (reversed(changes) if reverse else changes):
+        before, after = (new, old) if reverse else (old, new)
+        if data.count(before) != 1:
+            raise ValueError('AWG packet worker boundary changed: ' + relative)
+        data = data.replace(before, after, 1)
+    if reverse and git_blob(data) != blob:
+        raise ValueError('Unexpected changes to AWG packet worker: ' + relative)
+    return data
+
+
 TIMER = 'device/timers.go'
 BLOB = '4a5499db8ec734dfa421ac1b892782e33ae6ac3a'
 OLD = b'\t\tduration := timer.duration\n\t\ttimer.modifyingLock.Unlock()\n\t\ttimer.duration = 0\n'
@@ -98,10 +163,11 @@ def safe_relative(relative):
             '..' not in parts.parts and not any(c in relative for c in ('\\', ':', '\n', '\r')))
 
 
-def verify_tree(directory):
+def verify_tree(directory, *, allow_previous=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared AWG timers must belong to a private directory')
     rows, total, count, tested = [], 0, 0, False
+    previous = set()
     expected_test = test_source()
     for path in sorted(directory.rglob('*')):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):
@@ -124,9 +190,17 @@ def verify_tree(directory):
             data = original(data)
         elif relative == BIND:
             data = original_bind(data)
+        elif relative in WORKERS:
+            if allow_previous and git_blob(data) == WORKERS[relative][0]:
+                previous.add(relative)
+            else:
+                data = worker_source(relative, data, reverse=True)
         rows.append((PREFIX + relative, hashlib.sha256(data).hexdigest()))
     if not tested or h1(rows) != SUM:
         raise ValueError('Prepared AWG module differs from its exact pinned corrections')
+    if previous and previous != set(WORKERS):
+        raise ValueError('Partially upgraded AWG workers')
+    return bool(previous)
 
 
 def extract_verified(archive, target):
@@ -156,7 +230,13 @@ def extract_verified(archive, target):
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open('xb') as output:
-                output.write(patch(data) if relative == TIMER else patch_bind(data) if relative == BIND else data)
+                if relative == TIMER:
+                    data = patch(data)
+                elif relative == BIND:
+                    data = patch_bind(data)
+                elif relative in WORKERS:
+                    data = worker_source(relative, data)
+                output.write(data)
         if h1(rows) != SUM:
             raise ValueError('Downloaded AWG archive does not match the pinned h1 checksum')
     with (target / TEST).open('xb') as output:
@@ -184,7 +264,16 @@ def prepare(vendor, go='go', *, env=None):
     module_plan(vendor, go, env=env)
     target = vendor / COPY
     if target.exists() or target.is_symlink():
-        verify_tree(target)
+        # Upgrade only an intact previous copy in this disposable core. All
+        # digests and ownership checks run before the first file is replaced.
+        if verify_tree(target, allow_previous=True):
+            with tempfile.TemporaryDirectory(prefix='.routervpn-worker-', dir=vendor) as temporary:
+                for name in WORKERS:
+                    staged = Path(temporary) / Path(name).name
+                    staged.write_bytes(worker_source(name, (target / name).read_bytes()))
+                for name in WORKERS:
+                    (Path(temporary) / Path(name).name).replace(target / name)
+            verify_tree(target)
     else:
         info = json.loads(subprocess.check_output(
             [go, 'mod', 'download', '-json', MODULE + '@' + VERSION], cwd=vendor, env=env, text=True))
@@ -196,7 +285,7 @@ def prepare(vendor, go='go', *, env=None):
             extract_verified(Path(info['Zip']), staged)
             staged.rename(target)
     subprocess.run([go, 'mod', 'edit', '-replace=' + MODULE + '@' + VERSION + '=./' + COPY], cwd=vendor, env=env, check=True)
-    print('Prepared checksum-verified AWG timer synchronization and UDP control preservation:', VERSION)
+    print('Prepared checksum-verified AWG timers, UDP control, S4 worker batches and packet windows:', VERSION)
 
 
 def verify(vendor, go='go', *, env=None):

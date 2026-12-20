@@ -15,29 +15,11 @@ REVISION = '08fe3d33bbb116be09a6183d02609311b8b0c9e8'
 TIMER_BLOB = 'bebe4ea48b9d9bcd93b585227c4ffd8f564490f0'
 SEND = 'device/send.go'
 SEND_BLOB = '938d8c258da722abdfd9f72a72f05168d72db68f'
-SEND_SETUP_OLD = b'func (device *Device) RoutineEncryption(id int) {\n\tvar nonce [chacha20poly1305.NonceSize]byte\n'
-SEND_SETUP_NEW = SEND_SETUP_OLD + b'''
-\t// Each worker consumes independent bytes from the OS CSPRNG in batches.
-\t// S4 remains unchanged on the wire, including when updated at runtime.
-\tvar paddingRandom [4096]byte
-\tpaddingRandomOffset := len(paddingRandom)
-'''
-SEND_FILL_OLD = b'\t\t\t// fill crypto padding\n\t\t\tcrypt := elem.buffer[:elem.padding]\n\t\t\trand.Read(crypt)\n'
-SEND_FILL_NEW = b'''\t\t\t// fill crypto padding
-\t\t\tcrypt := elem.buffer[:elem.padding]
-\t\t\tif len(crypt) > len(paddingRandom) {
-\t\t\t\trand.Read(crypt)
-\t\t\t} else {
-\t\t\t\tif paddingRandomOffset+len(crypt) > len(paddingRandom) {
-\t\t\t\t\trand.Read(paddingRandom[:])
-\t\t\t\t\tpaddingRandomOffset = 0
-\t\t\t\t}
-\t\t\t\tpaddingRandomOffset += copy(crypt, paddingRandom[paddingRandomOffset:])
-\t\t\t}
-'''
 _spec = importlib.util.spec_from_file_location('server_awg_timer_patch', ROOT / 'deploy/prepare-amnezia-timers.py')
 TIMERS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(TIMERS)
+SEND_SETUP_OLD, SEND_SETUP_NEW = TIMERS.SEND_SETUP_OLD, TIMERS.SEND_SETUP_NEW
+SEND_FILL_OLD, SEND_FILL_NEW = TIMERS.SEND_FILL_OLD, TIMERS.SEND_FILL_NEW
 
 
 def regular(path, maximum):

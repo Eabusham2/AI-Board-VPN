@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/mobilemultihop"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/nativeopenvpn"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/spf13/cobra"
@@ -890,6 +891,27 @@ func routerVPNRunNodeMTUTypedFamiliesCapturedPurpose(parent context.Context, dir
 	options, err := SJ.UnmarshalExtendedContext[option.Options](ctx, raw)
 	if err != nil {
 		return routerVPNNodeFailure("configuration", err)
+	}
+	// A Linux node launched through the standard wrapper has no retained
+	// physical policy. Only the original, digest-bound MAX graph can use
+	// its already-authenticated packet writer. Keep the normal startup
+	// proofs below and never infer a route permission from these hints.
+	if runtime.GOOS == "linux" && physicalPolicy == nil && journal == nil {
+		captureRaw, readErr := files.read("capture.json", 64<<10)
+		var capture struct {
+			NodeID     string `json:"node_id"`
+			ProfileID  string `json:"profile_id"`
+			Mode       string `json:"mode"`
+			StartLayer string `json:"start_layer"`
+			Config     string `json:"config_sha256"`
+		}
+		if readErr == nil && json.Unmarshal(captureRaw, &capture) == nil && capture.Config == config &&
+			capture.ProfileID != "" && files.current("capture.json") && files.current("sing-box.json") {
+			if owner := mobilemultihop.LinuxStandardMAXOwner(raw, capture.Mode, capture.NodeID, capture.StartLayer); owner != "" {
+				ctx = wireguard.RouterVPNWithReadyPackets(ctx, owner)
+			}
+		}
+		clear(captureRaw)
 	}
 	options.Log = &option.LogOptions{Disabled: true}
 	for _, existing := range routerVPNExternalConstructed(ctx) {

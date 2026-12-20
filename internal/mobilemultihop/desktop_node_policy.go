@@ -260,9 +260,7 @@ func deriveDesktopNodePolicyCapture(original *NodeProfile, inputs desktopNodePol
 	}
 	// Apply the local preference only after validating the original graph.
 	// Record the resulting transport in both the root and graph digests.
-	pairH3 := targetOS == "darwin" && original.profile["mac_naive_h3_parallel"] == true ||
-		targetOS == "linux" && original.profile["linux_naive_h3_parallel"] == true
-	if pairH3 && (meta.Mode == "naive-h3" || meta.Mode == "custom") {
+	if original.desktopH3Pair(targetOS) {
 		if err := enableDesktopNaiveH3Pair(graph); err != nil {
 			return nil, err
 		}

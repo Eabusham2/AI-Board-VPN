@@ -14,8 +14,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
-	"github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing-box/routervpn/macosprocess"
+	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -155,8 +155,8 @@ func routerVPNRunDarwinNode(parent context.Context, control *routerVPNDarwinNode
 	if hints.StreamParent != "" && len(meta.Roots) == 1 {
 		graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
 	}
-	if hints.PacketStream {
-		graph = wireguard.RouterVPNWithReadyPackets(graph)
+	if hints.ReadyOwners[0] != "" {
+		graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
 	}
 	parsed.Log = &option.LogOptions{Disabled: true}
 	for _, previous := range routerVPNExternalConstructed(graph) {

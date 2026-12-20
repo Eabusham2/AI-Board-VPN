@@ -334,9 +334,9 @@ func prepareDesktopNodeLaunch(a *app, p common.RouterProfile, mode string) (*des
 	if err != nil {
 		return nil, err
 	}
-	var graph map[string]any
-	if json.Unmarshal([]byte(compiled.Config()), &graph) != nil {
-		return nil, errors.New("native compiler returned an invalid graph")
+	graph, err := compiled.DesktopLaunchGraph(runtime.GOOS)
+	if err != nil {
+		return nil, err
 	}
 	tun := graph["inbounds"].([]any)[0].(map[string]any)
 	if runtime.GOOS == "darwin" {

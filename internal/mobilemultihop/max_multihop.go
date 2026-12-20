@@ -93,6 +93,32 @@ func standaloneMAXGraph(config, mode, node, layer string) (map[string]any, map[s
 	return graph, base, outs, nil
 }
 
+// LinuxStandardMAXOwner is used by the standard native launcher after
+// verifying the staged configuration digest. Its ordinary app routes may
+// contain DNS and LAN rules, so validate only the packet path here. This
+// hint changes no routing, firewall authority, credential or dial target.
+func LinuxStandardMAXOwner(raw []byte, mode, node, layer string) string {
+	if !MAXMode(mode) {
+		return ""
+	}
+	var graph map[string]any
+	if exactJSON(raw, &graph, 4<<20) != nil {
+		return ""
+	}
+	route, _ := graph["route"].(map[string]any)
+	endpoints, _ := graph["endpoints"].([]any)
+	outputs, _ := graph["outbounds"].([]any)
+	tags := generatedMAXTags()
+	if route["final"] != tags.Root || len(endpoints) != 1 {
+		return ""
+	}
+	base, ok := endpoints[0].(map[string]any)
+	if !ok || multihoprelay.ValidateMAXChain(base, outputs, mode, node, layer, tags, "") != nil {
+		return ""
+	}
+	return tags.Root
+}
+
 // MAXMultihopBase returns a temporary graph-construction input. It is never a
 // runnable representation of the selected MAX mode: New rejects MAX metadata
 // until ComposeMAXMultihop restores and verifies all of the captured layers.

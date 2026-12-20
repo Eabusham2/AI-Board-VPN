@@ -171,10 +171,45 @@ func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 PREVIOUS_SIZE = BATCH_EDITS[-1][1].replace('return 8', 'return 4', 1)
 
 
+# A single native Box may own several packet endpoints. Preserve the two
+# previous complete projections for upgrades, then bind only the selected
+# endpoint handlers to the new batch reader.
+OWNER_EDITS = [
+ ('options.Context != nil && options.Context.Value(routerVPNReadyKey{}) == true',
+  'routerVPNReadyForHandler(options)'),
+ ('''type routerVPNReadyKey struct{}
+
+func RouterVPNWithReadyPackets(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNReadyKey{}, true)
+}''',
+  '''type routerVPNReadyKey string
+
+func RouterVPNWithReadyPackets(ctx context.Context, owners ...string) context.Context {
+	for _, tag := range owners {
+		if tag != "" {
+			ctx = context.WithValue(ctx, routerVPNReadyKey(tag), true)
+		}
+	}
+	return ctx
+}
+
+func routerVPNReadyForHandler(options DeviceOptions) bool {
+	owner, ok := options.Handler.(interface{ Tag() string })
+	if !ok || options.Context == nil || options.System {
+		return false
+	}
+	tag := owner.Tag()
+	return tag != "" && options.Context.Value(routerVPNReadyKey(tag)) == true
+}'''),
+]
+
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
+ for old,new in reversed(OWNER_EDITS):
+  if original.count(new)==1:original=original.replace(new,old,1)
  if original.count(PREVIOUS_SIZE)==1:original=original.replace(PREVIOUS_SIZE,BATCH_EDITS[-1][0],1)
  for old,new in reversed(REPLACEMENTS + BATCH_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
@@ -184,8 +219,12 @@ def patch(source):
  prior=fixed
  for old,new in BATCH_EDITS:fixed=fixed.replace(old,new,1)
  previous_full=fixed.replace(BATCH_EDITS[-1][1], PREVIOUS_SIZE, 1)
- if source not in (original,prior,previous_full,fixed):raise ValueError('Partial WireGuard stack delivery drain')
- return fixed
+ scoped=fixed
+ for old,new in OWNER_EDITS:
+  if scoped.count(old)!=1:raise ValueError('Missing WireGuard endpoint selection')
+  scoped=scoped.replace(old,new,1)
+ if source not in (original,prior,previous_full,fixed,scoped):raise ValueError('Partial WireGuard stack delivery drain')
+ return scoped
 
 def prepare(vendor):
  vendor=Path(vendor).resolve(strict=True)

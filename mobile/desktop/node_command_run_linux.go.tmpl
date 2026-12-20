@@ -379,8 +379,8 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 		if hints.StreamParent != "" && len(meta.Roots) == 1 {
 			graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
 		}
-		if hints.PacketStream {
-			graph = wireguard.RouterVPNWithReadyPackets(graph)
+		if hints.ReadyOwners[0] != "" {
+			graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
 		}
 		// Keep operating-system routing and offload changes restricted to
 		// the captured protected node, as before.

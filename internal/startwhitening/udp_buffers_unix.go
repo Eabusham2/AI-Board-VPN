@@ -2,11 +2,25 @@
 
 package startwhitening
 
-import "syscall"
+import (
+	"runtime"
+	"syscall"
+)
 
 func setUDPBuffers(fd uintptr) error {
-	if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, UDPSocketBufferBytes); err != nil {
-		return err
+	for _, option := range [...]int{syscall.SO_SNDBUF, syscall.SO_RCVBUF} {
+		if runtime.GOOS == "linux" {
+			// The platform callback runs first. Linux reports twice the
+			// requested bytes, so preserve a larger existing grant on each
+			// direction independently, including the protected tunnel socket.
+			current, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, option)
+			if err == nil && current >= 2*UDPSocketBufferBytes {
+				continue
+			}
+		}
+		if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, option, UDPSocketBufferBytes); err != nil {
+			return err
+		}
 	}
-	return syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, UDPSocketBufferBytes)
+	return nil
 }

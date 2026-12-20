@@ -11,6 +11,7 @@ import (
 type LinuxLayerFeedback struct {
 	PacketExit       bool
 	PacketStream     bool
+	ReadyOwners      [common.CustomTransportMaximum]string
 	DirectPacketMode string
 	StreamParent     string
 	StreamCarrier    string
@@ -111,6 +112,7 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 		}
 		hints.PacketExit = true
 	}
+	ready := 0
 	packet := false // Begin at the application's TCP side of the graph.
 	for i := 0; ; i++ {
 		if i >= len(nodes) {
@@ -129,6 +131,17 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			}
 		case "wireguard", AmneziaType, PQType:
 			packet = true
+			// A nested packet endpoint can use the same authenticated
+			// SS2022 writer even when an earlier proxy owns the app TCP
+			// connection. Only the adjacent endpoint owns this batch.
+			if lower, ok := nodes[next]; ok && lower.Type == "shadowsocks" &&
+				lower.UDPOverTCP != nil && lower.UDPOverTCP.Enabled && lower.UDPOverTCP.Version == 2 {
+				if ready >= len(hints.ReadyOwners) {
+					return LinuxLayerFeedback{}
+				}
+				hints.ReadyOwners[ready] = n.Tag
+				ready++
+			}
 			if i == 0 && next != "" && nodes[next].Type == common.DirectAESOutbound && nodes[next].Detour == "" {
 				switch n.Type {
 				case "wireguard":
