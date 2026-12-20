@@ -16,12 +16,30 @@ type PacketIO interface {
 	WritePacket([]byte, net.Addr) error
 	Close() error
 }
-type packet struct {
-	data []byte
-	addr net.Addr
-	err  error
+
+// PacketLease transfers an immutable, already validated datagram. Only the
+// queue owns the lease until a reader completes or the session retires.
+type PacketLease interface {
+	Bytes() []byte
+	Release()
 }
+type packetLeaseReader interface {
+	ReadPacketLease() (PacketLease, net.Addr, error)
+}
+
+type packet struct {
+	lease PacketLease
+	data  []byte
+	addr  net.Addr
+	err   error
+}
+
+// Small writes reuse their storage only after the authenticated writer
+// has returned. An abandoned in-flight request is never placed in the pool.
+var packetWrites = sync.Pool{New: func() any { return &packetWrite{reply: make(chan error, 1)} }}
+
 type packetWrite struct {
+	small [2048]byte
 	data  []byte
 	addr  net.Addr
 	reply chan error
@@ -41,30 +59,54 @@ type PacketConn struct {
 	once        sync.Once
 	closeErr    error
 	incoming    chan packet
-	outgoing    chan packetWrite
+	outgoing    chan *packetWrite
 	mu          sync.Mutex
 	read, write packetDeadline
 }
 
 func NewPacketConn(owner context.Context, transport PacketIO) *PacketConn {
 	ctx, cancel := context.WithCancel(owner)
-	p := &PacketConn{io: transport, ctx: ctx, cancel: cancel, incoming: make(chan packet, 16), outgoing: make(chan packetWrite, 16), read: packetDeadline{changed: make(chan struct{})}, write: packetDeadline{changed: make(chan struct{})}}
+	p := &PacketConn{io: transport, ctx: ctx, cancel: cancel, incoming: make(chan packet, 16), outgoing: make(chan *packetWrite, 16), read: packetDeadline{changed: make(chan struct{})}, write: packetDeadline{changed: make(chan struct{})}}
 	// Do not publish a callback handle before construction is complete.
-	go func() { <-ctx.Done(); p.Close() }()
+	go func() {
+		<-ctx.Done()
+		p.Close()
+		// Server cancellation can race a final successful enqueue. Only the
+		// consumer that actually takes a lease may release its storage.
+		for v := range p.incoming {
+			if v.lease != nil {
+				v.lease.Release()
+			}
+		}
+	}()
 	go p.readLoop()
 	go p.writeLoop()
 	return p
 }
 func (p *PacketConn) readLoop() {
 	defer close(p.incoming)
+	source, owned := p.io.(packetLeaseReader)
 	for {
-		b, a, e := p.io.ReadPacket()
+		var v packet
+		if owned {
+			v.lease, v.addr, v.err = source.ReadPacketLease()
+			if v.lease != nil {
+				v.data = v.lease.Bytes()
+			} else if v.err == nil {
+				v.err = io.ErrNoProgress
+			}
+		} else {
+			v.data, v.addr, v.err = p.io.ReadPacket()
+		}
 		select {
 		case <-p.ctx.Done():
+			if v.lease != nil {
+				v.lease.Release()
+			}
 			return
-		case p.incoming <- packet{b, a, e}:
+		case p.incoming <- v:
 		}
-		if e != nil {
+		if v.err != nil {
 			return
 		}
 	}
@@ -122,6 +164,9 @@ func (p *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			return 0, nil, os.ErrDeadlineExceeded
 		case v, ok := <-p.incoming:
 			stop()
+			if v.lease != nil {
+				defer v.lease.Release()
+			}
 			if !ok {
 				return 0, nil, io.EOF
 			}
@@ -139,8 +184,23 @@ func (p *PacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 	if len(b) > 65535 || a == nil {
 		return 0, io.ErrShortBuffer
 	}
-	w := packetWrite{data: append([]byte(nil), b...), addr: packetAddress{a.Network(), a.String()}, reply: make(chan error, 1)}
+	w := packetWrites.Get().(*packetWrite)
+	w.addr = packetAddress{a.Network(), a.String()}
+	if len(b) <= len(w.small) {
+		w.data = w.small[:len(b):len(b)]
+	} else {
+		w.data = make([]byte, len(b))
+	}
+	copy(w.data, b)
 	queued := false
+	defer func() {
+		if !queued {
+			clear(w.data)
+			w.data = nil
+			w.addr = nil
+			packetWrites.Put(w)
+		}
+	}()
 	for {
 		if p.ctx.Err() != nil {
 			return 0, net.ErrClosed
@@ -153,7 +213,7 @@ func (p *PacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 			return 0, os.ErrDeadlineExceeded
 		}
 		timeout, stop := timer(when)
-		var send chan packetWrite
+		var send chan *packetWrite
 		var reply <-chan error
 		if queued {
 			reply = w.reply
@@ -177,6 +237,7 @@ func (p *PacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 			stop()
 			queued = true
 		case e := <-reply:
+			queued = false
 			stop()
 			if e != nil {
 				return 0, e

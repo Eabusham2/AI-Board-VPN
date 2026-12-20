@@ -6,6 +6,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
@@ -29,6 +30,7 @@ type RouterVPNFlowPair struct {
 
 type routerVPNFlowEpoch struct {
 	active [routerVPNMaxTCPSlots]int // includes dials waiting for authentication
+	shared [routerVPNMaxTCPSlots]atomic.Bool
 	work   sync.WaitGroup
 	idle   [routerVPNMaxTCPSlots]*time.Timer
 }
@@ -106,6 +108,7 @@ func (p *RouterVPNFlowPair) DialConn(ctx context.Context, destination M.Socksadd
 	index := g.nextSlot(p.slots)
 	g.cancelIdle(index)
 	g.active[index]++
+	g.shared[index].Store(g.active[index] > 1)
 	g.work.Add(1)
 	p.mu.Unlock()
 	defer g.work.Done()
@@ -127,7 +130,14 @@ func (p *RouterVPNFlowPair) DialConn(ctx context.Context, destination M.Socksadd
 		p.release(g, index)
 		return nil, err
 	}
-	return &routerVPNLeasedStream{clientConn: conn.(*clientConn), pair: p, epoch: g, index: index}, nil
+	// Only a TCP-only slot with a separate UDP owner may return to
+	// upstream window growth. A second admission restores delay feedback
+	// on all active streams of this slot, including a dial still pending.
+	stream := conn.(*clientConn)
+	if runtime.GOOS == "darwin" && p.primary != nil && p.clients[index].udpDisabled {
+		stream.Stream.RouterVPNSharedCredit(&g.shared[index])
+	}
+	return &routerVPNLeasedStream{clientConn: stream, pair: p, epoch: g, index: index}, nil
 }
 
 // Give buffered FINs their original QUIC idle period. Only TCP-only
@@ -139,6 +149,7 @@ func (p *RouterVPNFlowPair) release(g *routerVPNFlowEpoch, index int) {
 		return
 	}
 	g.active[index]--
+	g.shared[index].Store(g.active[index] > 1)
 	if (index > 0 || p.primary != nil) && g.active[index] == 0 {
 		g.work.Add(1)
 		companion := p.clients[index]

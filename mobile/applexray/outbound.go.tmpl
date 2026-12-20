@@ -452,18 +452,29 @@ func (c *ownedConn) Close() error {
 // Unlike Xray's convenience UDP wrapper, this ray never truncates at buf.Size,
 // releases all pooled buffers, and is wrapped with real context/deadline control.
 type packetRay struct {
-	link    *transport.Link
-	dest    xnet.Destination
-	cancel  context.CancelFunc
-	stop    func() bool
-	release func()
-	once    sync.Once
-	readMu  sync.Mutex
-	writeMu sync.Mutex
-	pending xbuf.MultiBuffer
+	link      *transport.Link
+	dest      xnet.Destination
+	cancel    context.CancelFunc
+	stop      func() bool
+	release   func()
+	once      sync.Once
+	readMu    sync.Mutex
+	writeMu   sync.Mutex
+	pending   xbuf.MultiBuffer
+	writeName string
+	writeDest xnet.Destination
 }
 
 func (p *packetRay) ReadPacket() ([]byte, net.Addr, error) {
+	lease, addr, err := p.ReadPacketLease()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lease.Release()
+	return append([]byte(nil), lease.Bytes()...), addr, nil
+}
+
+func (p *packetRay) ReadPacketLease() (applexray.PacketLease, net.Addr, error) {
 	p.readMu.Lock()
 	defer p.readMu.Unlock()
 	for len(p.pending) == 0 {
@@ -477,25 +488,35 @@ func (p *packetRay) ReadPacket() ([]byte, net.Addr, error) {
 	packet := p.pending[0]
 	p.pending[0] = nil
 	p.pending = p.pending[1:]
-	defer packet.Release()
 	destination := p.dest
 	if packet.UDP != nil {
 		destination = *packet.UDP
 	}
 	// Payload endpoint names stay inside the encrypted route; no DNS call is made.
-	addr := M.ParseSocksaddr(destination.NetAddr())
-	return append([]byte(nil), packet.Bytes()...), addr, nil
+	if destination.Address != nil && destination.Address.Family().IsIP() {
+		if ip, ok := netip.AddrFromSlice(destination.Address.IP()); ok {
+			return packet, M.SocksaddrFrom(ip.Unmap(), uint16(destination.Port)), nil
+		}
+	}
+	return packet, M.ParseSocksaddr(destination.NetAddr()), nil
 }
 func (p *packetRay) WritePacket(data []byte, addr net.Addr) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	host, port, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return err
-	}
-	destination, err := xnet.ParseDestination("udp:" + net.JoinHostPort(host, port))
-	if err != nil {
-		return err
+	// Cache only the last successful parse. A different destination still
+	// takes the complete address validation path, with no host lookup.
+	name := addr.String()
+	destination := p.writeDest
+	if name == "" || name != p.writeName {
+		host, port, err := net.SplitHostPort(name)
+		if err != nil {
+			return err
+		}
+		destination, err = xnet.ParseDestination("udp:" + net.JoinHostPort(host, port))
+		if err != nil {
+			return err
+		}
+		p.writeName, p.writeDest = name, destination
 	}
 	buffer := xbuf.NewWithSize(int32(len(data)))
 	copy(buffer.Extend(int32(len(data))), data)

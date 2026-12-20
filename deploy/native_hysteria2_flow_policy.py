@@ -27,7 +27,8 @@ PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
 PAIR_HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
-HELPER_SHA256 = 'a845133c0cd3fdc1c2c8f918faf76e0ccd7ca585a75aff20290af2d6fe5f39cd'
+SLOTS_HELPER_SHA256 = 'a845133c0cd3fdc1c2c8f918faf76e0ccd7ca585a75aff20290af2d6fe5f39cd'
+HELPER_SHA256 = '984ce42fe1046c4d53b9377f2f3e77a69ffde83699eac786f5dda6c2eb2a0f4c'
 SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
 # The native client alone selects this policy. In particular, a delayed
 # RTT while the link is busy should not grant the sender more data on
@@ -156,6 +157,37 @@ OWNER.QUIC['patches']['flow_controller_base.go'] += (
 					needed = max(needed, probe)
 				}
 				if needed < current*3/4 && (pressure || elapsed > 3*goal) {"""),
+)
+
+
+# A protected TCP-only client can release its temporary queue constraint
+# when one stream owns the session. A new overlapping dial restores it.
+# The stream never consults application state while holding transport locks.
+SLOT_CREDIT = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (SLOT_CREDIT, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('	"sync"\n', '	"sync"\n	"sync/atomic"\n'),
+    ('type receiveFlowController struct {', '''// Attach only before the first application Read. Keep the controller
+// lock on installation. Load the epoch-specific flag without calling back
+// into the stream owner, which may itself be retiring the connection.
+func (s *Stream) RouterVPNSharedCredit(shared *atomic.Bool) {
+	if shared == nil || s == nil || s.receiveStr == nil || s.receiveStr.flowController == nil {
+		return
+	}
+	c := s.receiveStr.flowController
+	c.mutex.Lock()
+	if c.routerVPNAdaptive && c.routerVPNShared == nil && c.bytesRead == 0 {
+		c.routerVPNShared = shared
+	}
+	c.mutex.Unlock()
+}
+
+type receiveFlowController struct {
+	routerVPNShared *atomic.Bool'''),
+    ('	if c.routerVPNAdaptive {', '''	if c.routerVPNAdaptive && c.routerVPNShared != nil && !c.routerVPNShared.Load() {
+		c.routerVPNPressure = false
+		c.routerVPNRecent = 0
+	} else if c.routerVPNAdaptive {'''),
 )
 
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
@@ -760,11 +792,18 @@ def upgrade_stream_modules(vendor, spec, template):
     except ValueError:
         # The app may have skipped the preceding credit revision.
         # A partial or modified file never satisfies this full check.
-        OWNER.verify_tree(FIRST_CREDIT, directory)
-        OWNER.upgrade_prepared_file(OWNER.QUIC, FIRST_CREDIT, directory, 'flow_controller_base.go')
+        for prior in (DELAY_CREDIT, FIRST_CREDIT):
+            try:
+                OWNER.verify_tree(prior, directory)
+            except ValueError:
+                continue
+            OWNER.upgrade_prepared_file(OWNER.QUIC, prior, directory, 'flow_controller_base.go')
+            break
+        else:
+            raise
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(old).hexdigest() == PAIR_HELPER_SHA256:
+    if hashlib.sha256(old).hexdigest() in (SLOTS_HELPER_SHA256, PAIR_HELPER_SHA256):
         helper.write_bytes(template)
         try:
             OWNER.prepare_existing(spec, vendor/spec['copy'])
