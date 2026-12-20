@@ -650,6 +650,126 @@ func readConnectedFrame(in net.Conn, p []byte) (int, error) {
 	return io.ReadFull(in, p[:length])
 }'''),
 ))
+# The same authenticated UoT owner may hand a WG or AWG receiver all
+# complete frames already decoded in one record. Never wait for an extra
+# packet. Leave generic, variable-destination and DNS readers untouched.
+CONNECTED_UOT_FILES = UOT_FILES
+_uot_blob, _uot_edits = CONNECTED_UOT_FILES['common/uot/conn.go']
+UOT_FILES = dict(CONNECTED_UOT_FILES)
+UOT_FILES['common/uot/conn.go'] = (_uot_blob, _uot_edits + (
+    ('import (\n', 'import (\n\t"context"\n'),
+    ('func readConnectedFrame(in net.Conn, p []byte)', 'func readConnectedFrame(in io.Reader, p []byte)'),
+    ('type Conn struct {\n', '''type Conn struct {
+	recordMu sync.Mutex
+	records *connectedRecordReader
+	retired bool
+'''),
+    ('''func (c *Conn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+''', '''// RouterVPNConnectedReader transfers the exclusive read side of this
+// freshly dialed association to a single bind generation. Each hold in
+// pending is the authenticated reader's original buffer, never a new
+// receive queue. A generation retains at most one record.
+func (c *Conn) RouterVPNConnectedReader(ctx context.Context, peer netip.AddrPort) func([][]byte, []int) (int, error) {
+	if ctx == nil || ctx.Done() == nil || ctx.Err() != nil || c.destination.AddrPort() != peer {
+		return nil
+	}
+	c.recordMu.Lock()
+	defer c.recordMu.Unlock()
+	if c.retired || c.records != nil {return nil}
+	owner, ok := c.fixedOwner().(interface{ CreateReadWaiter() (N.ReadWaiter, bool) })
+	if !ok {
+		return nil
+	}
+	waiter, ok := owner.CreateReadWaiter()
+	if !ok || waiter == nil || waiter.InitializeReadWaiter(N.ReadWaitOptions{}) {
+		return nil
+	}
+	r := &connectedRecordReader{waiter:waiter, ctx:ctx}
+	c.records = r
+	return r.read
+}
+
+// Close the original stream first so a pending authenticated read wakes,
+// then join and release the final record before returning to the bind.
+func (c *Conn) Close() error {
+	c.recordMu.Lock()
+	c.retired = true
+	r := c.records
+	c.recordMu.Unlock()
+	err := c.Conn.Close()
+	if r != nil {r.stop()}
+	return err
+}
+
+type connectedRecordReader struct {
+	mu sync.Mutex
+	waiter N.ReadWaiter
+	ctx context.Context
+	pending *buf.Buffer
+	terminal error
+}
+
+func (r *connectedRecordReader) discard() {
+	if r.pending != nil {
+		clear(r.pending.Bytes())
+		r.pending.Release()
+		r.pending = nil
+	}
+}
+
+func (r *connectedRecordReader) stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.discard()
+	r.terminal = net.ErrClosed
+}
+
+// Read is called under mu only by readConnectedFrame for the first packet.
+// A length or payload split across records remains one logical datagram.
+func (r *connectedRecordReader) Read(dst []byte) (int, error) {
+	for r.pending == nil || r.pending.IsEmpty() {
+		r.discard()
+		if r.ctx.Err() != nil {return 0, net.ErrClosed}
+		var err error
+		r.pending, err = r.waiter.WaitReadBuffer()
+		if err != nil {return 0, err}
+		if r.pending == nil {return 0, io.ErrNoProgress}
+	}
+	n := copy(dst, r.pending.Bytes())
+	r.pending.Advance(n)
+	return n, nil
+}
+
+func (r *connectedRecordReader) read(packets [][]byte, sizes []int) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {return 0, net.ErrClosed}
+	if r.terminal != nil {return 0, r.terminal}
+	if len(packets) == 0 || len(packets)>8 || len(sizes)<len(packets) {return 0, io.ErrShortBuffer}
+	n,err:=readConnectedFrame(r,packets[0])
+	if err!=nil {
+		r.discard()
+		r.terminal = err
+		return 0, err
+	}
+	sizes[0]=n
+	count:=1
+	for count<len(packets) && r.pending!=nil && r.pending.Len()>=2 {
+		payload:=r.pending.Bytes()
+		n:=int(binary.BigEndian.Uint16(payload[:2]))
+		if n+2>len(payload) || n>len(packets[count]) {break}
+		sizes[count]=copy(packets[count],payload[2:2+n])
+		r.pending.Advance(n+2)
+		count++
+	}
+	if r.pending!=nil && r.pending.IsEmpty(){r.discard()}
+	if r.ctx.Err()!=nil {r.discard();return 0, net.ErrClosed}
+	return count, nil
+}
+
+func (c *Conn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+'''),
+))
 PATCHES.update(UOT_FILES)
 
 
@@ -726,7 +846,7 @@ def verify_tree(directory, allow_packet_only=False):
                 except ValueError:
                     if relative not in PREVIOUS_UOT_FILES:
                         raise
-                    for state, projection in (('send', SEND_UOT_FILES), ('scalar', SCALAR_UOT_FILES),
+                    for state, projection in (('connected', CONNECTED_UOT_FILES), ('send', SEND_UOT_FILES), ('scalar', SCALAR_UOT_FILES),
                                               ('previous', PREVIOUS_UOT_FILES)):
                         try:
                             original = _transform(relative, data, projection, reverse=True)
@@ -770,7 +890,7 @@ def verify_tree(directory, allow_packet_only=False):
         # The first release edited conn.go alone. Reject a half-applied
         # upgrade before any on-disk write, even if both blobs are known.
         pair = uot_versions['common/uot/conn.go'], uot_versions['common/uot/conn_wait.go']
-        if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('send', 'current'), ('current', 'current')):
+        if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('send', 'current'), ('connected', 'current'), ('current', 'current')):
             raise ValueError('Prepared sing has a partial UoT policy')
     for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES):
         changed = pristine_upgrades.intersection(group)

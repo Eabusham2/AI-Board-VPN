@@ -945,12 +945,51 @@ NEW = NEW.replace(
     '	if stable != nil {\n		eps[0] = stable', 1
 )
 
+# A connected UoT socket's RemoteAddr is the outer TCP peer. Only
+# the fixed, authenticated reader may bind the original inner UDP peer.
+SCALAR_RECEIVE_NEW = NEW
+RECORD_RECEIVE = (
+	('''	writer N.PacketBatchWriter
+	endpoint conn.Endpoint
+}''','''	writer N.PacketBatchWriter
+	endpoint conn.Endpoint
+	readReady func([][]byte, []int) (int, error)
+}'''),
+	('''						candidate = ready
+''','''						if c.BatchSize() > 1 {
+							ready.readReady = stream.RouterVPNConnectedReader(g.ctx, c.connectAddr)
+							if ready.readReady != nil {
+								ready.endpoint = remoteEndpoint(c.connectAddr)
+							}
+						}
+						candidate = ready
+'''),
+	('''	if fixed && direct.readReady != nil {
+''','''	var readReady func([][]byte, []int) (int, error)
+	var batchPeer conn.Endpoint
+	if fixed {
+		readReady, batchPeer = direct.readReady, direct.endpoint
+	} else if ready, ok := udpConn.PacketConn.(*readyUOTPacket); ok {
+		readReady, batchPeer = ready.readReady, ready.endpoint
+	}
+	if readReady != nil && batchPeer != nil {
+'''),
+	('count, err = direct.readReady(packets, sizes)', 'count, err = readReady(packets, sizes)'),
+	('eps[i] = direct.endpoint', 'eps[i] = batchPeer'),
+)
+for _before, _after in RECORD_RECEIVE:
+    if NEW.count(_before) != 1:
+        raise ValueError('Changed connected UoT receive ownership')
+    NEW = NEW.replace(_before, _after, 1)
+
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
 def patch(source):
     original=source
     if source.count(NEW)==1:
         original=source.replace(NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
+    elif source.count(SCALAR_RECEIVE_NEW)==1:
+        original=source.replace(SCALAR_RECEIVE_NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
     elif source.count(WRITE_BATCH_NEW)==1:
         original=source.replace(WRITE_BATCH_NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
     elif source.count(ORDERED_NEW)==1:
@@ -970,7 +1009,8 @@ def patch(source):
     previous=original.replace(OLD,PREVIOUS_NEW,1)
     single=original.replace(OLD,SINGLE_PACKET_NEW,1)
     batched=original.replace(OLD,WRITE_BATCH_NEW,1).replace(BATCH_OLD,BATCH_NEW,1)
-    if source not in (original,legacy,previous,single,ordered,batched,result):raise ValueError("Partial WireGuard bind correction")
+    connected=original.replace(OLD,SCALAR_RECEIVE_NEW,1).replace(BATCH_OLD,BATCH_NEW,1)
+    if source not in (original,legacy,previous,single,ordered,batched,connected,result):raise ValueError("Partial WireGuard bind correction")
     return result
 
 ENDPOINT_SOURCE_SHA = '20edc21a2c31b34075e529621c337a9f0b2a775b'
@@ -986,12 +1026,22 @@ ENDPOINT_NEW = '''	// A dependent endpoint may send through this device as soon 
 	}
 	e.device = wgDevice'''
 
+PEER_STOCK = "\t\tbind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)"
+PEER_READY = """		bindContext := e.options.Context
+		if source, ok := e.tunDevice.(interface{ RouterVPNOrderedFrames() bool }); ok && source.RouterVPNOrderedFrames() {
+			bindContext = RouterVPNWithDirectReceive(bindContext)
+		}
+		bind = NewClientBind(bindContext, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)"""
+
 def patch_endpoint(source):
     original = source.replace(ENDPOINT_NEW, ENDPOINT_OLD, 1) if source.count(ENDPOINT_NEW) == 1 else source
-    if blobsha(original.encode()) != ENDPOINT_SOURCE_SHA or original.count(ENDPOINT_OLD) != 1:
+    original = original.replace(PEER_READY,PEER_STOCK,1)
+    if original.count(PEER_STOCK)!=1 or blobsha(original.encode()) != ENDPOINT_SOURCE_SHA or original.count(ENDPOINT_OLD) != 1:
         raise ValueError("Pinned WireGuard endpoint differs; refusing a partial startup correction")
     result = original.replace(ENDPOINT_OLD, ENDPOINT_NEW, 1)
-    if source not in (original, result):
+    prior=result
+    result=prior.replace(PEER_STOCK,PEER_READY,1)
+    if source not in (original,prior,result):
         raise ValueError("Partial WireGuard endpoint startup correction")
     return result
 

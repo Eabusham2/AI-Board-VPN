@@ -208,10 +208,44 @@ GONET_CALL = 'DialTCPWithBind(ctx, w.stack, bind, addr, networkProtocol)'
 STREAM_CALL = 'routerVPNDialBoundTCP(ctx, w.stack, bind, addr, networkProtocol, w.readyPackets)'
 
 
+# Delay feedback and ready-frame ownership have different admission rules.
+# A packet endpoint over ordinary SS still has no ordered writer.
+LAYER_EDITS = [
+ ('readyPackets bool','readyPackets bool\n\tlayeredTCP bool'),
+ ('readyPackets: routerVPNReadyForHandler(options),','readyPackets: routerVPNReadyForHandler(options),\n\t\tlayeredTCP: routerVPNLayeredHandler(options),'),
+ ('type routerVPNReadyKey string','''type routerVPNReadyKey string
+type routerVPNLayeredKey string
+
+func (w *stackDevice) RouterVPNOrderedFrames() bool {
+	return w.readyPackets
+}
+
+func RouterVPNWithLayeredTCP(ctx context.Context, owners ...string) context.Context {
+	for _, tag := range owners {
+		if tag != "" {
+			ctx = context.WithValue(ctx, routerVPNLayeredKey(tag), true)
+		}
+	}
+	return ctx
+}
+
+func routerVPNLayeredHandler(options DeviceOptions) bool {
+	owner, ok := options.Handler.(interface{ Tag() string })
+	if !ok || options.Context == nil || options.System { return false }
+	tag:=owner.Tag()
+	return tag!="" && options.Context.Value(routerVPNLayeredKey(tag))==true
+}'''),
+ (STREAM_CALL, 'routerVPNDialBoundTCP(ctx, w.stack, bind, addr, networkProtocol, w.readyPackets || w.layeredTCP)'),
+]
+
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
- original=source.replace(STREAM_CALL,GONET_CALL,1)
+ original=source
+ for old,new in reversed(LAYER_EDITS):
+  if original.count(new)==1:original=original.replace(new,old,1)
+ original=original.replace(STREAM_CALL,GONET_CALL,1)
  for old,new in reversed(OWNER_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  if original.count(PREVIOUS_SIZE)==1:original=original.replace(PREVIOUS_SIZE,BATCH_EDITS[-1][0],1)
@@ -229,7 +263,11 @@ def patch(source):
   scoped=scoped.replace(old,new,1)
  if scoped.count(GONET_CALL)!=1:raise ValueError("Unexpected gVisor TCP caller")
  result=scoped.replace(GONET_CALL,STREAM_CALL,1)
- if source not in (original,prior,previous_full,fixed,scoped,result):raise ValueError('Partial WireGuard stack delivery drain')
+ last=result
+ for old,new in LAYER_EDITS:
+  if result.count(old)!=1:raise ValueError('Unexpected TCP window owner boundary')
+  result=result.replace(old,new,1)
+ if source not in (original,prior,previous_full,fixed,scoped,last,result):raise ValueError('Partial WireGuard stack delivery drain')
  return result
 
 # The application TCP endpoint belongs to the same user-mode WG stack for

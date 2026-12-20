@@ -27,6 +27,73 @@ HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
 HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
 SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
+# The native client alone selects this policy. In particular, a delayed
+# RTT while the link is busy should not grant the sender more data on
+# every round. Base growth on delivered bytes and path propagation. Keep
+# the old ceilings and the ordinary connection-level allocation checks.
+PRIOR_QUIC = OWNER.QUIC
+OWNER.QUIC = OWNER.previous_module_copy(PRIOR_QUIC)
+OWNER.QUIC['previous'] = PRIOR_QUIC
+OWNER.QUIC['copy'] = 'routervpn-native-quic-credit'
+OWNER.QUIC['guards']['flow_controller_base.go'] = '2062e4ed6a72bcb0fece56b1d8cd247dcc8c42dd'
+OWNER.QUIC['patches']['interface.go'] += (
+    ('\tRouterVPNMaxUDPPayloadSize uint16\n', '\tRouterVPNMaxUDPPayloadSize uint16\n\tRouterVPNAdaptiveStreamCredit bool\n'),
+)
+OWNER.QUIC['patches']['config.go'] += (
+    ('\t\tRouterVPNMaxUDPPayloadSize:       config.RouterVPNMaxUDPPayloadSize,\n',
+     '\t\tRouterVPNMaxUDPPayloadSize:       config.RouterVPNMaxUDPPayloadSize,\n'
+     '\t\tRouterVPNAdaptiveStreamCredit:    config.RouterVPNAdaptiveStreamCredit,\n'),
+)
+OWNER.QUIC['patches']['connection.go'] += (
+    ('\treturn newStreamFlowController(\n', '\tcontroller := newStreamFlowController(\n'),
+    ('''		initialSendWindow,
+		c.rttStats,
+		c.logger,
+	)
+''','''		initialSendWindow,
+		c.rttStats,
+		c.logger,
+	)
+	controller.routerVPNAdaptive = c.config.RouterVPNAdaptiveStreamCredit &&
+		c.perspective == protocol.PerspectiveClient && protocol.StreamTypeOf(id) == protocol.StreamTypeBidi &&
+		protocol.StreamInitiator(id) == c.perspective
+	return controller
+'''),
+)
+OWNER.QUIC['patches']['flow_controller_base.go'] = (
+    ('type receiveFlowController struct {\n','type receiveFlowController struct {\n\trouterVPNAdaptive bool\n'),
+    ('''	fraction := float64(bytesReadInEpoch) / float64(c.receiveWindowSize)
+''','''	// A queueing delay is not a propagation delay. On an established,
+	// short path use the measured drain rate instead of multiplying an
+	// inflated RTT. Maintain at least two trips in flight on longer LANs.
+	if c.routerVPNAdaptive {
+		if base := c.rttStats.MinRTT(); base > 0 && base <= 12*time.Millisecond {
+			elapsed := now.Sub(c.epochStartTime)
+			if elapsed > 0 && elapsed <= 250*time.Millisecond {
+				goal := max(6*time.Millisecond, 2*base)
+				needed := protocol.ByteCount(float64(bytesReadInEpoch) * float64(goal) / float64(elapsed))
+				needed = min(c.maxReceiveWindowSize, max(64<<10, needed))
+				// Only withdraw unadvertised credit. Keep the right edge
+				// strictly increasing and avoid a zero-credit update.
+				left := c.receiveWindow - c.bytesRead
+				current := c.receiveWindowSize
+				if needed < current*3/4 && rtt > base+time.Millisecond {
+					c.receiveWindowSize = max(current*3/4, left+1)
+				} else if needed > current {
+					next := min(2*current, needed)
+					if c.allowWindowIncrease == nil || c.allowWindowIncrease(next-current) {
+						c.receiveWindowSize = next
+					}
+				}
+				c.startNewAutoTuningEpoch(now)
+				return
+			}
+		}
+	}
+	fraction := float64(bytesReadInEpoch) / float64(c.receiveWindowSize)
+'''),
+)
+
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
 
@@ -47,6 +114,13 @@ HY2['patches'][CLIENT_SOURCE] += (
 		quicConfig.InitialConnectionReceiveWindow = min(1<<20, quicConfig.MaxConnectionReceiveWindow)
 	}
 '''),
+)
+INITIAL_CREDIT = OWNER.previous_module_copy(HY2)
+HY2['upgrade_from'] = (INITIAL_CREDIT, CLIENT_SOURCE)
+HY2['patches'][CLIENT_SOURCE] += (
+    ('\t\tquicConfig.InitialStreamReceiveWindow = min(256<<10, quicConfig.MaxStreamReceiveWindow)\n',
+     '\t\tquicConfig.RouterVPNAdaptiveStreamCredit = true\n'
+     '\t\tquicConfig.InitialStreamReceiveWindow = min(256<<10, quicConfig.MaxStreamReceiveWindow)\n'),
 )
 MODULES = (OWNER.QUIC, HY2)
 

@@ -12,6 +12,7 @@ type LinuxLayerFeedback struct {
 	PacketExit       bool
 	PacketStream     bool
 	ReadyOwners      [common.CustomTransportMaximum]string
+	LayeredTCP       [common.CustomTransportMaximum]string
 	DirectPacketMode string
 	StreamParent     string
 	StreamCarrier    string
@@ -112,7 +113,7 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 		}
 		hints.PacketExit = true
 	}
-	ready := 0
+	ready, layered := 0, 0
 	packet := false // Begin at the application's TCP side of the graph.
 	for i := 0; ; i++ {
 		if i >= len(nodes) {
@@ -131,6 +132,17 @@ func linuxLayerFeedback(config, first string) LinuxLayerFeedback {
 			}
 		case "wireguard", AmneziaType, PQType:
 			packet = true
+			// Apply round-trip feedback to the packet owner's own TCP
+			// connections, including UDP Shadowsocks and custom carriers.
+			// Fast frame I/O below remains restricted to connected UoT.
+			switch nodes[next].Type {
+			case "shadowsocks", "naive", "hysteria2", "routervpn-xray", nativecomposite.Type:
+				if layered >= len(hints.LayeredTCP) {
+					return LinuxLayerFeedback{}
+				}
+				hints.LayeredTCP[layered] = n.Tag
+				layered++
+			}
 			// A nested packet endpoint can use the same authenticated
 			// SS2022 writer even when an earlier proxy owns the app TCP
 			// connection. Only the adjacent endpoint owns this batch.

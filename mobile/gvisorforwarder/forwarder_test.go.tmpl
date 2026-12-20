@@ -957,7 +957,7 @@ func TestRouterVPNStreamBudget(t *testing.T) {
 	}
 	low := routerVPNStreamBudget(3*ms, 80*ms, 1<<20, 0)
 	fast := routerVPNStreamBudget(3*ms, 80*ms, 2<<20, 0)
-	if low != 65536 || fast != low*2 {
+	if low != 91750 || fast-low*2 > 1 {
 		t.Fatal("credit not proportional to actual delivery", low, fast)
 	}
 	for i := 0; i < 64 && low != 0; i++ {

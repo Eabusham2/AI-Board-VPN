@@ -19,6 +19,7 @@ import (
 // A client bind dials only the captured peer through the existing protected
 // platform/entry dialer. It exposes no OS listener, hostname lookup or fallback.
 type peerBind struct {
+	ordered    bool
 	ctx        context.Context
 	dialer     N.Dialer
 	target     netip.AddrPort
@@ -88,6 +89,9 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			readBatch = owner.RouterVPNReadyPackets(ctx, c, b.target.Port())
 		}
 	}
+	if stream, ok := c.(*uot.Conn); ok && b.ordered && b.BatchSize() > 1 {
+		readBatch = stream.RouterVPNConnectedReader(ctx, b.target)
+	}
 	receive := func(packets [][]byte, sizes []int, endpoints []awgconn.Endpoint) (int, error) {
 		if len(packets) == 0 || len(packets) > b.BatchSize() || len(sizes) < len(packets) || len(endpoints) < len(packets) {
 			return 0, errors.New("invalid AWG receive batch")
@@ -151,8 +155,8 @@ func (b *peerBind) SetMark(mark uint32) error {
 	return nil
 }
 
-// Only the captured Linux Strong Direct AES node opts into a wider
-// device receive batch. The connection must also supply its own reader.
+// Only a captured fixed UoT stream or Linux Direct receiver reserves extra
+// slots. The connection itself must supply a live, bounded reader.
 type readyReceiveKey struct{}
 
 func WithReadyReceive(ctx context.Context) context.Context {
@@ -162,7 +166,7 @@ func WithReadyReceive(ctx context.Context) context.Context {
 const peerReceiveLimit = 4
 
 func (b *peerBind) BatchSize() int {
-	if runtime.GOOS == "linux" && b.ctx != nil && b.ctx.Value(readyReceiveKey{}) == true && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
+	if b.ctx != nil && (b.ordered || runtime.GOOS == "linux" && b.ctx.Value(readyReceiveKey{}) == true) && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
 		return peerReceiveLimit
 	}
 	return 1

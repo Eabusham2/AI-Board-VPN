@@ -892,11 +892,11 @@ func routerVPNRunNodeMTUTypedFamiliesCapturedPurpose(parent context.Context, dir
 	if err != nil {
 		return routerVPNNodeFailure("configuration", err)
 	}
-	// A Linux node launched through the standard wrapper has no retained
+	// A desktop node launched through the standard wrapper has no retained
 	// physical policy. Only the original, digest-bound MAX graph can use
 	// its already-authenticated packet writer. Keep the normal startup
 	// proofs below and never infer a route permission from these hints.
-	if runtime.GOOS == "linux" && physicalPolicy == nil && journal == nil {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") && physicalPolicy == nil && journal == nil {
 		captureRaw, readErr := files.read("capture.json", 64<<10)
 		var capture struct {
 			NodeID     string `json:"node_id"`

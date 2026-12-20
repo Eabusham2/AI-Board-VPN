@@ -155,6 +155,9 @@ func routerVPNRunDarwinNode(parent context.Context, control *routerVPNDarwinNode
 	if hints.StreamParent != "" && len(meta.Roots) == 1 {
 		graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
 	}
+	if hints.LayeredTCP[0] != "" {
+		graph = wireguard.RouterVPNWithLayeredTCP(graph, hints.LayeredTCP[:]...)
+	}
 	if hints.ReadyOwners[0] != "" {
 		graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
 	}

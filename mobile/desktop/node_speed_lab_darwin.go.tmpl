@@ -266,6 +266,9 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 	if f := plan.Feedback; f.StreamParent != "" && plan.Root != "" {
 		graph = hysteria2.RouterVPNWithMeasuredStreamEdge(graph, parsed, plan.Root, f.StreamParent, f.StreamCarrier)
 	}
+	if plan.Feedback.LayeredTCP[0] != "" {
+		graph = wireguard.RouterVPNWithLayeredTCP(graph, plan.Feedback.LayeredTCP[:]...)
+	}
 	if plan.Feedback.ReadyOwners[0] != "" {
 		graph = wireguard.RouterVPNWithReadyPackets(graph, plan.Feedback.ReadyOwners[:]...)
 	}

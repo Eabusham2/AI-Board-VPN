@@ -108,6 +108,9 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	e.stack = wrapTun(stack)
 	e.bind = &peerBind{ctx: ctx, dialer: owned, target: runtime.Remote}
+	if ready, ok := stack.(interface{ RouterVPNOrderedFrames() bool }); ok {
+		e.bind.ordered = ready.RouterVPNOrderedFrames()
+	}
 	return e, nil
 }
 func (e *Endpoint) Start(stage adapter.StartStage) error {

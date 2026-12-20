@@ -448,14 +448,14 @@ func routerVPNStreamBudget(base, elapsed time.Duration, delivered, prior seqnum.
 	if base <= 0 || base > time.Second || elapsed <= 0 {
 		return 0
 	}
-	goal := max(5*time.Millisecond, base+base/2)
+	goal := max(7*time.Millisecond, base+base/2)
 	// Idle or application-limited traffic is not a capacity sample.
 	if elapsed > max(500*time.Millisecond, 8*goal) || delivered < 16<<10 {
 		return 0
 	}
 	if elapsed > 2*goal {
 		credit := int64(delivered) * int64(goal) / int64(elapsed)
-		return seqnum.Size(max(32<<10, credit))
+		return seqnum.Size(max(48<<10, credit))
 	}
 	if prior == 0 || elapsed > goal+goal/2 {
 		return prior
