@@ -490,7 +490,7 @@ func (p *DesktopLinuxSocketPolicy) bindSocket(ctx context.Context, c DesktopSock
 
 func (p *DesktopLinuxSocketPolicy) Grant(ctx context.Context, g DesktopSocketGrant) (DesktopSocketReceipt, error) {
 	if ctx == nil || ctx.Err() != nil || !p.Current(g.Capture, g.Binding.Owner) || !p.options.permits(g.Network, g.Remote) {
-		return DesktopSocketReceipt{}, net.ErrClosed
+		return DesktopSocketReceipt{}, desktopSocketUnsubmittedGrant(g, net.ErrClosed)
 	}
 	reply, file, err := p.call(ctx, desktopLinuxRequest{Operation: "grant", Capture: p.capture, Grant: g}, nil, true)
 	if file != nil {
@@ -677,9 +677,19 @@ func (p *DesktopLinuxSocketPolicy) probe() (bool, error) {
 	return true, err
 }
 
+// A queued renewal can be canceled before the guardian sees it. Revoke
+// must still identify the last submitted grant. Once a send is attempted
+// its outcome is uncertain, so never report an unsubmitted grant there.
+func (r desktopLinuxRequest) beforeSendError(err error) error {
+	if r.Operation == "grant" {
+		return desktopSocketUnsubmittedGrant(r.Grant, err)
+	}
+	return err
+}
+
 func (p *DesktopLinuxSocketPolicy) call(ctx context.Context, request desktopLinuxRequest, file *os.File, requireCurrent bool) (desktopLinuxReply, *os.File, error) {
 	if ctx == nil || ctx.Err() != nil {
-		return desktopLinuxReply{}, nil, net.ErrClosed
+		return desktopLinuxReply{}, nil, request.beforeSendError(net.ErrClosed)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -690,22 +700,22 @@ func (p *DesktopLinuxSocketPolicy) call(ctx context.Context, request desktopLinu
 // caller cancellation and the existing channel deadline remain authoritative.
 func (p *DesktopLinuxSocketPolicy) callLocked(ctx context.Context, request desktopLinuxRequest, file *os.File, requireCurrent bool) (desktopLinuxReply, *os.File, error) {
 	if ctx.Err() != nil || requireCurrent && !p.Current(p.capture, p.owner) {
-		return desktopLinuxReply{}, nil, net.ErrClosed
+		return desktopLinuxReply{}, nil, request.beforeSendError(net.ErrClosed)
 	}
 	if request.Operation == "create" || request.Operation == "bind" || request.Operation == "grant" || request.Operation == "socks-associate" {
 		// The request may complete after a lost receipt. Mark admission before
 		// sending, even if the resulting native owner needs exceptional cleanup.
 		p.socketActivity = true
 	}
-	p.sequence++
-	request.Sequence = p.sequence
 	deadline := time.Now().Add(3 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if err := p.channel.SetDeadline(deadline); err != nil {
-		return desktopLinuxReply{}, nil, err
+		return desktopLinuxReply{}, nil, request.beforeSendError(err)
 	}
+	p.sequence++
+	request.Sequence = p.sequence
 	if err := desktopLinuxSend(p.channel, request, file); err != nil {
 		p.current.Store(false)
 		return desktopLinuxReply{}, nil, err

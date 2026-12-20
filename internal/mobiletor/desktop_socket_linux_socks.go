@@ -77,7 +77,7 @@ func (a *desktopLinuxSOCKSRelayPolicy) matches(g DesktopSocketGrant) bool {
 
 func (a *desktopLinuxSOCKSRelayPolicy) Grant(ctx context.Context, g DesktopSocketGrant) (DesktopSocketReceipt, error) {
 	if ctx == nil || ctx.Err() != nil || !a.matches(g) || !a.Current(g.Capture, g.Binding.Owner) {
-		return DesktopSocketReceipt{}, net.ErrClosed
+		return DesktopSocketReceipt{}, desktopSocketUnsubmittedGrant(g, net.ErrClosed)
 	}
 	reply, file, err := a.owner.call(ctx, desktopLinuxRequest{Operation: "grant", Capture: g.Capture, Grant: g}, nil, true)
 	if file != nil {
