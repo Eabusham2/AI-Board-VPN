@@ -1,6 +1,74 @@
 --- a/listeners.go
 +++ b/listeners.go
-@@ -436,7 +436,17 @@
+@@ -24,19 +24,67 @@
+ 	"net"
+ 	"net/netip"
+ 	"os"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
++	"syscall"
+ 
+ 	"github.com/quic-go/quic-go"
+ 	"github.com/quic-go/quic-go/http3"
+ 	h3qlog "github.com/quic-go/quic-go/http3/qlog"
+ 	"go.uber.org/zap"
++	"golang.org/x/sys/unix"
+ 	"golang.org/x/time/rate"
+ 
+ 	"github.com/caddyserver/caddy/v2/internal"
+ )
++
++// routerVPNQUICSocket leaves packet information, ECN, GSO and the original
++// socket lifetime with quic-go. On a saturated UDP socket, enter the Go
++// poller before attempting sendmsg, not after a failed datagram write.
++type routerVPNQUICSocket struct {
++	*net.UDPConn
++	sending sync.Mutex
++	raw     syscall.RawConn
++}
++
++func routerVPNQUICReadiness(conn net.PacketConn) net.PacketConn {
++	if runtime.GOOS != "linux" {
++		return conn
++	}
++	udp, ok := conn.(*net.UDPConn)
++	if !ok {
++		return conn
++	}
++	raw, err := udp.SyscallConn()
++	if err != nil {
++		return conn
++	}
++	return &routerVPNQUICSocket{UDPConn: udp, raw: raw}
++}
++
++func (s *routerVPNQUICSocket) WriteMsgUDP(payload, oob []byte, peer *net.UDPAddr) (int, int, error) {
++	if peer == nil || peer.IP.IsLoopback() || len(payload) == 0 {
++		return s.UDPConn.WriteMsgUDP(payload, oob, peer)
++	}
++	s.sending.Lock()
++	defer s.sending.Unlock()
++	if err := s.raw.Write(func(fd uintptr) bool {
++		poll := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
++		for {
++			n, e := unix.Poll(poll[:], 0)
++			if e == unix.EINTR {
++				continue
++			}
++			return e != nil || n != 0
++		}
++	}); err != nil {
++		return 0, 0, err
++	}
++	return s.UDPConn.WriteMsgUDP(payload, oob, peer)
++}
+ 
+ // NetworkAddress represents one or more network addresses.
+ // It contains the individual components for a parsed network
+@@ -436,7 +484,17 @@
  //
  // NOTE: This API is EXPERIMENTAL and may be changed or removed.
  // NOTE: user should close the returned listener twice, once to stop accepting new connections, the second time to free up the packet conn.
@@ -19,7 +87,17 @@
  	lnKey := listenerKey("quic"+na.Network, na.JoinHostPort(portOffset))
  
  	sharedEarlyListener, _, err := listenerPool.LoadOrNew(lnKey, func() (Destructor, error) {
-@@ -482,26 +492,34 @@
+@@ -464,6 +522,9 @@
+ 			}
+ 		}
+ 
++		if len(pcWrappers) == 0 {
++			h3ln = routerVPNQUICReadiness(h3ln)
++		}
+ 		sqs := newSharedQUICState(tlsConf)
+ 		// http3.ConfigureTLSConfig only uses this field and tls App sets this field as well
+ 		//nolint:gosec
+@@ -482,26 +543,34 @@
  		if allow0rttconf != nil {
  			allow0rtt = *allow0rttconf
  		}
@@ -63,7 +141,7 @@
  	// add current tls.Config to sqs, so GetConfigForClient will always return the latest tls.Config in case of context cancellation
  	ctx, cancel := sql.sqs.addState(tlsConf)
  
-@@ -597,9 +615,10 @@
+@@ -597,9 +666,10 @@
  // sharedQuicListener is like sharedListener, but for quic.EarlyListeners.
  type sharedQuicListener struct {
  	*quic.EarlyListener

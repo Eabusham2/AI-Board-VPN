@@ -14,7 +14,7 @@
       "caddyconfig/httpcaddyfile/serveroptions.go": "4388172cbabc53fdd9d5a55e965ce9940377c4c6993210e90184e7a0365c7774"
     },
     "patched_files_sha256": {
-      "listeners.go": "3464e0479414208855d211709866c0ae0938dfe0e258933e15cd5372f9508a0c",
+      "listeners.go": "6f618a4e0918383b9763b810555c4295b54c417e838e98da7b6edfcf27435439",
       "modules/caddyhttp/server.go": "469437a09ed29b7a91606a8206724f4fa3f5fdf50ff5b5559b4ecb1fc3f89c0c",
       "caddyconfig/httpcaddyfile/serveroptions.go": "0ed2930f1150a87b20605e32e985920af0930325b7b0778a4042e268a9377d2a"
     }
@@ -37,5 +37,5 @@
     "go_mod_sum": "h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo="
   },
   "patch_sha256": "2a7cff42c5cfe6c368611d183a52d2417ffb82e3c7c05aed9cf3943195e764aa",
-  "caddy_patch_sha256": "9a1395e220f534569e2cc889449b86ca4138ca66c189a7b798bd97448767051e"
+  "caddy_patch_sha256": "0159b7ad94ed8ba328c8ddcf8e0bde29c0b7eb052c7d43c681d6e65e28b18961"
 }
