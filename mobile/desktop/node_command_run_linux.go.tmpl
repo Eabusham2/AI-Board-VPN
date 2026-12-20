@@ -383,6 +383,11 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 		if hints.LayeredTCP[0] != "" {
 			graph = wireguard.RouterVPNWithLayeredTCP(graph, hints.LayeredTCP[:]...)
 		}
+		for _, hint := range hints.SegmentHints {
+			if hint.PacketBytes > 0 {
+				graph = wireguard.RouterVPNWithSegmentHint(graph, hint.Tag, hint.PacketBytes)
+			}
+		}
 		if hints.ReadyOwners[0] != "" {
 			graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
 		}

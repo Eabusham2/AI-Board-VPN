@@ -15,6 +15,7 @@ type LinuxLayerFeedback struct {
 	ReadyOwners      [common.CustomTransportMaximum]string
 	LayeredTCP       [common.CustomTransportMaximum]string
 	DirectPacketMode string
+	SegmentHints     [common.CustomTransportMaximum]PacketTCPHint
 	StreamParent     string
 	StreamCarrier    string
 }
@@ -60,7 +61,7 @@ func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) Linux
 	if order, ok := p.original.profile["custom_transports"].([]any); p.original.mode == "custom" && ok && len(order) > 0 {
 		first, _ = order[0].(string)
 	}
-	return linuxLayerFeedback(p.original.config, first)
+	return p.original.desktopPacketHints(linuxLayerFeedback(p.original.config, first), meta.DeviceFixedMTU)
 }
 
 // LinuxPhysicalTransportFor returns the transport that actually owns the

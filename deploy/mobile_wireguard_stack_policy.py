@@ -239,11 +239,35 @@ func routerVPNLayeredHandler(options DeviceOptions) bool {
 ]
 
 
+
+# Match only this stack's endpoint, after the app validated the complete
+# datagram envelope. No interface MTU or forwarding rule is modified.
+SEGMENT_EDITS = [
+ ('layeredTCP bool', 'layeredTCP bool\n\tsegmentPacketBytes int'),
+ ('layeredTCP: routerVPNLayeredHandler(options),',
+  'layeredTCP: routerVPNLayeredHandler(options),\n\t\tsegmentPacketBytes: routerVPNSegmentHint(options),'),
+ ('w.readyPackets || w.layeredTCP)', 'w.readyPackets || w.layeredTCP, w.segmentPacketBytes)'),
+ ('type routerVPNLayeredKey string', '''type routerVPNLayeredKey string
+type routerVPNSegmentKey string
+
+func RouterVPNWithSegmentHint(ctx context.Context, tag string, packetBytes int) context.Context {
+	if ctx == nil || tag == "" || packetBytes < 768 || packetBytes > 1500 || packetBytes%16 != 0 { return ctx }
+	return context.WithValue(ctx, routerVPNSegmentKey(tag), packetBytes)
+}
+
+func routerVPNSegmentHint(options DeviceOptions) int {
+	if !routerVPNLayeredHandler(options) { return 0 }
+	tag := options.Handler.(interface{ Tag() string }).Tag()
+	budget, _ := options.Context.Value(routerVPNSegmentKey(tag)).(int)
+	return budget
+}'''),
+]
+
 def blobsha(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 def inputs():return [Path(__file__).resolve()]
 def patch(source):
  original=source
- for old,new in reversed(LAYER_EDITS):
+ for old,new in reversed(LAYER_EDITS + SEGMENT_EDITS):
   if original.count(new)==1:original=original.replace(new,old,1)
  original=original.replace(STREAM_CALL,GONET_CALL,1)
  for old,new in reversed(OWNER_EDITS):
@@ -267,7 +291,11 @@ def patch(source):
  for old,new in LAYER_EDITS:
   if result.count(old)!=1:raise ValueError('Unexpected TCP window owner boundary')
   result=result.replace(old,new,1)
- if source not in (original,prior,previous_full,fixed,scoped,last,result):raise ValueError('Partial WireGuard stack delivery drain')
+ old_result=result
+ for old,new in SEGMENT_EDITS:
+  if result.count(old)!=1:raise ValueError('Changed endpoint packet hint boundary')
+  result=result.replace(old,new,1)
+ if source not in (original,prior,previous_full,fixed,scoped,last,old_result,result):raise ValueError('Partial WireGuard stack delivery drain')
  return result
 
 # The application TCP endpoint belongs to the same user-mode WG stack for
@@ -292,14 +320,32 @@ DIAL_NEW = """	// Offer return-path feedback only on a newly created TCP endpoin
 """
 
 
+
+PREVIOUS_DIAL_CONTEXT = DIAL_CONTEXT
+PREVIOUS_DIAL_NEW = DIAL_NEW
+DIAL_CONTEXT = DIAL_CONTEXT.replace('network, false)', 'network, false, 0)').replace('ordered bool)', 'ordered bool, packetBytes int)')
+DIAL_NEW = DIAL_NEW.replace('		owned.RouterVPNEnableReceiveECN(ordered)', '''		owned.RouterVPNEnableReceiveECN(ordered)
+		// Advertise an MSS for the inner IP datagram. TCP itself
+		// subtracts negotiated options. Existing smaller route limits win.
+		if ordered && packetBytes >= 768 && packetBytes <= 1500 {
+			headerBytes := 40
+			if remoteAddr.Addr.Len() == 16 { headerBytes = 60 }
+			if err := ep.SetSockOptInt(tcpip.MaxSegOption, packetBytes-headerBytes); err != nil {
+				ep.Close()
+				return nil, errors.New(err.String())
+			}
+		}''')
+
 def dial_patch(source):
     if source.count(DIAL_NEW) > 1:
         raise ValueError('Duplicate TCP feedback switch')
     original = source.replace(DIAL_NEW, DIAL_OLD, 1).replace(DIAL_CONTEXT, DIAL_START, 1)
+    original = original.replace(PREVIOUS_DIAL_NEW, DIAL_OLD, 1).replace(PREVIOUS_DIAL_CONTEXT, DIAL_START, 1)
     if blobsha(original.encode()) != DIAL_SOURCE or original.count(DIAL_OLD) != 1:
         raise ValueError('Unexpected native TCP dial source')
     result = original.replace(DIAL_OLD, DIAL_NEW, 1).replace(DIAL_START,DIAL_CONTEXT,1)
-    if source not in (original,result):
+    old_result = original.replace(DIAL_OLD, PREVIOUS_DIAL_NEW, 1).replace(DIAL_START, PREVIOUS_DIAL_CONTEXT, 1)
+    if source not in (original,old_result,result):
         raise ValueError('Partial TCP feedback projection')
     return result
 

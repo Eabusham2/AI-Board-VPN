@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
 	"github.com/sagernet/sing-box/routervpn/mobiletor"
 	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
@@ -73,6 +74,7 @@ type routerVPNLabUplink struct {
 	ports   map[uint16]uint8
 	mu      sync.Mutex
 	stats   *routerVPNLabStats
+	packets bool
 }
 
 func (u *routerVPNLabUplink) observe(c net.Conn) net.Conn {
@@ -159,7 +161,38 @@ func (u *routerVPNLabUplink) DialContext(ctx context.Context, network string, ds
 		}
 	}
 	u.used.Store(true)
-	return u.observe(conn), nil
+	admitted := u.observe(conn)
+	if udp, ok := conn.(*net.UDPConn); ok && u.packets {
+		return &routerVPNLabDatagrams{admitted, udp, u, dst.AddrPort()}, nil
+	}
+	return admitted, nil
+}
+
+type routerVPNLabDatagrams struct {
+	net.Conn
+	udp    *net.UDPConn
+	owner  *routerVPNLabUplink
+	target netip.AddrPort
+}
+
+func (c *routerVPNLabDatagrams) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, []int) (int, error) {
+	if exact != c || peer != c.target || peer.Addr() != c.owner.address || c.owner.ports[peer.Port()]&1 == 0 {
+		return nil
+	}
+	wire := netip.AddrPortFrom(c.owner.dest, peer.Port())
+	read := mobiletor.DarwinDatagramDrain(ctx, c.udp, wire, c.owner.enabled.Load)
+	if read == nil || c.owner.stats == nil {
+		return read
+	}
+	return func(packets [][]byte, sizes []int) (int, error) {
+		n, err := read(packets, sizes)
+		if errors.Is(err, unix.ENOBUFS) {
+			c.owner.mu.Lock()
+			c.owner.stats.ReceiveBufferErrors++
+			c.owner.mu.Unlock()
+		}
+		return n, err
+	}
 }
 func (u *routerVPNLabUplink) ListenPacket(ctx context.Context, dst M.Socksaddr) (net.PacketConn, error) {
 	c, err := u.DialContext(ctx, "udp", dst)
@@ -263,11 +296,21 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		r.Fail("options")
 		return
 	}
+	if plan.Feedback.PacketExit && plan.Root == "proxy" {
+		u.packets = true
+		graph = wireguard.RouterVPNWithPhysicalPackets(graph)
+		graph = routervpnamnezia.WithReadyReceive(graph)
+	}
 	if f := plan.Feedback; f.StreamParent != "" && plan.Root != "" {
 		graph = hysteria2.RouterVPNWithMeasuredStreamEdge(graph, parsed, plan.Root, f.StreamParent, f.StreamCarrier)
 	}
 	if plan.Feedback.LayeredTCP[0] != "" {
 		graph = wireguard.RouterVPNWithLayeredTCP(graph, plan.Feedback.LayeredTCP[:]...)
+	}
+	for _, hint := range plan.Feedback.SegmentHints {
+		if hint.PacketBytes > 0 {
+			graph = wireguard.RouterVPNWithSegmentHint(graph, hint.Tag, hint.PacketBytes)
+		}
 	}
 	if plan.Feedback.ReadyOwners[0] != "" {
 		graph = wireguard.RouterVPNWithReadyPackets(graph, plan.Feedback.ReadyOwners[:]...)

@@ -1004,7 +1004,72 @@ for _before, _after in RECORD_RECEIVE:
 
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
+# A Darwin physical owner can drain a bounded group without allowing its
+# descriptor to escape. A routed, encrypted or synthetic adapter cannot
+# opt in by exposing an ordinary UDP reader. Keep Linux batch policy intact.
+DARWIN_BIND = (
+    ('''type clientBindGeneration struct {''',
+     '''type routerVPNPhysicalPacket struct {
+	*bufio.UnbindPacketConn
+	endpoint  conn.Endpoint
+	readReady func([][]byte, []int) (int, error)
+}
+
+type clientBindGeneration struct {'''),
+    ('''			candidate = bound
+			if stream, ok := udpConn.(*uot.Conn); ok {''',
+     '''			candidate = bound
+			if g.ctx.Value(routerVPNPhysicalKey{}) == true && c.BatchSize() > 1 {
+				reader, ok := udpConn.(interface {
+					RouterVPNFixedDatagrams(context.Context, net.Conn, netip.AddrPort) func([][]byte, []int) (int, error)
+				})
+				owner, unbound := bound.(*bufio.UnbindPacketConn)
+				if ok && unbound {
+					if receive := reader.RouterVPNFixedDatagrams(g.ctx, udpConn, c.connectAddr); receive != nil {
+						candidate = &routerVPNPhysicalPacket{owner, remoteEndpoint(c.connectAddr), receive}
+					}
+				}
+			}
+			if stream, ok := udpConn.(*uot.Conn); ok {'''),
+    ('''		readReady, batchPeer = direct.readReady, direct.endpoint
+	} else if ready, ok :=''',
+     '''		readReady, batchPeer = direct.readReady, direct.endpoint
+	} else if grant, ok := udpConn.PacketConn.(*routerVPNPhysicalPacket); ok {
+		readReady, batchPeer = grant.readReady, grant.endpoint
+	} else if ready, ok :='''),
+)
+DARWIN_BATCH = (("func (c *ClientBind) BatchSize() int {", '''type routerVPNPhysicalKey struct{}
+
+func RouterVPNWithPhysicalPackets(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNPhysicalKey{}, true)
+}
+
+func (c *ClientBind) BatchSize() int {
+	if c.isConnect && c.ctx != nil && c.ctx.Value(routerVPNPhysicalKey{}) == true &&
+		c.connectAddr.IsValid() && c.connectAddr.Port() != 0 {
+		return 4
+	}'''),)
+
+def physical_patch(source, reverse=False):
+    for rows in (DARWIN_BIND, DARWIN_BATCH):
+        for old, new in (reversed(rows) if reverse else rows):
+            before, after = (new, old) if reverse else (old, new)
+            if source.count(before) != 1:
+                raise ValueError('Unexpected physical WireGuard packet reader')
+            source = source.replace(before, after, 1)
+    return source
+
+
 def patch(source):
+    if 'routerVPNPhysicalKey' in source:
+        old = physical_patch(source, reverse=True)
+        if _patch_bind(old) != old or physical_patch(old) != source:
+            raise ValueError('Partial physical WireGuard bind patch')
+        return source
+    return physical_patch(_patch_bind(source))
+
+
+def _patch_bind(source):
     original=source
     if source.count(NEW)==1:
         original=source.replace(NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)

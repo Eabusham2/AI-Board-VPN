@@ -111,3 +111,21 @@ func (e HysteriaPacketEnvelope) Capacity(requested int, fixed bool) (int, error)
 	}
 	return min(requested, limit), nil
 }
+
+// UnfragmentedPacketBytes is a TCP segment sizing hint for the pinned
+// Hysteria2 datagram codec, distinct from its larger reassembly limit.
+// Its initial UDP body is 1200 - 3 bytes. Allow for the 8-byte session
+// and fragment header, one byte of length, and a complete bracketed IPv6
+// address with a five-digit port. The validated endpoint supplies WG,
+// AWG S4 and any intermediate authenticated UDP overhead.
+func (e HysteriaPacketEnvelope) UnfragmentedPacketBytes() int {
+	const header = 8 + 1 + len("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535")
+	if !e.bound || e.dataOverhead < 32 {
+		return 0
+	}
+	limit := (1200 - 3 - header - e.dataOverhead) / 16 * 16
+	if limit < 768 {
+		return 0
+	}
+	return limit
+}

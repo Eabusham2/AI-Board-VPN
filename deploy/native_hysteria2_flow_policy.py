@@ -2,7 +2,7 @@
 
 Keep the server installer and other users of the module preparer independent.
 The sing-quic copy retains every existing deadline, mask and packet-budget
-check. Its only extra file owns the two protected TCP session lifetimes.
+check. Its extra file owns each bounded protected TCP session lifetime.
 """
 import argparse
 import hashlib
@@ -26,7 +26,8 @@ SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
 PREVIOUS = '30c8127bb697eddbb2908c44d0985fe7e5833c6b4504ec4f39baf97d297f4893'
 HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
-HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
+PAIR_HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
+HELPER_SHA256 = 'a845133c0cd3fdc1c2c8f918faf76e0ccd7ca585a75aff20290af2d6fe5f39cd'
 SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
 # The native client alone selects this policy. In particular, a delayed
 # RTT while the link is busy should not grant the sender more data on
@@ -138,6 +139,23 @@ OWNER.QUIC['patches']['flow_controller_base.go'] += (
 		c.routerVPNRecent = 0
 	}
 	fraction :='''),
+)
+
+# Probe for unused credit only after an unqueued epoch. A static
+# minimum based on an advertised bandwidth would penalize slower links.
+DELAY_CREDIT = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (DELAY_CREDIT, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('goal := max(8*time.Millisecond, 2*base)', 'goal := max(6*time.Millisecond, 2*base)'),
+    ('delayed := rtt > base+2*time.Millisecond', 'delayed := rtt > base+time.Millisecond'),
+    ("""				if needed < current*3/4 && (pressure || elapsed > 3*goal) {""",
+     """				// Consumption can underestimate capacity once a sender is
+				// waiting for credit. Recover without waiting for a new flow.
+				if !delayed && elapsed <= goal && c.highestReceived <= c.bytesRead+current/4 {
+					probe := min(c.maxReceiveWindowSize, current+current/8)
+					needed = max(needed, probe)
+				}
+				if needed < current*3/4 && (pressure || elapsed > 3*goal) {"""),
 )
 
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
@@ -733,10 +751,33 @@ def upgrade_pair(vendor, spec):
     return True
 
 
+def upgrade_stream_modules(vendor, spec, template):
+    # The desktop copy has an independently guarded packet dispatcher.
+    # Check its complete projection before accepting either helper.
+    directory = vendor/OWNER.QUIC['copy']
+    try:
+        OWNER.prepare_existing(OWNER.QUIC, directory)
+    except ValueError:
+        # The app may have skipped the preceding credit revision.
+        # A partial or modified file never satisfies this full check.
+        OWNER.verify_tree(FIRST_CREDIT, directory)
+        OWNER.upgrade_prepared_file(OWNER.QUIC, FIRST_CREDIT, directory, 'flow_controller_base.go')
+    helper = owned(vendor, spec['copy'] + '/' + HELPER)
+    old = helper.read_bytes()
+    if hashlib.sha256(old).hexdigest() == PAIR_HELPER_SHA256:
+        helper.write_bytes(template)
+        try:
+            OWNER.prepare_existing(spec, vendor/spec['copy'])
+            OWNER.verify_tree(spec, vendor/spec['copy'])
+        except BaseException:
+            helper.write_bytes(old)
+            raise
+
+
 def prepare(vendor):
     vendor, path, expected, template, prepared, upgrading = plan(vendor)
     if prepared or upgrading:
-        OWNER.prepare_existing(OWNER.QUIC, vendor/OWNER.QUIC['copy'])
+        upgrade_stream_modules(vendor, HY2, template)
     if prepared:
         OWNER.prepare_existing(HY2, vendor/HY2['copy'])
     if prepared or upgrading and upgrade_pair(vendor, HY2):

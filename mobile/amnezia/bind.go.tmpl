@@ -89,6 +89,13 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			readBatch = owner.RouterVPNReadyPackets(ctx, c, b.target.Port())
 		}
 	}
+	if runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true && b.BatchSize() > 1 {
+		if grant, ok := c.(interface {
+			RouterVPNFixedDatagrams(context.Context, net.Conn, netip.AddrPort) func([][]byte, []int) (int, error)
+		}); ok {
+			readBatch = grant.RouterVPNFixedDatagrams(ctx, c, b.target)
+		}
+	}
 	if stream, ok := c.(*uot.Conn); ok && b.ordered && b.BatchSize() > 1 {
 		readBatch = stream.RouterVPNConnectedReader(ctx, b.target)
 	}
@@ -155,8 +162,8 @@ func (b *peerBind) SetMark(mark uint32) error {
 	return nil
 }
 
-// Only a captured fixed UoT stream or Linux Direct receiver reserves extra
-// slots. The connection itself must supply a live, bounded reader.
+// Extra slots require a captured stream, a Linux Direct receiver or
+// a Darwin physical owner. Each must furnish its own bounded reader.
 type readyReceiveKey struct{}
 
 func WithReadyReceive(ctx context.Context) context.Context {
@@ -166,6 +173,10 @@ func WithReadyReceive(ctx context.Context) context.Context {
 const peerReceiveLimit = 4
 
 func (b *peerBind) BatchSize() int {
+	if runtime.GOOS == "darwin" && b.ctx != nil && b.ctx.Value(readyReceiveKey{}) == true &&
+		b.target.IsValid() && b.target.Port() != 0 {
+		return peerReceiveLimit
+	}
 	if b.ctx != nil && (b.ordered || runtime.GOOS == "linux" && b.ctx.Value(readyReceiveKey{}) == true) && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
 		return peerReceiveLimit
 	}

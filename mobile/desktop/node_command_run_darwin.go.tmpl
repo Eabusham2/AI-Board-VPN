@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
 	"github.com/sagernet/sing-box/routervpn/macosprocess"
 	"github.com/sagernet/sing-box/transport/wireguard"
 	SJ "github.com/sagernet/sing/common/json"
@@ -152,11 +153,20 @@ func routerVPNRunDarwinNode(parent context.Context, control *routerVPNDarwinNode
 		return routerVPNExternalFailure
 	}
 	hints := policy.DarwinLayerFeedbackFor(sealed)
+	if hints.PacketExit && len(meta.Roots) == 1 && meta.Roots[0].Tag == "proxy" && (meta.StartLayer == "" || meta.StartLayer == "off") {
+		graph = wireguard.RouterVPNWithPhysicalPackets(graph)
+		graph = routervpnamnezia.WithReadyReceive(graph)
+	}
 	if hints.StreamParent != "" && len(meta.Roots) == 1 {
 		graph = hysteria2.RouterVPNWithStreamEdge(graph, parsed, meta.StartLayer, meta.Roots[0].Tag, hints.StreamParent, hints.StreamCarrier)
 	}
 	if hints.LayeredTCP[0] != "" {
 		graph = wireguard.RouterVPNWithLayeredTCP(graph, hints.LayeredTCP[:]...)
+	}
+	for _, hint := range hints.SegmentHints {
+		if hint.PacketBytes > 0 {
+			graph = wireguard.RouterVPNWithSegmentHint(graph, hint.Tag, hint.PacketBytes)
+		}
 	}
 	if hints.ReadyOwners[0] != "" {
 		graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
