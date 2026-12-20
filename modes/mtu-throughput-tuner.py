@@ -404,7 +404,7 @@ def candidate_mtus(ceiling: int) -> list[int]:
     for preferred in (1280, 1320, 1360, 1380, 1400, 1420, 1440, 1460, 1480, 1500):
         if floor <= preferred <= ceiling:
             values.append(preferred)
-    values = sorted(set(values), reverse=True)
+    values = sorted(set(values + [ceiling]), reverse=True)
     return values[:MAX_CANDIDATES]
 
 
@@ -438,6 +438,7 @@ def bench_candidate(host: str, port: int, family: int, mtu: int) -> dict[str, An
     payload = os.urandom(packet_payload_size(mtu, family))
     rtts: list[float] = []
     throughputs: list[float] = []
+    loaded: list[float] = []
     replies = 0
     sent = 0
 
@@ -471,9 +472,14 @@ def bench_candidate(host: str, port: int, family: int, mtu: int) -> dict[str, An
             round_sent = 0
             round_replies = 0
             recv_bytes = 0
+            # The private sink randomizes replies. For a complete burst the
+            # mean RTT is independent of which request generated which reply.
+            round_time = 0.0
             for _n in range(BURST_PACKETS):
                 try:
+                    stamp = time.monotonic() - started
                     sock.send(payload)
+                    round_time -= stamp
                     round_sent += 1
                     sent += 1
                 except OSError:
@@ -486,12 +492,15 @@ def bench_candidate(host: str, port: int, family: int, mtu: int) -> dict[str, An
                 except (socket.timeout, OSError):
                     break
                 if data:
+                    round_time += time.monotonic() - started
                     round_replies += 1
                     replies += 1
                     recv_bytes += len(data)
             elapsed = max(0.001, time.monotonic() - started)
             if owner is not None:
                 owner.validate()
+            if round_sent == round_replies == BURST_PACKETS:
+                loaded.append(round_time * 1000 / round_sent)
             if round_sent:
                 bits = (round_sent * len(payload) + recv_bytes) * 8
                 throughputs.append(bits / elapsed / 1_000_000.0)
@@ -500,6 +509,7 @@ def bench_candidate(host: str, port: int, family: int, mtu: int) -> dict[str, An
             owner.validate()
 
     ratio = replies / sent if sent else 0.0
+    complete = sent == replies == RTT_SAMPLES + BURST_PACKETS * BURST_ROUNDS
     median_rtt = statistics.median(rtts) if rtts else 9999.0
     mbps = statistics.median(throughputs) if throughputs else 0.0
     return {
@@ -508,6 +518,8 @@ def bench_candidate(host: str, port: int, family: int, mtu: int) -> dict[str, An
         "success_ratio": round(ratio, 4),
         "mbps": round(mbps, 3),
         "median_rtt_ms": round(median_rtt, 3),
+        "loaded_rtt_ms": round(statistics.median(loaded), 6) if complete and len(loaded) == BURST_ROUNDS else 0,
+
     }
 
 
@@ -624,7 +636,14 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
     ceiling = int(profile.get("effective_mtu") or 0)
     if not max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= ceiling <= MAX_OPT_MTU:
         ceiling = min(MAX_OPT_MTU, original)
+    limit = os.environ.get("HOMEVPN_MTU_BEST_MAX")
+    if limit is not None:
+        if not defer_adopt or not limit.isdecimal() or not max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= int(limit) <= MAX_OPT_MTU:
+            raise RuntimeError("invalid best MTU test ceiling")
+        ceiling = int(limit)
     candidates = candidate_mtus(ceiling)
+    if limit is not None and max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= original <= ceiling:
+        candidates = [original] + [m for m in candidates if m != original][:MAX_CANDIDATES - 1]
     results: list[dict[str, Any]] = []
     winner: dict[str, Any] | None = None
     try:
@@ -634,8 +653,10 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
             prove_node(profile)
             results.append(bench_candidate(host, port, family, mtu))
         winner = pick_winner(results)
-        set_interface_mtu(alias, family, int(winner["mtu"]))
-        prove_node(profile)
+        # In manual mode Go ranks the complete rows after restoration.
+        if limit is None:
+            set_interface_mtu(alias, family, int(winner["mtu"]))
+            prove_node(profile)
         context = measurement_context(profile, root)
         if defer_adopt:
             # The controller owns the transaction. Never leave a measured winner

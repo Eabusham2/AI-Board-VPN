@@ -1207,6 +1207,7 @@ struct RouterProfile: Identifiable, Codable, Hashable {
     var daitaEnabled: Bool?
     var jumboTUN: Bool?
     var socksEnabled: Bool?
+    var i2pWeb: Bool?
     var daitaHost: String?
     var daitaPort: Int?
     var daitaRateKbps: Int?
@@ -1302,6 +1303,7 @@ struct RouterProfile: Identifiable, Codable, Hashable {
         case daitaEnabled = "daita_enabled"
         case jumboTUN = "jumbo_tun"
         case socksEnabled = "socks_enabled"
+        case i2pWeb = "i2p_web"
         case daitaHost = "daita_host"
         case daitaPort = "daita_port"
         case daitaRateKbps = "daita_rate_kbps"

@@ -23,7 +23,7 @@ var connectionProfilePreferenceKeys = map[string]struct{}{
 	"auto_require_pq": {}, "dns_parallel": {}, "dns_upstreams": {}, "split_tunnel_mode": {}, "split_tunnel_apps": {},
 	"auto_require_encrypted": {}, "auto_require_obfuscation": {},
 	"base_tunnel": {}, "base_fallback": {}, "start_layer": {}, "mtu_policy": {}, "manual_mtu": {},
-	"daita_enabled": {}, "daita_rate_kbps": {}, "jumbo_tun": {}, "socks_enabled": {},
+	"daita_enabled": {}, "daita_rate_kbps": {}, "jumbo_tun": {}, "socks_enabled": {}, "i2p_web": {},
 	"dns_mode": {}, "dns_protocol": {}, "dns_host": {}, "dns_port": {},
 	"dns_server_name": {}, "dns_path": {}, "home_dns_captured": {}, "multihop_enabled": {},
 	"multihop_entry_id": {}, "multihop_exit_id": {}, "multihop_entry_mode": {}, "custom_layers": {}, "custom_transports": {},
@@ -96,7 +96,7 @@ func (p *connectionProfilePreferences) UnmarshalJSON(data []byte) error {
 		AutoRequireEncrypted: p.AutoRequireEncrypted, AutoRequireObfuscation: p.AutoRequireObfuscation,
 		BaseTunnel: p.BaseTunnel, BaseFallback: p.BaseFallback, StartLayer: p.StartLayer,
 		MTUPolicy: p.MTUPolicy, ManualMTU: p.ManualMTU,
-		DAITAEnabled: p.DAITAEnabled, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled,
+		DAITAEnabled: p.DAITAEnabled, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled, I2PWeb: p.I2PWeb,
 	}
 	p.savedConnectionOptions.restore(&seed)
 	if p.DAITARateKbps != nil {
@@ -108,7 +108,7 @@ func (p *connectionProfilePreferences) UnmarshalJSON(data []byte) error {
 		AutoRequireEncrypted: &p.AutoRequireEncrypted, AutoRequireObfuscation: &p.AutoRequireObfuscation,
 		BaseTunnel: &p.BaseTunnel, BaseFallback: &p.BaseFallback, StartLayer: &p.StartLayer,
 		MTUPolicy: &p.MTUPolicy, ManualMTU: &p.ManualMTU,
-		DAITAEnabled: &p.DAITAEnabled, JumboTUN: &p.JumboTUN, SocksEnabled: &p.SocksEnabled,
+		DAITAEnabled: &p.DAITAEnabled, JumboTUN: &p.JumboTUN, SocksEnabled: &p.SocksEnabled, I2PWeb: &p.I2PWeb,
 	}
 	normalized, err := applyProfileSettings(seed, settings)
 	if err != nil {

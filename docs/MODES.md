@@ -86,7 +86,15 @@ The app does **not** need duplicate rows such as `MAX TLS WG` and `MAX TLS AWG`.
 Base: Auto
 Base: WireGuard
 Base: AmneziaWG
+Base: Shadowsocks 2022 (Raw only)
 ```
+
+Choose **Settings → Tunnel base → Shadowsocks 2022**, then connect with **Raw tunnel**.
+This reuses the paired node's standalone Shadowsocks 2022 profile, including
+its native AES, DNS policy and compatible Jumbo TUN option. It adds no second
+proxy. The standalone Shadowsocks shortcut stays available. Auto and base
+fallback continue to use WireGuard and AmneziaWG only. Choose one of those
+two bases or Auto before using Rosenpass PQ, MAX TLS, MAX QUIC or ALL.
 
 If the preferred base is unavailable and the alternate succeeds, AI-Board-VPN must report the actual fallback instead of silently claiming the preferred base stayed active.
 
@@ -169,5 +177,23 @@ An ordered Local route can use `wg`, `awg2-fast` or `awg2-strong` for each of tw
 - **TCP SOCKS5 utility:** an optional local proxy at `127.0.0.1:1080` alongside the full VPN, using the same paired node and selected DNS. It requires application split routing and Multihop off. The full VPN retains its UDP support; the utility rejects UDP and special local destinations.
 
 The home server's private LAN/tunnel SOCKS5 service on port `1080` is separate from this client utility. Never forward that service to the WAN.
+
+## I2P web via VPN board
+
+Install the [optional I2P board service](../server/i2p/README.md) first.
+In a paired node's settings, enable **I2P web via VPN board** and reconnect.
+The selected VPN carries web proxy requests to the board. The board's I2P
+router opens `.i2p` sites and sends ordinary websites through the configured
+I2P outproxy. The board and the outproxy can see requested public destinations.
+
+Android 10+ and iOS advertise the proxy to apps that use the VPN's HTTP proxy
+settings. On macOS, Linux, Windows and older Android, set a dedicated browser profile's HTTP
+and HTTPS proxy to `127.0.0.1`, port `4444`. Use the HTTP proxy for HTTPS
+requests too. This switch does not install a permanent system proxy.
+
+This option requires a single paired native VPN with per-app routing, the
+other Multihop selector and the local SOCKS5 utility off. Only proxy-aware
+web traffic goes through I2P. UDP and apps that ignore the proxy keep their
+ordinary VPN routing. A connected VPN does not prove I2P readiness.
 
 See `docs/CURRENT-GUIDE.md` for the current logical-mode UX, platform limits, DNS and setup flow.

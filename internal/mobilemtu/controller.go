@@ -43,6 +43,8 @@ type Candidate struct {
 	PacketsReceived int                  `json:"packets_received"`
 	DatagramBytes   int                  `json:"datagram_bytes"`
 	MedianRTT       float64              `json:"median_rtt_ms"`
+	LoadedRTT       float64              `json:"loaded_rtt_ms,omitempty"`
+	BurstMbps       float64              `json:"burst_mbps,omitempty"`
 	LatencyKind     string               `json:"latency_kind,omitempty"`
 	Download        *hopmeasure.Transfer `json:"download,omitempty"`
 	Upload          *hopmeasure.Transfer `json:"upload,omitempty"`
@@ -337,8 +339,15 @@ func (c *Controller) run(ctx context.Context, config string, force bool, capture
 	}
 	passed := []Candidate{}
 	_, candidateBudget, reserve := c.measurementBudgets()
-	for _, mtu := range plan.Candidates(cached) {
+	sizes := plan.Candidates(cached)
+	if force {
+		sizes = plan.testSizes()
+	}
+	for index, mtu := range sizes {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < reserve && len(passed) > 0 {
+			if force && (index < 2 || mtu == plan.Ceiling) {
+				return errors.New("MTU test ran out of time before comparing the captured packet limit")
+			}
 			break
 		}
 		if !c.live(ctx, expected) {
@@ -363,8 +372,11 @@ func (c *Controller) run(ctx context.Context, config string, force bool, capture
 		}
 		candidate := Candidate{MTU: mtu}
 		candidateCtx, stop := context.WithTimeout(ctx, candidateBudget)
+		if force {
+			candidateCtx = hopmeasure.WithMTULoad(candidateCtx)
+		}
 		if c.external != nil {
-			candidate = c.measureExternal(candidateCtx, engine, mtu)
+			candidate = c.measureExternal(candidateCtx, engine, mtu, force)
 		} else {
 			_, measureErr := hopmeasure.ProvePath(candidateCtx, engine, hop)
 			if measureErr == nil {
@@ -376,6 +388,9 @@ func (c *Controller) run(ctx context.Context, config string, force bool, capture
 					candidate.Working = true
 					candidate.Download = result.Download
 					candidate.Upload = result.Upload
+					if force {
+						candidate.measureLoad(candidateCtx, engine, hop, result.Idle)
+					}
 				} else {
 					candidate.Failure = "private transfer did not complete"
 				}
@@ -399,7 +414,12 @@ func (c *Controller) run(ctx context.Context, config string, force bool, capture
 	if len(passed) == 0 {
 		return errors.New("no MTU candidate passed its captured path measurements")
 	}
-	winner := Choose(passed, original.MTU)
+	var winner Candidate
+	if force {
+		winner, _ = Best(passed, original.MTU, MinMTU, plan.Ceiling)
+	} else {
+		winner = Choose(passed, original.MTU)
+	}
 	if !winner.Working {
 		return errors.New("no finite eligible MTU measurement remained")
 	}
@@ -419,7 +439,7 @@ func (c *Controller) run(ctx context.Context, config string, force bool, capture
 	}
 	verified := Candidate{MTU: winner.MTU}
 	if c.external != nil {
-		verified = c.measureExternal(ctx, engine, winner.MTU)
+		verified = c.measureExternal(ctx, engine, winner.MTU, false)
 		if !verified.Working {
 			return errors.New("winner failed fresh external exit and transfer verification")
 		}

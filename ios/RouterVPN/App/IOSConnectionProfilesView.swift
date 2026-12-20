@@ -56,6 +56,7 @@ private struct IOSConnectionSafePreferences: Codable, Hashable {
     // rate so Load restores the default choice instead of a later saved rate.
     var daitaRateKbps: Int? = nil
     var jumboTUN: Bool = false
+    var i2pWeb: Bool? = nil
     var startupMode: String
     var autoConnect: Bool
     var dnsMode: String
@@ -77,7 +78,7 @@ private struct IOSConnectionSafePreferences: Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case homeLANAccess, homeLANCIDRs, killSwitch, killSwitchPolicy, ipv6Mode, baseTunnel, baseFallback, startLayer
         case autoRequirePQ, splitTunnelMode, splitTunnelApps, dnsUpstreams, dnsParallel
-        case autoRequireEncrypted, autoRequireObfuscation, mtuPolicy, manualMTU, startupMode, autoConnect, daitaEnabled, daitaRateKbps, jumboTUN
+        case autoRequireEncrypted, autoRequireObfuscation, mtuPolicy, manualMTU, startupMode, autoConnect, daitaEnabled, daitaRateKbps, jumboTUN, i2pWeb
         case dnsMode, dnsProtocol, dnsHost, dnsPort, dnsServerName, dnsPath, dnsBootstrap, homeDNSCaptured
         case multihopEnabled, multihopEntryMode, multihopEntryID, multihopExitID, multihopExitMode, multihopExecution, multihopNodes
     }
@@ -106,6 +107,7 @@ private extension IOSConnectionSafePreferences {
         daitaEnabled = try c.decodeIfPresent(Bool.self, forKey: .daitaEnabled) ?? false
         daitaRateKbps = try c.decodeIfPresent(Int.self, forKey: .daitaRateKbps)
         jumboTUN = try c.decodeIfPresent(Bool.self, forKey: .jumboTUN) ?? false
+        i2pWeb = try c.decodeIfPresent(Bool.self, forKey: .i2pWeb)
         startupMode = try c.decodeIfPresent(String.self, forKey: .startupMode) ?? "smart-auto"
         autoConnect = try c.decodeIfPresent(Bool.self, forKey: .autoConnect) ?? false
         dnsMode = try c.decodeIfPresent(String.self, forKey: .dnsMode) ?? "home"
@@ -335,6 +337,7 @@ private enum IOSConnectionProfileStore {
                 daitaEnabled: selected.daitaEnabled ?? false,
                 daitaRateKbps: selected.daitaRateKbps ?? 0,
                 jumboTUN: selected.jumboTUN ?? false,
+                i2pWeb: selected.i2pWeb,
                 startupMode: (selected.startupMode ?? "smart-auto").lowercased(),
                 autoConnect: selected.autoConnect ?? false,
                 dnsMode: (selected.dnsMode ?? "home").lowercased(),
@@ -605,6 +608,7 @@ private enum IOSConnectionProfileStore {
         profile.daitaEnabled = prefs.daitaEnabled
         if let rate = prefs.daitaRateKbps { profile.daitaRateKbps = rate }
         profile.jumboTUN = prefs.jumboTUN
+        profile.i2pWeb = prefs.i2pWeb
         profile.startupMode = prefs.startupMode
         profile.autoConnect = prefs.autoConnect
         profile.dnsMode = prefs.dnsMode
@@ -767,6 +771,9 @@ private enum IOSConnectionProfileStore {
 
     private static func validatePreferences(_ value: IOSConnectionSafePreferences, external: Bool = false, tor: Bool = false, orderedWireGuardEntry: Bool = false) throws -> IOSConnectionSafePreferences {
         var p = value
+        if p.i2pWeb == true && (external || tor || p.multihopEnabled || (p.splitTunnelMode ?? "off") != "off") {
+            throw issue("I2P web requires a single paired VPN.")
+        }
         if tor, let rate = p.daitaRateKbps, rate != 0 && !(32...192).contains(rate) {
             throw issue("Connection profile Tor cover rate must be 0 or 32–192 kbps.")
         }
@@ -784,7 +791,7 @@ private enum IOSConnectionProfileStore {
         p.ipv6Mode = p.ipv6Mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ["on", "auto", "off"].contains(p.ipv6Mode) else { throw issue("Connection profile contains an invalid IPv6 policy.") }
         p.baseTunnel = p.baseTunnel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["auto", "wg", "awg"].contains(p.baseTunnel) else { throw issue("Connection profile contains an invalid WG/AWG base.") }
+        guard ["auto", "wg", "awg", "shadowsocks"].contains(p.baseTunnel) else { throw issue("Connection profile contains an invalid tunnel base.") }
         p.startLayer = p.startLayer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard ["off", "aes-256-gcm", "aes-256-gcm+xor-whitening"].contains(p.startLayer)
                 || (p.startLayer == "direct-aes-256-gcm" && !external && !p.multihopEnabled && p.multihopNodes == nil)

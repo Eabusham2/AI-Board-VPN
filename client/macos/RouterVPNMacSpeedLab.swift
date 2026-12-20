@@ -201,7 +201,7 @@ private final class RouterVPNMacSpeedLabController: NSWindowController, NSWindow
 
         scope.addItems(withTitles: ["Current path", "Temporary config"]); scope.item(at: 0)?.representedObject = "current"; scope.item(at: 1)?.representedObject = "temporary"
         topology.addItems(withTitles: ["System direct", "AI-Board-VPN node", "Multihop", "External exit / hop"]); for (i, value) in ["system-direct","router","multihop","external"].enumerated() { topology.item(at: i)?.representedObject = value }; topology.selectItem(at: 1)
-        base.addItems(withTitles: ["Auto", "WireGuard", "AmneziaWG"]); for (i, value) in ["auto","wg","awg"].enumerated() { base.item(at: i)?.representedObject = value }
+        base.addItems(withTitles: ["Auto", "WireGuard", "AmneziaWG", "Shadowsocks 2022 (Raw only)"]); for (i, value) in ["auto","wg","awg","shadowsocks"].enumerated() { base.item(at: i)?.representedObject = value }
         for choice in RouterVPNNodeExitModes.choices { exitMode.addItem(withTitle: choice.title); exitMode.lastItem?.representedObject = choice.id }
         durationMode.addItems(withTitles: ["Auto timing", "Custom timing"]); durationMode.item(at: 0)?.representedObject = "auto"; durationMode.item(at: 1)?.representedObject = "custom"
         minTime.numberOfTickMarks = 60; minTime.allowsTickMarkValuesOnly = true; maxTime.numberOfTickMarks = 60; maxTime.allowsTickMarkValuesOnly = true
@@ -288,8 +288,8 @@ private final class RouterVPNMacSpeedLabController: NSWindowController, NSWindow
         updatingChoices = true; defer { updatingChoices = false }
         let saved = value["multihop_enabled"] as? Bool == true
         let rawBase = value["base_tunnel"] as? String ?? ""
-        selectPreserving(base, rawBase.isEmpty ? "auto" : rawBase)
         let top = selected(topology)
+        selectPreserving(base, rawBase.isEmpty || (top != "router" && rawBase == "shadowsocks") ? "auto" : rawBase)
         if top == "external" {
             selectPreserving(entry, saved ? value["multihop_entry_id"] as? String ?? "" : "")
             let choice = saved ? value["multihop_execution"] as? String ?? "local" : "local"

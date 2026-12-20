@@ -2647,6 +2647,15 @@ public final class LayeredVpnService extends VpnService implements PlatformInter
         opening.beforeOpen();
         Builder builder = new Builder().setSession("AI-Board-VPN — " + (activeMode.isEmpty() ? "layered" : activeMode)).setMtu(options.getMTU());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false);
+        // Publish only the app-owned listener on this VPN network. No device-wide
+        // proxy setting survives service retirement.
+        if (!mtuMetadata.isEmpty() && new JSONObject(mtuMetadata).optBoolean("i2p_web", false)) {
+            if (!options.isHTTPProxyEnabled()
+                    || !"127.0.0.1".equals(options.getHTTPProxyServer()) || options.getHTTPProxyServerPort() != 4444)
+                throw new IllegalStateException("I2P web lost its paired loopback proxy.");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                builder.setHttpProxy(android.net.ProxyInfo.buildDirectProxy("127.0.0.1", 4444));
+        }
 
         QualificationAttempt observed=qualificationAttempt;
         List<String> configuredAddresses=new ArrayList<>(),observedDNS=observed==null?null:new ArrayList<>();

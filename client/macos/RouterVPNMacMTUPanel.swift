@@ -8,7 +8,7 @@ final class RouterVPNMacMTUPanel: NSWindowController, NSWindowDelegate {
     private let ownerLabel = NSTextField(wrappingLabelWithString: "")
     private let candidates = NSTextView()
     private let spinner = NSProgressIndicator()
-    private let retestButton = NSButton(title: "Retest MTU", target: nil, action: nil)
+    private let retestButton = NSButton(title: "Test best MTU", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel test", target: nil, action: nil)
     private let refreshButton = NSButton(title: "Observe current Auto MTU", target: nil, action: nil)
     private let closeButton = NSButton(title: "Close", target: nil, action: nil)
@@ -41,7 +41,7 @@ final class RouterVPNMacMTUPanel: NSWindowController, NSWindowDelegate {
                                      stack.topAnchor.constraint(equalTo: content.topAnchor),
                                      stack.bottomAnchor.constraint(equalTo: content.bottomAnchor)])
         let title = NSTextField(labelWithString: "Connection MTU"); title.font = .systemFont(ofSize: 28, weight: .bold)
-        let explanation = NSTextField(wrappingLabelWithString: "Follow Auto MTU or retest this connected path. Measurements and rollback belong to the captured connection. Saved values remain labelled as unmeasured until a fresh test reports them.")
+        let explanation = NSTextField(wrappingLabelWithString: "Test safe MTUs for this connection. Among sizes within 3% of the fastest, apply the one with the lowest combined idle and loaded latency. Cancel restores the previous MTU while the same path is active.")
         explanation.textColor = .secondaryLabelColor
         stack.addArrangedSubview(title); stack.addArrangedSubview(explanation)
         heading.font = .systemFont(ofSize: 15, weight: .semibold)

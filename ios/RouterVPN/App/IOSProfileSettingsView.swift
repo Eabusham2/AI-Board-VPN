@@ -22,6 +22,7 @@ struct IOSProfileSettingsView: View {
     @State private var daitaEnabled = false
     @State private var torPaddingRate = "192"
     @State private var jumboTUN = false
+    @State private var i2pWeb = false
     @State private var startupMode = "smart-auto"
     @State private var autoConnect = false
     @State private var loadedProfile: RouterProfile?
@@ -31,7 +32,7 @@ struct IOSProfileSettingsView: View {
 
     private let killValues = [("Off","off"),("On connect","on-connect"),("Always / strict","always")]
     private let ipv6Values = [("On — default","on"),("Auto","auto"),("Off","off")]
-    private let baseValues = [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg")]
+    private let baseValues = [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg"),("Shadowsocks 2022 (Raw only)","shadowsocks")]
     private var directAvailable: Bool {
         guard let p = selectedProfile(), let bundle = model.bundle else { return false }
         return IOSStartLayer.directAvailable(p, nodeID: bundle.nodeProofID)
@@ -95,8 +96,9 @@ struct IOSProfileSettingsView: View {
                     Picker("IPv6 policy", selection: $ipv6Mode) { ForEach(ipv6Values, id: \.1) { Text($0.0).tag($0.1) } }
                 }
                 Section("Tunnel base") {
-                    Picker("WG/AWG base", selection: $baseTunnel) { ForEach(baseValues, id: \.1) { Text($0.0).tag($0.1) } }
+                    Picker("Base", selection: $baseTunnel) { ForEach(baseValues, id: \.1) { Text($0.0).tag($0.1) } }
                     Toggle("Allow WG/AWG base fallback", isOn: $baseFallback)
+                        .disabled(baseTunnel == "shadowsocks")
                     if baseTunnel == "awg" {
                         Text("AmneziaWG uses AI-Board-VPN's pinned native Apple AmneziaWG PacketTunnel for the generated Fast/Strong profiles. PQ/MAX composites still require every additional layer to be owned by the Apple dataplane.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -127,6 +129,11 @@ struct IOSProfileSettingsView: View {
                     }
                     if let p = selectedProfile(), let value = p.effectiveMTU, value > 0 {
                         Text("Saved MTU: \(value) • not a fresh measurement of this session")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Toggle("I2P web via VPN board", isOn: $i2pWeb)
+                    if i2pWeb {
+                        Text("For .i2p and public sites in apps using the VPN web proxy. Requires the board I2P service and an outproxy. The board can see destinations.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Toggle("Jumbo TUN — compatible proxy paths", isOn: $jumboTUN)
@@ -245,6 +252,7 @@ struct IOSProfileSettingsView: View {
         manualMTU = (p.manualMTU ?? 0) > 0 ? String(p.manualMTU!) : ""
         daitaEnabled = p.daitaEnabled ?? false
         jumboTUN = p.jumboTUN ?? false
+        i2pWeb = p.i2pWeb == true
     }
 
     private func saveExternalDevicePolicy() {
@@ -327,6 +335,11 @@ struct IOSProfileSettingsView: View {
         p.manualMTU = mtuPolicy == "manual" ? manual : 0
         p.daitaEnabled = daitaEnabled
         p.jumboTUN = jumboTUN
+        if i2pWeb && (p.multihopEnabled == true || p.socksEnabled == true || (p.splitTunnelMode ?? "off") != "off") {
+            status = "I2P web requires one paired VPN with SOCKS5 and per-app routing off."
+            return
+        }
+        p.i2pWeb = i2pWeb ? true : nil
         bundle.profileSchemaVersion = max(bundle.profileSchemaVersion, 4)
         bundle.routerProfiles[index] = p
         do {

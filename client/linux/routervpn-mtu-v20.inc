@@ -78,7 +78,11 @@ static char *linux_mtu_details_v20(JsonObject *status) {
             gboolean working=FALSE;(void)linux_mtu_bool_v20(candidate,"working",&working);
             g_string_append_printf(text,"MTU %d: %s",mtu,working?"working":"not proved");
             const char *kind=linux_mtu_string_v20(candidate,"latency_kind");double latency=linux_mtu_number_v20(candidate,"median_rtt_ms");
-            if(kind!=NULL&&kind[0]&&latency>0)g_string_append_printf(text," | %.128s %.1f ms",kind,latency);
+            if(latency>0)g_string_append_printf(text," | idle %.2f ms",latency);
+            if(kind!=NULL&&kind[0])g_string_append_printf(text," (%.128s)",kind);
+            double loaded=linux_mtu_number_v20(candidate,"loaded_rtt_ms"),burst=linux_mtu_number_v20(candidate,"burst_mbps");
+            if(loaded>0)g_string_append_printf(text," | loaded %.2f ms",loaded);
+            if(burst>0)g_string_append_printf(text," | burst %.1f Mbps",burst);
             const char *directions[]={"download","upload"};
             for(guint d=0;d<G_N_ELEMENTS(directions);d++){
                 double rate=linux_mtu_number_v20(linux_mtu_object_v20(candidate,directions[d]),"mbps");
@@ -280,10 +284,10 @@ static void linux_mtu_dialog_v20(App *app) {
     LinuxMTUV20 *s=g_new0(LinuxMTUV20,1);s->app=app;s->parent=app->window;s->generation=1;s->run_done=TRUE;
     linux_mtu_message_v20(s,"Checking MTU on the connected path...");
     s->dialog=gtk_dialog_new_with_buttons("AI-Board-VPN MTU",GTK_WINDOW(app->window),GTK_DIALOG_DESTROY_WITH_PARENT,
-        "Retest MTU",1,"Cancel test",2,"Close",GTK_RESPONSE_CLOSE,NULL);
+        "Test best MTU",1,"Cancel test",2,"Close",GTK_RESPONSE_CLOSE,NULL);
     gtk_window_set_default_size(GTK_WINDOW(s->dialog),690,460);gtk_widget_set_size_request(s->dialog,540,330);
     GtkWidget *area=gtk_dialog_get_content_area(GTK_DIALOG(s->dialog));gtk_container_set_border_width(GTK_CONTAINER(area),16);
-    GtkWidget *hint=gtk_label_new("A running Auto measurement appears here. Retest measures this connection. Cancel waits for this test to finish or restore the previous MTU.");
+    GtkWidget *hint=gtk_label_new("Test safe MTUs for this connection. Among sizes within 3% of the fastest, apply the one with the lowest combined idle and loaded latency. Cancel restores the previous MTU while the same path is active.");
     gtk_label_set_line_wrap(GTK_LABEL(hint),TRUE);gtk_label_set_xalign(GTK_LABEL(hint),0);gtk_box_pack_start(GTK_BOX(area),hint,FALSE,FALSE,6);
     s->result=gtk_label_new(s->message);gtk_label_set_line_wrap(GTK_LABEL(s->result),TRUE);gtk_label_set_xalign(GTK_LABEL(s->result),0);gtk_box_pack_start(GTK_BOX(area),s->result,FALSE,FALSE,8);
     GtkWidget *scroll=gtk_scrolled_window_new(NULL,NULL);s->detail=gtk_text_view_new();gtk_text_view_set_editable(GTK_TEXT_VIEW(s->detail),FALSE);gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(s->detail),GTK_WRAP_WORD_CHAR);gtk_text_view_set_monospace(GTK_TEXT_VIEW(s->detail),TRUE);

@@ -32,6 +32,7 @@ private struct RouterVPNProfileSettingsPayloadV2: Codable {
     var daitaEnabled: Bool
     var jumboTUN: Bool
     var socksEnabled: Bool
+    var i2pWeb: Bool?
 
     static let unavailableDefaults = RouterVPNProfileSettingsPayloadV2(
         profileID: "", profileToken: "", homeLANAccess: false, killSwitchPolicy: "off", ipv6Mode: "on", startupMode: "smart-auto",
@@ -63,6 +64,7 @@ private struct RouterVPNProfileSettingsPayloadV2: Codable {
         case daitaEnabled = "daita_enabled"
         case jumboTUN = "jumbo_tun"
         case socksEnabled = "socks_enabled"
+        case i2pWeb = "i2p_web"
     }
 }
 
@@ -493,7 +495,7 @@ extension ProductWindowController {
                 let lan = check("Allow home LAN access", value: settings.homeLANAccess)
                 let kill = popup("Kill switch", values: [("Off","off"),("On connect","on-connect"),("Always / strict","always")], selected: settings.killSwitchPolicy)
                 let ipv6 = popup("IPv6", values: [("On — default","on"),("Auto","auto"),("Off","off")], selected: settings.ipv6Mode)
-                let base = popup("WG / AWG base", values: [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg")], selected: settings.baseTunnel)
+                let base = popup("Tunnel base", values: [("Auto","auto"),("WireGuard","wg"),("AmneziaWG","awg"),("Shadowsocks 2022 (Raw only)","shadowsocks")], selected: settings.baseTunnel)
                 let fallback = check("Allow compatible WG / AWG base fallback", value: settings.baseFallback)
                 let autoEncrypted = check("Require encrypted AUTO candidates", value: settings.autoRequireEncrypted)
                 let autoObfuscated = check("Require obfuscation for AUTO candidates", value: settings.autoRequireObfuscation)
@@ -562,6 +564,7 @@ extension ProductWindowController {
                     coverNote.textColor = .secondaryLabelColor; coverNote.font = .systemFont(ofSize: 11); form.addArrangedSubview(coverNote)
                 }
                 let jumbo = check(capturedDevice != nil ? "Jumbo virtual interface (9000)" : "Jumbo TUN / jumbo packet mode (compatible paths only)", value: settings.jumboTUN)
+                let i2pWeb = check("I2P web via VPN board (browser proxy 127.0.0.1:4444)", value: settings.i2pWeb == true)
                 let socks = check("Local SOCKS5 TCP utility (127.0.0.1:1080)", value: settings.socksEnabled)
                 let startupValues = importedSettings
                     ? [("Saved connection","auto"),("Last proven connection","last"),("Manual / stay disconnected","manual")]
@@ -573,7 +576,7 @@ extension ProductWindowController {
 
                 let connectionProfiles = MacConnectionProfileControls(api: self.api, owner: self)
                 form.addArrangedSubview(connectionProfiles.root)
-                let routerPreferenceViews: [NSControl] = [base, fallback, autoEncrypted, autoObfuscated, pq, startLayer, daita, socks]
+                let routerPreferenceViews: [NSControl] = [base, fallback, autoEncrypted, autoObfuscated, pq, startLayer, daita, socks, i2pWeb]
                 routerPreferenceViews.forEach { $0.isEnabled = supportsNodeSettings && !settingsMutationBusy }
                 forwarding.isEnabled = supportsNodeSettings
                 if torCoverKnown { daita.isEnabled = supportsDeviceSettings && capturedDevice?.torCoverSupported == true && !settingsMutationBusy }
@@ -623,6 +626,7 @@ extension ProductWindowController {
                     settings.daitaEnabled = daita.state == .on
                     settings.jumboTUN = jumbo.state == .on
                     settings.socksEnabled = socks.state == .on
+                    settings.i2pWeb = i2pWeb.state == .on
                     settings.startupMode = (startup.selectedItem?.representedObject as? String) ?? "smart-auto"
                     settings.autoConnect = auto.state == .on
                     if let capturedDevice, supportsDeviceSettings {

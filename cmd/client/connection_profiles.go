@@ -77,6 +77,7 @@ type connectionProfilePreferences struct {
 	DAITARateKbps          *int                           `json:"daita_rate_kbps,omitempty"`
 	JumboTUN               bool                           `json:"jumbo_tun"`
 	SocksEnabled           bool                           `json:"socks_enabled"`
+	I2PWeb                 bool                           `json:"i2p_web,omitempty"`
 	DNSMode                string                         `json:"dns_mode"`
 	DNSProtocol            string                         `json:"dns_protocol,omitempty"`
 	DNSHost                string                         `json:"dns_host,omitempty"`
@@ -366,7 +367,7 @@ func snapshotConnectionPreferences(p common.RouterProfile, customLayers []string
 		HomeLANCIDRs: &lan, StartupMode: &startup, AutoConnect: &autoConnect,
 		AutoRequireEncrypted: p.AutoRequireEncrypted, AutoRequireObfuscation: p.AutoRequireObfuscation,
 		BaseTunnel: p.BaseTunnel, BaseFallback: p.BaseFallback, StartLayer: startLayer, MTUPolicy: p.MTUPolicy, ManualMTU: p.ManualMTU,
-		DAITAEnabled: p.DAITAEnabled, DAITARateKbps: &p.DAITARateKbps, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled,
+		DAITAEnabled: p.DAITAEnabled, DAITARateKbps: &p.DAITARateKbps, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled, I2PWeb: p.I2PWeb,
 		DNSMode: p.DNSMode, DNSProtocol: p.DNSProtocol, DNSHost: p.DNSHost, DNSPort: p.DNSPort,
 		DNSServerName: p.DNSServerName, DNSPath: p.DNSPath, HomeDNSCaptured: homeDNSCaptured,
 		MultihopEnabled: p.MultihopEnabled, MultihopEntryID: p.MultihopEntryID, MultihopExitID: p.MultihopExitID,

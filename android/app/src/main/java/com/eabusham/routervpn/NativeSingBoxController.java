@@ -165,6 +165,14 @@ final class NativeSingBoxController {
         try {
             if (AndroidStartLayer.nativeXray(modeId)) patchedConfig = AndroidXrayLibboxPolicy.applyDevice(root, patchedConfig);
             if (!orderedCustom) patchedConfig = applyPerformance(root, patchedConfig);
+            JSONObject paired = AndroidProfileSelection.selectedRouterProfile(root);
+            if (AndroidNativeProfilePolicy.booleanPolicy(paired, "i2p_web", false)) {
+                if (!"router-vpn".equals(paired.optString("node_kind", "router-vpn")) || !paired.isNull("external")
+                        || paired.optBoolean("multihop_enabled") || paired.optBoolean("socks_enabled")
+                        || !AndroidNativeProfilePolicy.splitPackages(paired).isEmpty())
+                    throw new IllegalStateException("I2P web requires a single paired VPN without split routing or SOCKS5.");
+                patchedConfig = new JSONObject(Libbox.routerBoardWebProxyConfig(patchedConfig.toString()));
+            }
             if (orderedCustom || nativePQFamily(modeId) || AndroidNativeMAXProfile.isMode(modeId)) RouterPQNative.install();
             Libbox.checkConfig(patchedConfig.toString());
             byte[] config = (patchedConfig.toString(2) + "\n").getBytes(StandardCharsets.UTF_8);

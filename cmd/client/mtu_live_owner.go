@@ -35,6 +35,7 @@ type mtuLiveOwner struct {
 	cleanupOnce                sync.Once
 	stopped, committed, closed bool
 	changed, restored          bool
+	testCeiling                int
 }
 
 const mtuLinuxNativeProtectionScope = "linux-node-owner-v1"
@@ -203,6 +204,10 @@ func (owner *mtuLiveOwner) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Action == "set" {
+		if owner.testCeiling > 0 && request.MTU > owner.testCeiling && request.MTU != owner.initial.MTU {
+			http.Error(w, "MTU exceeds the captured packet budget", http.StatusConflict)
+			return
+		}
 		owner.changed = true // A failed write may still require owned rollback.
 		next, changeErr := owner.kernel.Change(owner.current, request.MTU)
 		// A native transaction may return its own rollback reader on failure.

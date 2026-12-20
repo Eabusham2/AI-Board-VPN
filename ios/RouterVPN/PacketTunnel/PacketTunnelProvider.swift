@@ -847,6 +847,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func startCapturedProvider(_ provider: [String: Any], root: [String: Any], profile: [String: Any], strict: Bool,
                                        completion: @escaping (Error?) -> Void) throws {
+        if profile["i2p_web"] as? Bool == true && provider["engine"] as? String != "libbox" {
+            throw tunnelError(58, "I2P web requires a single paired Libbox VPN.")
+        }
         switch (provider["engine"] as? String ?? "wireguard").lowercased() {
         case "wireguard": try startWireGuard(provider: provider, root: root, selectedProfile: profile, completionHandler: completion)
         case "multihop-libbox": try startMultihop(provider: provider, root: root, selectedProfile: profile, completionHandler: completion)
@@ -1809,6 +1812,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var performanceProfile = selectedProfile
         performanceProfile["node_proof_id"] = expectedNodeID
         if rawProfileID != "custom" { files = try performanceFiles(files, entryProfile: performanceProfile, exitProfile: performanceProfile) }
+        if selectedProfile["i2p_web"] as? Bool == true {
+            guard standalone, (selectedProfile["node_kind"] as? String ?? "router-vpn") == "router-vpn",
+                  selectedProfile["external"] == nil, selectedProfile["multihop_enabled"] as? Bool != true,
+                  selectedProfile["socks_enabled"] as? Bool != true,
+                  (selectedProfile["split_tunnel_mode"] as? String ?? "off") == "off",
+                  let original = files["sing-box.json"], let config = String(data: original, encoding: .utf8) else {
+                throw tunnelError(58, "I2P web requires one paired VPN with SOCKS5 and per-app routing off.")
+            }
+            var failure: NSError?
+            let updated: String? = LibboxRouterBoardWebProxyConfig(config, &failure)
+            if let failure { throw failure }
+            guard let updated, !updated.isEmpty else { throw tunnelError(58, "I2P web proxy configuration is missing.") }
+            files["sing-box.json"] = Data(updated.utf8)
+        }
         return LibboxCompilation(files: files, nodeID: expectedNodeID,
                                  proofURL: try selectedProofURL(selectedProfile),
                                  profile: try JSONSerialization.data(withJSONObject: selectedProfile))

@@ -91,7 +91,7 @@ enum IOSDNSRuntimePolicy {
         let start = clean(profile.startLayer).lowercased()
         let layeredBase = !["", "off", "none", "disabled"].contains(start)
         // Keep a protected connection inside the provider that switches strategies in place.
-        return profile.requestsRouteLockdown || profile.dnsParallel == true || layeredBase ||
+        return profile.requestsRouteLockdown || profile.dnsParallel == true || profile.i2pWeb == true || layeredBase ||
             dns?.wireGuardCompatible == false || profile.homeLANAccess == false || ipv6 == "off" ||
             profile.daitaEnabled == true || profile.jumboTUN == true
     }

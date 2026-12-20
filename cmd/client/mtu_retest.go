@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"router-vpn/internal/common"
+	"router-vpn/internal/mobilemtu"
+	"router-vpn/internal/mobilemultihop"
 )
 
 const mtuRetestTimeout = 2 * time.Minute
@@ -42,6 +44,7 @@ type mtuLiveSnapshot struct {
 	// Comparison only: the Linux consumer independently retains the original
 	// active host before opening its private lease. A route/name cannot supply it.
 	nodeRecord *desktopNodeMTURecord
+	nodePolicy *mobilemultihop.DesktopNodePolicy
 }
 
 type mtuWinner struct {
@@ -50,6 +53,7 @@ type mtuWinner struct {
 	SuccessRatio float64 `json:"success_ratio"`
 	Mbps         float64 `json:"mbps"`
 	MedianRTTMs  float64 `json:"median_rtt_ms"`
+	LoadedRTTMs  float64 `json:"loaded_rtt_ms,omitempty"`
 }
 
 type mtuMeasurementResult struct {
@@ -204,6 +208,14 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	baseEnv = append(baseEnv, liveSnapshot.Owner.Environment()...)
+	var ceiling int
+	if !operation.automatic {
+		ceiling = bestMTUCeiling(a, snapshot, liveSnapshot)
+		liveSnapshot.Owner.mu.Lock()
+		liveSnapshot.Owner.testCeiling = ceiling
+		liveSnapshot.Owner.mu.Unlock()
+		baseEnv = append(baseEnv, "HOMEVPN_MTU_BEST_MAX="+strconv.Itoa(ceiling))
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), mtuRetestTimeout)
 	defer cancel()
@@ -232,6 +244,17 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 	if err := validateMTUMeasurementAgainstLiveSnapshot(measurement, liveSnapshot); err != nil {
 		failMTURetestWithLiveRollback(w, http.StatusConflict, err.Error(), liveSnapshot)
 		return
+	}
+	if !operation.automatic {
+		rows, selectErr := measurement.selectBest(ceiling)
+		if selectErr != nil {
+			failMTURetestWithLiveRollback(w, http.StatusBadGateway, selectErr.Error(), liveSnapshot)
+			return
+		}
+		rawResult["winner"] = measurement.Winner
+		operation.mu.Lock()
+		operation.status.Candidates = rows
+		operation.mu.Unlock()
 	}
 	if err := liveSnapshot.Owner.ValidateMTU(liveSnapshot.OriginalMTU); err != nil {
 		failMTURetestWithLiveRollback(w, http.StatusConflict, err.Error(), liveSnapshot)
@@ -504,6 +527,82 @@ func decodeMTUMeasurement(out []byte) (mtuMeasurementResult, map[string]any, err
 		return mtuMeasurementResult{}, nil, errors.New("optimizer returned an invalid path fingerprint")
 	}
 	return result, raw, nil
+}
+
+// Use the captured graph, including its packet carriers, before changing
+// the interface. A previously saved winning MTU is not a path ceiling.
+func bestMTUCeiling(a *app, snapshot mtuRetestSnapshot, live mtuLiveSnapshot) int {
+	fallback := min(live.OriginalMTU, mobilemtu.AutoPacketCeiling)
+	if path := snapshot.Multihop; path != nil {
+		if chain := path.Chain; chain != nil {
+			if chain.Execution != nil && chain.Execution.projection != nil {
+				if bound, err := chain.Execution.projection.MTUPlan(); err == nil {
+					return min(bound.Ceiling, mobilemtu.AutoPacketCeiling)
+				}
+			} else if chain.Native != nil && chain.Native.chain != nil && chain.Native.chain.chain != nil {
+				if bound, err := chain.Native.chain.chain.MTUPlan(); err == nil {
+					return min(bound.Ceiling, mobilemtu.AutoPacketCeiling)
+				}
+			}
+		}
+		return fallback
+	}
+	// Native platform hosts clear the staging bytes after launch. Read the
+	// original policy instead of relying on the last Auto-selected size.
+	if live.nodePolicy != nil {
+		return bestMTUGraphCeiling(live.nodePolicy.Config(), fallback)
+	}
+	if raw, ok := lookupDesktopNativeLaunch(a); ok {
+		if launch, ok := raw.(*desktopNodeLaunch); ok && launch.command == live.Owner.command {
+			return bestMTUGraphCeiling(string(launch.config), fallback)
+		}
+	}
+	return fallback
+}
+
+func bestMTUGraphCeiling(config string, fallback int) int {
+	var graph struct {
+		Inbounds []struct {
+			Type string `json:"type"`
+			MTU  int    `json:"mtu"`
+		} `json:"inbounds"`
+	}
+	if len(config) <= 4<<20 && json.Unmarshal([]byte(config), &graph) == nil {
+		for _, in := range graph.Inbounds {
+			if in.Type == "tun" {
+				if plan, err := mobilemtu.NewPlan(config, in.MTU); err == nil {
+					return min(plan.Ceiling, mobilemtu.AutoPacketCeiling)
+				}
+				break
+			}
+		}
+	}
+	return fallback
+}
+
+func (m *mtuMeasurementResult) selectBest(ceiling int) ([]mobilemtu.Candidate, error) {
+	if len(m.Results) == 0 || len(m.Results) > 16 || ceiling < 1200 || ceiling > mobilemtu.AutoPacketCeiling {
+		return nil, errors.New("invalid MTU test range")
+	}
+	bySize := make(map[int]mtuWinner)
+	rows := make([]mobilemtu.Candidate, 0, len(m.Results))
+	for _, r := range m.Results {
+		if _, duplicate := bySize[r.MTU]; duplicate || r.MTU < 1200 || r.MTU > ceiling {
+			return nil, errors.New("MTU test returned a duplicate or out-of-budget size")
+		}
+		bySize[r.MTU] = r
+		rows = append(rows, mobilemtu.Candidate{MTU: r.MTU, Working: r.Working && r.SuccessRatio == 1 && r.LoadedRTTMs > 0 && r.MedianRTTMs > 0 && r.Mbps > 0,
+			MedianRTT: r.MedianRTTMs, LoadedRTT: r.LoadedRTTMs, BurstMbps: r.Mbps, LatencyKind: "UDP burst"})
+	}
+	if _, tested := bySize[ceiling]; !tested {
+		return nil, errors.New("MTU test omitted the captured ceiling")
+	}
+	winner, ok := mobilemtu.Best(rows, m.OriginalMTU, 1200, ceiling)
+	if !ok {
+		return nil, errors.New("no loss-free MTU had both idle and loaded latency measurements")
+	}
+	m.Winner = bySize[winner.MTU]
+	return rows, nil
 }
 
 func validateMTUMeasurementAgainstLiveSnapshot(measurement mtuMeasurementResult, live mtuLiveSnapshot) error {

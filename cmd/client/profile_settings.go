@@ -37,6 +37,7 @@ type profileSettingsRequest struct {
 	DAITAEnabled           *bool                 `json:"daita_enabled,omitempty"`
 	JumboTUN               *bool                 `json:"jumbo_tun,omitempty"`
 	SocksEnabled           *bool                 `json:"socks_enabled,omitempty"`
+	I2PWeb                 *bool                 `json:"i2p_web,omitempty"`
 }
 
 type profileSettingsResponse struct {
@@ -73,6 +74,7 @@ type profileSettingsResponse struct {
 	DAITAEnabled                 bool                 `json:"daita_enabled"`
 	JumboTUN                     bool                 `json:"jumbo_tun"`
 	SocksEnabled                 bool                 `json:"socks_enabled"`
+	I2PWeb                       bool                 `json:"i2p_web"`
 	Note                         string               `json:"note"`
 }
 
@@ -283,10 +285,10 @@ func applyProfileSettings(profile common.RouterProfile, q profileSettingsRequest
 		switch value {
 		case "", "auto":
 			updated.BaseTunnel = "auto"
-		case "wg", "awg":
+		case "wg", "awg", "shadowsocks":
 			updated.BaseTunnel = value
 		default:
-			return profile, errors.New("base_tunnel must be auto, wg, or awg")
+			return profile, errors.New("base_tunnel must be auto, wg, awg or shadowsocks")
 		}
 	}
 	if q.BaseFallback != nil {
@@ -316,6 +318,13 @@ func applyProfileSettings(profile common.RouterProfile, q profileSettingsRequest
 	}
 	if q.SocksEnabled != nil {
 		updated.SocksEnabled = *q.SocksEnabled
+	}
+	if q.I2PWeb != nil {
+		updated.I2PWeb = *q.I2PWeb
+	}
+	if updated.I2PWeb && (updated.External != nil || updated.MultihopEnabled || updated.SocksEnabled ||
+		updated.SplitTunnelMode != "" && updated.SplitTunnelMode != "off") {
+		return profile, errors.New("I2P web requires one paired VPN with SOCKS5 and per-app routing off")
 	}
 	if err := common.NormalizeRouterProfile(&updated); err != nil {
 		return profile, err
@@ -361,7 +370,8 @@ func writeProfileSettings(w http.ResponseWriter, p common.RouterProfile) {
 		MTUPolicy: p.MTUPolicy, ManualMTU: p.ManualMTU,
 		EffectiveMTU: p.EffectiveMTU, EffectiveMTUSource: p.EffectiveMTUSource,
 		DAITAEnabled: p.DAITAEnabled, JumboTUN: p.JumboTUN, SocksEnabled: p.SocksEnabled,
-		Note: "Settings apply only to the selected AI-Board-VPN profile. Disconnect and wait for any AUTO, SMART or CUSTOM transition to finish before editing. New profiles default to SMART AUTO, IPv6 On, Auto MTU and Start Layer Off. Direct AES uses authenticated TLS or DTLS and reuses native SS2022 AES-256-GCM where it already protects a lane. The original AES option uses Shadowsocks 2022. AES+XOR adds whitening after authentication. Unsupported configurations fail closed.",
+		I2PWeb: p.I2PWeb,
+		Note:   "Settings apply only to the selected AI-Board-VPN profile. Disconnect and wait for any AUTO, SMART or CUSTOM transition to finish before editing. New profiles default to SMART AUTO, IPv6 On, Auto MTU and Start Layer Off. Direct AES uses authenticated TLS or DTLS and reuses native SS2022 AES-256-GCM where it already protects a lane. The original AES option uses Shadowsocks 2022. AES+XOR adds whitening after authentication. Unsupported configurations fail closed.",
 	}
 	if runtime.GOOS == "darwin" && p.External == nil && p.NodeKind == "router-vpn" {
 		response.MacNaiveH3Parallel = &p.MacNaiveH3Parallel

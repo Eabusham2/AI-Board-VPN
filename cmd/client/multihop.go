@@ -225,6 +225,9 @@ func multihopNodeSummaries(profiles []common.RouterProfile) []multihopNodeSummar
 }
 
 func validateMultihopStartLayer(control common.RouterProfile) error {
+	if control.I2PWeb {
+		return errors.New("turn off I2P web before using a separate multihop route")
+	}
 	mode, err := common.NormalizeStartLayerMode(control.StartLayer)
 	if err != nil {
 		return fmt.Errorf("multihop control profile has an invalid Start Layer preference: %w", err)
@@ -238,17 +241,17 @@ func validateMultihopStartLayer(control common.RouterProfile) error {
 // Shared by actual multihop launch and pre-connect candidate measurements.
 // A captured explicit base wins, then entry preference, then control preference.
 func resolveMultihopEntryBase(control, entry common.RouterProfile, requested string) string {
-	base := normalizeBase(requested)
-	if base == "auto" {
-		base = normalizeBase(entry.BaseTunnel)
+	if base := normalizeBase(requested); base != "auto" {
+		return base
 	}
-	if base == "auto" {
-		base = normalizeBase(control.BaseTunnel)
+	// Multihop has its own explicit Shadowsocks entry mode. Its legacy
+	// automatic base choice resolves only WG/AWG packet variants.
+	for _, saved := range []string{entry.BaseTunnel, control.BaseTunnel} {
+		if base := normalizeBase(saved); base == "wg" || base == "awg" {
+			return base
+		}
 	}
-	if base == "auto" {
-		base = "wg"
-	}
-	return base
+	return "wg"
 }
 
 func resolveMultihopSelection(control common.RouterProfile, profiles []common.RouterProfile, q multihopConnectRequest) (multihopSelection, error) {

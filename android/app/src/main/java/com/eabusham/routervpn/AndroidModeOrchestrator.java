@@ -382,7 +382,20 @@ final class AndroidModeOrchestrator {
                     for(String base:new String[]{"wg","awg"}){String id=variants.optString(base,"");if(!id.isEmpty())candidateIds.add(id);}
                     if(candidateIds.size()!=1)throw new IllegalStateException("Logical mode without a base selector requires exactly one runtime variant.");
                 }else{
-                    for(String base:baseOrder(selectedProfile(root),logical.optBoolean("fallback",false))){String id=variants.optString(base,"");if(!id.isEmpty()&&!candidateIds.contains(id))candidateIds.add(id);}
+                    for(String base:baseOrder(selectedProfile(root),logical.optBoolean("fallback",false),logicalId)){
+                        String id=variants.optString(base,"");
+                        if("shadowsocks".equals(base)){
+                            // Previously paired bundles declare the same runtime only as a standalone mode.
+                            if(!variants.has(base)){
+                                JSONObject ss=findLogical(root.optJSONArray("logicalModes"),base);
+                                if(ss==null)ss=findLogical(root.optJSONArray("logical_modes"),base);
+                                JSONObject standalone=ss==null?null:ss.optJSONObject("variants");
+                                if(standalone!=null)id=standalone.optString("native","");
+                            }
+                            if(!base.equals(id))throw new IllegalStateException("This node has no paired Shadowsocks 2022 base.");
+                        }
+                        if(!id.isEmpty()&&!candidateIds.contains(id))candidateIds.add(id);
+                    }
                 }
                 Candidate winner=null;List<String> failures=new ArrayList<>();
                 for(String rawId:candidateIds){Candidate c=byId.get(rawId);if(c==null){failures.add(rawId+": unavailable on Android under current node/Start Layer policy");continue;}cb.progress(logical.optString("name",logicalId)+" trying "+c.name+"…");if(startAndProve(bundle,c,cb)){winner=c;break;}failures.add(rawId+": selected-node proof or Start Layer requirement failed");}
@@ -391,7 +404,8 @@ final class AndroidModeOrchestrator {
                 synchronized(AndroidHomeStateStore.class){
                 checkedBundle(bundle);current=winner;activeSource=selectionSource;
                 String transition=candidateIds.get(0).equals(winner.id)?"":candidateIds.get(0)+" -> "+winner.id;
-                AndroidHomeStateStore.connectedPaired(context,selectionOwner,winner.id,baseFor(winner),transition,winner.exitProof);
+                String actualBase="base-raw".equals(logicalId)&&"shadowsocks".equals(winner.id)?"shadowsocks":baseFor(winner);
+                AndroidHomeStateStore.connectedPaired(context,selectionOwner,winner.id,actualBase,transition,winner.exitProof);
                 reportProved(winner,cb);
                 }
                 if(winner.kind==Kind.LIBBOX)LayeredVpnService.startAutomaticMTU();
@@ -410,7 +424,7 @@ final class AndroidModeOrchestrator {
             selectionWorker=Thread.currentThread();
             try{
                 cb.owned(selectionSessionId);
-                List<String> bases=baseOrder(selectedProfile(checkedBundle(bundle)),true);
+                List<String> bases=baseOrder(selectedProfile(checkedBundle(bundle)),true,"all");
                 List<Candidate> candidates=collect(bundle,false,false);
                 candidates.removeIf(c->protectionRank(c)==0||!bases.contains(baseFor(c)));
                 candidates.sort(Comparator.<Candidate>comparingInt(AndroidModeOrchestrator::protectionRank).reversed().thenComparingInt(c->bases.indexOf(baseFor(c))).thenComparingInt(c->c.order));
@@ -440,14 +454,18 @@ final class AndroidModeOrchestrator {
     private static String baseFor(Candidate c){if(c==null)return"";if(c.kind==Kind.WG||"wg".equals(c.id)||"wg-pq".equals(c.id)||c.id.endsWith("-wg"))return"wg";if(c.kind==Kind.AWG||c.id.startsWith("awg2-")||c.id.endsWith("-awg"))return"awg";if(c.kind==Kind.LIBBOX)return"libbox";return"xray";}
     private static int protectionRank(Candidate c){switch(c.id){case"max-tls-wg":case"max-tls-awg":return 2;case"max-quic-wg":case"max-quic-awg":return 1;default:return 0;}}
 
-    private static List<String> baseOrder(JSONObject profile,boolean logicalFallback){
+    private static List<String> baseOrder(JSONObject profile,boolean logicalFallback,String logicalId){
         Object raw=profile==null?null:profile.opt("base_tunnel");
         if(raw!=null&&!(raw instanceof String))throw new IllegalStateException("Base preference must be a string.");
         String preferred=raw==null?"auto":((String)raw).trim().toLowerCase(Locale.ROOT);
         if(preferred.isEmpty())preferred="auto";
-        if(!java.util.Arrays.asList("auto","wg","awg").contains(preferred))throw new IllegalStateException("Unknown base preference.");
+        if(!java.util.Arrays.asList("auto","wg","awg","shadowsocks").contains(preferred))throw new IllegalStateException("Unknown base preference.");
         Object fallback=profile==null?null:profile.opt("base_fallback");
         if(fallback!=null&&!(fallback instanceof Boolean))throw new IllegalStateException("Base fallback must be a boolean.");
+        if("shadowsocks".equals(preferred)){
+            if(!"base-raw".equals(logicalId))throw new IllegalStateException("Shadowsocks 2022 is a Raw tunnel base. Choose Auto, WireGuard or AmneziaWG for this mode.");
+            return java.util.Collections.singletonList(preferred);
+        }
         String first="awg".equals(preferred)?"awg":"wg";
         List<String> order=new ArrayList<>();order.add(first);
         if("auto".equals(preferred)||(logicalFallback&&!Boolean.FALSE.equals(fallback)))order.add("wg".equals(first)?"awg":"wg");
@@ -871,6 +889,7 @@ final class AndroidModeOrchestrator {
             if(profile!=null&&AndroidNativeProfilePolicy.booleanPolicy(profile,"auto_require_pq",false)&&!AndroidNativeProfilePolicy.quantumMode(id))continue;
             if(requireEncrypted&&!hasEncrypted(layers))continue;if(requireObfuscation&&!hasObfuscation(layers))continue;
             Kind kind=null;if(!strict&&"wg".equals(id)&&!AndroidNativeProfilePolicy.requiresLibbox(root)&&has(profiles,"wg","wg.conf"))kind=Kind.WG;else if(!strict&&NativeAmneziaWGController.supportedRawProfile(id)&&has(profiles,id,"awg.conf")&&!AndroidNativeProfilePolicy.requiresLibbox(root))kind=Kind.AWG;else if(direct.contains(id))kind=Kind.LIBBOX;else if(directXray.contains(id)&&!AndroidStartLayer.nativeXray(id))kind=Kind.XRAY;if(kind==null)continue;
+            if(profile!=null&&AndroidNativeProfilePolicy.booleanPolicy(profile,"i2p_web",false)&&kind!=Kind.LIBBOX)continue;
             if(startLayerEnabled){
                 if(kind!=Kind.LIBBOX||!AndroidStartLayer.supportsRawMode(id))continue;
             }

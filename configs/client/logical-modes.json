@@ -2,10 +2,10 @@
   {
     "id": "base-raw",
     "name": "Raw tunnel",
-    "description": "Fastest encrypted base tunnel. Choose WireGuard or AmneziaWG; Auto fallback tries the other base if the preferred one is unavailable.",
+    "description": "Choose WireGuard, AmneziaWG Fast or the paired Shadowsocks 2022 profile. Auto and fallback switch only between WireGuard and AmneziaWG.",
     "base_selector": true,
     "fallback": true,
-    "variants": {"wg": "wg", "awg": "awg2-fast"}
+    "variants": {"wg": "wg", "awg": "awg2-fast", "shadowsocks": "shadowsocks"}
   },
   {
     "id": "base-pq",

@@ -32,7 +32,7 @@ struct ContentView: View {
     private func importBundle(_ result: Result<URL, Error>) {
         guard case .success(let url) = result, url.startAccessingSecurityScopedResource() else { return }
         defer { url.stopAccessingSecurityScopedResource() }
-        do { try model.importBundle(Data(contentsOf: url)) }
+        do { try model.importBundle(Data(contentsOf: url), newNode: true) }
         catch { model.message = "Import failed: \(error.localizedDescription)" }
     }
 }

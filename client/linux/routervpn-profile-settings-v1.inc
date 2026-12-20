@@ -718,8 +718,8 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     static const char *const kill_ids[] = {"off", "on-connect", "always"};
     static const char *const ipv6_labels[] = {"Auto", "On", "Off"};
     static const char *const ipv6_ids[] = {"auto", "on", "off"};
-    static const char *const base_labels[] = {"Auto", "WireGuard", "AmneziaWG"};
-    static const char *const base_ids[] = {"auto", "wg", "awg"};
+    static const char *const base_labels[] = {"Auto", "WireGuard", "AmneziaWG", "Shadowsocks 2022 (Raw only)"};
+    static const char *const base_ids[] = {"auto", "wg", "awg", "shadowsocks"};
     static const char *const start_layer_labels[] = {"Off — default", "Direct AES-256-GCM", "Shadowsocks AES-256-GCM", "Shadowsocks AES + XOR"};
     static const char *const start_layer_ids[] = {"off", "direct-aes-256-gcm", "aes-256-gcm", "aes-256-gcm+xor-whitening"};
     static const char *const mtu_labels[] = {"Default", "Auto measured", "Manual"};
@@ -732,7 +732,7 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     GtkWidget *ipv6 = profile_settings_combo_v7(ipv6_labels, ipv6_ids, G_N_ELEMENTS(ipv6_ids), obj_string(settings, "ipv6_mode"));
     profile_settings_grid_row_v7(grid, 1, "IPv6 policy", ipv6);
     GtkWidget *base = profile_settings_combo_v7(base_labels, base_ids, G_N_ELEMENTS(base_ids), obj_string(settings, "base_tunnel"));
-    profile_settings_grid_row_v7(grid, 2, "WG/AWG base", base);
+    profile_settings_grid_row_v7(grid, 2, "Tunnel base", base);
 
     GtkWidget *fallback = gtk_check_button_new_with_label("Allow WG/AWG base fallback");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(fallback), json_object_has_member(settings, "base_fallback") && json_object_get_boolean_member(settings, "base_fallback"));
@@ -771,6 +771,9 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     GtkWidget *socks = gtk_check_button_new_with_label("Local SOCKS5 TCP utility (127.0.0.1:1080)");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(socks), json_object_has_member(settings, "socks_enabled") && json_object_get_boolean_member(settings, "socks_enabled"));
     gtk_box_pack_start(GTK_BOX(box), socks, FALSE, FALSE, 0);
+    GtkWidget *i2p_web = gtk_check_button_new_with_label("I2P web via VPN board (browser proxy 127.0.0.1:4444)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(i2p_web), json_object_has_member(settings, "i2p_web") && json_object_get_boolean_member(settings, "i2p_web"));
+    gtk_box_pack_start(GTK_BOX(box), i2p_web, FALSE, FALSE, 0);
 
     GtkWidget *startup = profile_settings_combo_v7(startup_labels, startup_ids, G_N_ELEMENTS(startup_ids), obj_string(settings, "startup_mode"));
     profile_settings_grid_row_v7(grid, 6, "Startup behavior", startup);
@@ -789,7 +792,7 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
     gtk_box_pack_start(GTK_BOX(box), effective, FALSE, FALSE, 0);
 
     GtkWidget *save_button = gtk_dialog_get_widget_for_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
-    GtkWidget *mutable_widgets[] = {multihop, lan, kill, ipv6, base, fallback, mtu, manual, daita, jumbo, socks, startup, autoconnect};
+    GtkWidget *mutable_widgets[] = {multihop, lan, kill, ipv6, base, fallback, mtu, manual, daita, jumbo, socks, i2p_web, startup, autoconnect};
     for (guint i = 0; i < G_N_ELEMENTS(mutable_widgets); i++) gtk_widget_set_sensitive(mutable_widgets[i], !mutation_busy);
     if (save_button != NULL) gtk_widget_set_sensitive(save_button, !mutation_busy);
     if (mutation_busy) gtk_label_set_text(GTK_LABEL(note), "Connected/transitioning: settings are read-only. Disconnect AI-Board-VPN or let the active transition finish before saving persistent node policy.");
@@ -825,6 +828,7 @@ static void on_profile_settings_v7(GtkButton *button, gpointer data) {
             json_builder_add_int_value(builder, manual_mtu);
             ADD_BOOL("daita_enabled", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(daita)));
             ADD_BOOL("jumbo_tun", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(jumbo)));
+            ADD_BOOL("i2p_web", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(i2p_web)));
             ADD_BOOL("socks_enabled", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(socks)));
             ADD_STR("startup_mode", gtk_combo_box_get_active_id(GTK_COMBO_BOX(startup)));
             ADD_BOOL("auto_connect", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(autoconnect)));

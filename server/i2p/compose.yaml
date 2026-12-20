@@ -1,0 +1,64 @@
+# Optional standalone stack. No host files or changes to the existing VPN stack.
+# Requires the paired VPN's 10.77.0.1 address and a trusted I2P outproxy hostname.
+name: router-vpn-i2p
+services:
+  router:
+    image: purplei2p/i2pd:release-3.0.0.1@sha256:f3ff7f0e501cc6baf383a5ca2a04659e0c9c8f8e9781e86aead2aa4decd27c9a
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      I2P_OUTPROXY: ${I2P_OUTPROXY:?Set the trusted outproxy hostname ending in .i2p}
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        # Never interpret an arbitrary URL, a regular Internet host or an empty
+        # value as an I2P exit. The board operator picks the outproxy.
+        case "$${I2P_OUTPROXY:-}" in
+          ''|.*|-*|*..*|*.-*|*-.*|*[!a-z0-9.-]*) exit 64 ;;
+          ?*.i2p) ;;
+          *) exit 64 ;;
+        esac
+        [ "$${#I2P_OUTPROXY}" -le 253 ] || exit 64
+        exec /entrypoint.sh --notransit --ntcp2.published=false --ssu2.enabled=false \
+          --http.enabled=false --sam.enabled=false --socksproxy.enabled=false \
+          --upnp.enabled=false --reseed.verify=true --httpproxy.addresshelper=false \
+          --httpproxy.enabled=true --httpproxy.address=0.0.0.0 --httpproxy.port=4444 \
+          "--httpproxy.outproxy=http://$${I2P_OUTPROXY}"
+    volumes:
+      - router-data:/home/i2pd/data
+    ports:
+      - "127.0.0.1:24444:4444/tcp"
+  vpn-ingress:
+    image: haproxy:3.2-alpine@sha256:eafff59d618230cbbfac285637a1d4e8320b44f36d5fafde41926e86b2bb126e
+    depends_on: [router]
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=1m,mode=1777
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        umask 077
+        cat >/tmp/i2p.cfg <<'CFG'
+        global
+            maxconn 256
+
+        defaults
+            mode tcp
+            timeout connect 5s
+            timeout client 5m
+            timeout server 5m
+
+        listen i2p_web
+            bind 10.77.0.1:4444
+            acl vpn_peer src 10.77.0.0/24 10.78.0.0/24
+            tcp-request connection reject unless vpn_peer
+            server private_router 127.0.0.1:24444
+        CFG
+        exec haproxy -db -f /tmp/i2p.cfg
+volumes:
+  router-data:

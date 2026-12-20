@@ -126,6 +126,7 @@ enum IOSRuntimeSelector {
             switch base {
             case "", "auto", "wg", "wireguard": preferred = "wg"
             case "awg", "awg2", "amneziawg": preferred = "awg"
+            case "shadowsocks": throw IOSRuntimeSelectionError.unsupportedMode("ALL requires a WireGuard or AmneziaWG base. Change the tunnel base in Settings.")
             default: throw IOSRuntimeSelectionError.unsupportedMode("Unknown saved tunnel base; refusing a silent ALL fallback.")
             }
             let fallback = base.isEmpty || base == "auto" || (logical.fallback && profile?.baseFallback == true)
@@ -143,7 +144,10 @@ enum IOSRuntimeSelector {
         var selections: [IOSRuntimeSelection] = []
         for rawID in try orderedVariantIDs(logical, bundle: bundle) {
             do {
-                let selection = try selectRawCore(bundle: bundle, rawProfileID: rawID, logicalModeID: logical.id)
+                // The provider freezes one logical identity per raw profile. Both
+                // Shadowsocks entry points must refer to that same catalog entry.
+                let identity = rawID == "shadowsocks" ? self.logicalModeID(for: rawID, in: bundle) : logical.id
+                let selection = try selectRawCore(bundle: bundle, rawProfileID: rawID, logicalModeID: identity)
                 try IOSDNSRuntimePolicy.validate(selection: selection, in: bundle)
                 selections.append(selection)
             } catch {
@@ -241,7 +245,10 @@ enum IOSRuntimeSelector {
     }
 
     static func logicalModeID(for rawProfileID: String, in bundle: ClientBundle) -> String {
-        bundle.logicalModes.first(where: { $0.variants.values.contains(rawProfileID) })?.id ?? rawProfileID
+        if let native = bundle.logicalModes.first(where: { $0.variants["native"] == rawProfileID }) {
+            return native.id
+        }
+        return bundle.logicalModes.first(where: { $0.variants.values.contains(rawProfileID) })?.id ?? rawProfileID
     }
 
     private static func selectRawCore(bundle: ClientBundle, rawProfileID: String, logicalModeID: String) throws -> IOSRuntimeSelection {
@@ -329,6 +336,15 @@ enum IOSRuntimeSelector {
             switch base {
             case "", "auto", "wg", "wireguard": preferred = "wg"
             case "awg", "awg2", "amneziawg": preferred = "awg"
+            case "shadowsocks":
+                guard logical.id == "base-raw" else {
+                    throw IOSRuntimeSelectionError.unsupportedMode("Shadowsocks 2022 is a Raw tunnel base. Choose Auto, WireGuard or AmneziaWG for this mode.")
+                }
+                let standalone = bundle.logicalModes.first { $0.id == base }?.variants["native"]
+                guard (logical.variants[base] ?? standalone) == base else {
+                    throw IOSRuntimeSelectionError.unsupportedMode("This node has no paired Shadowsocks 2022 base.")
+                }
+                return [base]
             default: throw IOSRuntimeSelectionError.unsupportedMode("Unknown saved tunnel base; refusing a silent fallback.")
             }
             let fallback = base.isEmpty || base == "auto" || (logical.fallback && profile?.baseFallback == true)

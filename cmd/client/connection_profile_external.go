@@ -319,11 +319,12 @@ func (a *app) snapshotConnectionPathLocked(node common.RouterProfile) (*connecti
 
 func applySavedRouterConnectionPolicy(node common.RouterProfile, p *connectionProfilePreferences) (common.RouterProfile, error) {
 	seed := cloneRouterProfile(node)
+	seed.MultihopEnabled = p.MultihopEnabled
 	p.savedConnectionOptions.restore(&seed)
 	if p.DAITARateKbps != nil {
 		seed.DAITARateKbps = *p.DAITARateKbps
 	}
-	updated, err := applyProfileSettings(seed, profileSettingsRequest{HomeLANAccess: &p.HomeLANAccess, KillSwitchPolicy: &p.KillSwitchPolicy, IPv6Mode: &p.IPv6Mode, StartupMode: p.StartupMode, AutoConnect: p.AutoConnect, AutoRequireEncrypted: &p.AutoRequireEncrypted, AutoRequireObfuscation: &p.AutoRequireObfuscation, BaseTunnel: &p.BaseTunnel, BaseFallback: &p.BaseFallback, StartLayer: &p.StartLayer, MTUPolicy: &p.MTUPolicy, ManualMTU: &p.ManualMTU, DAITAEnabled: &p.DAITAEnabled, JumboTUN: &p.JumboTUN, SocksEnabled: &p.SocksEnabled})
+	updated, err := applyProfileSettings(seed, profileSettingsRequest{HomeLANAccess: &p.HomeLANAccess, KillSwitchPolicy: &p.KillSwitchPolicy, IPv6Mode: &p.IPv6Mode, StartupMode: p.StartupMode, AutoConnect: p.AutoConnect, AutoRequireEncrypted: &p.AutoRequireEncrypted, AutoRequireObfuscation: &p.AutoRequireObfuscation, BaseTunnel: &p.BaseTunnel, BaseFallback: &p.BaseFallback, StartLayer: &p.StartLayer, MTUPolicy: &p.MTUPolicy, ManualMTU: &p.ManualMTU, DAITAEnabled: &p.DAITAEnabled, JumboTUN: &p.JumboTUN, SocksEnabled: &p.SocksEnabled, I2PWeb: &p.I2PWeb})
 	if err != nil {
 		return node, err
 	}

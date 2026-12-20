@@ -35,7 +35,8 @@ final class AndroidProfileSettingsDialog {
             CheckBox lan=check(activity,"Allow home LAN access",profile.optBoolean("home_lan_access",true)); body.addView(lan);
             Spinner kill=spinner(activity,new String[]{"Off","On connect","Always / strict"},index(new String[]{"off","on-connect","always"},AndroidKillSwitchPolicy.savedPolicy(profile))); body.addView(label(activity,"Kill switch policy")); body.addView(kill);
             Spinner ipv6=spinner(activity,new String[]{"On — default","Auto","Off"},index(new String[]{"on","auto","off"},profile.optString("ipv6_mode","on"))); body.addView(label(activity,"IPv6 policy")); body.addView(ipv6);
-            Spinner base=spinner(activity,new String[]{"Auto","WireGuard","AmneziaWG"},index(new String[]{"auto","wg","awg"},profile.optString("base_tunnel","auto"))); body.addView(label(activity,"WG/AWG base preference")); body.addView(base);
+            String[] baseValues={"auto","wg","awg","shadowsocks"};
+            Spinner base=spinner(activity,new String[]{"Auto","WireGuard","AmneziaWG","Shadowsocks 2022 (Raw only)"},index(baseValues,profile.optString("base_tunnel","auto"))); body.addView(label(activity,"Tunnel base")); body.addView(base);
             CheckBox fallback=check(activity,"Allow WG/AWG base fallback",profile.optBoolean("base_fallback",false)); body.addView(fallback);
 
             String[] startupValues={"smart-auto","auto","last","manual"};
@@ -77,6 +78,12 @@ final class AndroidProfileSettingsDialog {
             CheckBox daita=check(activity,"DAITA-like traffic padding (bounded; supported modes only)",profile.optBoolean("daita_enabled",false)); body.addView(daita);
             CheckBox jumbo=check(activity,"Jumbo TUN / jumbo packet mode (compatible paths only)",profile.optBoolean("jumbo_tun",false)); body.addView(jumbo);
             CheckBox socks=check(activity,"Local SOCKS5 TCP utility (127.0.0.1:1080)",profile.optBoolean("socks_enabled",false)); body.addView(socks);
+            CheckBox i2pWeb=check(activity,"I2P web via VPN board",profile.optBoolean("i2p_web",false));
+            body.addView(i2pWeb);
+            String proxyUse=android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                    ? "For .i2p and public sites in apps that use the VPN web proxy."
+                    : "Set your browser's HTTP and HTTPS proxy to 127.0.0.1:4444 for .i2p and public sites.";
+            body.addView(label(activity,proxyUse+" Requires the board I2P service and an outproxy. The board can see destinations."));
             final boolean socksSupported=profile.has("custom_transports")&&!profile.optBoolean("multihop_enabled",false)
                     &&java.util.Arrays.asList("","off").contains(profile.optString("split_tunnel_mode","off"));
             if(!socksSupported){
@@ -98,7 +105,7 @@ final class AndroidProfileSettingsDialog {
             dialog.setOnShowListener(x->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
                 try {
                     if (AndroidVpnMutationGuard.isBusy(activity)) throw new IllegalStateException("VPN became active or began transitioning while settings were open; disconnect and try again.");
-                    String[] killValues={"off","on-connect","always"}, ipv6Values={"on","auto","off"}, baseValues={"auto","wg","awg"}, mtuValues={"auto","manual","default"};
+                    String[] killValues={"off","on-connect","always"}, ipv6Values={"on","auto","off"}, mtuValues={"auto","manual","default"};
                     String startLayerValue=startLayerValues[startLayer.getSelectedItemPosition()];
                     int manualValue=manual.getText().toString().trim().isEmpty()?0:Integer.parseInt(manual.getText().toString().trim()); String mtuPolicy=mtuValues[mtu.getSelectedItemPosition()];
                     if("manual".equals(mtuPolicy)&&(manualValue<576||manualValue>9000))throw new IllegalArgumentException("Fixed MTU must be 576–9000."); if(!"manual".equals(mtuPolicy))manualValue=0;
@@ -114,6 +121,9 @@ final class AndroidProfileSettingsDialog {
                     AndroidStartLayer.selectedMode(bundle);
                     profile.put("mtu_policy",mtuPolicy); profile.put("manual_mtu",manualValue);
                     profile.put("daita_enabled",daita.isChecked()); profile.put("jumbo_tun",jumbo.isChecked()); profile.put("socks_enabled",socks.isChecked());
+                    if(i2pWeb.isChecked() && (socks.isChecked() || profile.optBoolean("multihop_enabled") || !AndroidNativeProfilePolicy.splitPackages(profile).isEmpty()))
+                        throw new IllegalStateException("I2P web requires one paired VPN with SOCKS5 and per-app routing off.");
+                    if(i2pWeb.isChecked())profile.put("i2p_web",true);else profile.remove("i2p_web");
                     String startupValue=startupValues[startup.getSelectedItemPosition()];
                     profile.put("startup_mode",startupValue);profile.put("auto_connect",!"manual".equals(startupValue)&&autoConnect.isChecked());
                     if (AndroidVpnMutationGuard.isBusy(activity)) throw new IllegalStateException("VPN became active or began transitioning before settings commit; refusing to rewrite node policy.");

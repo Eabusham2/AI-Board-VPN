@@ -41,6 +41,7 @@ type DesktopPhysicalMetadata struct {
 type DesktopPhysicalCapture struct {
 	TUNTag, IPv6Mode    string
 	SOCKSUtility        bool
+	I2PWeb              bool `json:",omitempty"`
 	ConfiguredMTU       int
 	SelectedDNS         ExternalDesktopDNS
 	BootstrapDNS        []ExternalDesktopDNS
@@ -110,6 +111,7 @@ func (p *DesktopNodePolicy) PhysicalReadValidated() (string, DesktopPhysicalMeta
 		}, DesktopPhysicalCapture{
 			TUNTag: capture.TUNTag, IPv6Mode: capture.IPv6Mode, ConfiguredMTU: capture.ConfiguredMTU,
 			SOCKSUtility: capture.SOCKSUtility,
+			I2PWeb:       capture.I2PWeb,
 			SelectedDNS:  capture.SelectedDNS, BootstrapDNS: capture.BootstrapDNS, PhysicalRoots: capture.PhysicalRoots,
 			PrivateDestinations: capture.PrivateDestinations,
 		}, nil

@@ -162,6 +162,7 @@ for header in headers:
         assert symbol in header.read_text(), str(header)
     assert 'LibboxRouterComposeNativeBaseStartLayer' in header.read_text(), str(header)
     assert 'LibboxRouterCustomNodeConfig' in header.read_text(), str(header)
+    assert 'LibboxRouterBoardWebProxyConfig' in header.read_text(), str(header)
     assert 'LibboxRouterComposeXrayStartLayer' in header.read_text(), str(header)
     assert 'LibboxRouterResolveXrayStartLayerProfile' in header.read_text(), str(header)
     assert 'LibboxRouterCompileSIP003Profile' in header.read_text(), str(header)

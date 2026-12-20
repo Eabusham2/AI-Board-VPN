@@ -13,6 +13,8 @@ struct RouterVPNMacMTUSnapshot: Decodable {
         let packets_received: Int
         let datagram_bytes: Int?
         let median_rtt_ms: Double
+        let loaded_rtt_ms: Double?
+        let burst_mbps: Double?
         let latency_kind: String?
         let download: Transfer?
         let upload: Transfer?
@@ -58,7 +60,9 @@ struct RouterVPNMacMTUSnapshot: Decodable {
         for candidate in value.status.candidates ?? [] {
             guard (576...9000).contains(candidate.mtu), candidate.packets_sent >= 0,
                   (0...candidate.packets_sent).contains(candidate.packets_received), candidate.median_rtt_ms.isFinite,
-                  candidate.median_rtt_ms >= 0, (0...9000).contains(candidate.datagram_bytes ?? 0) else {
+                  candidate.median_rtt_ms >= 0,
+                  [candidate.loaded_rtt_ms, candidate.burst_mbps].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 >= 0 }),
+                  (0...9000).contains(candidate.datagram_bytes ?? 0) else {
                 throw NSError(domain: "RouterVPNMTU", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid MTU candidate measurement."])
             }
             for transfer in [candidate.download, candidate.upload].compactMap({ $0 }) {
@@ -403,7 +407,13 @@ final class RouterVPNMacMTUController {
                 if candidate.median_rtt_ms > 0 {
                     let kind = candidate.latency_kind == "https-response" ? "HTTPS response" :
                         ((candidate.datagram_bytes ?? 0) > 0 ? "authenticated UDP round trip" : (candidate.latency_kind ?? "reported response time"))
-                    line += String(format: " · %.2f ms", candidate.median_rtt_ms) + " (\(kind))"
+                    line += String(format: " · idle %.2f ms", candidate.median_rtt_ms) + " (\(kind))"
+                }
+                if let loaded = candidate.loaded_rtt_ms, loaded > 0 {
+                    line += String(format: " · loaded %.2f ms", loaded)
+                }
+                if let burst = candidate.burst_mbps, burst > 0 {
+                    line += String(format: " · burst %.1f Mbps", burst)
                 }
                 for (label, transfer) in [("download", candidate.download), ("upload", candidate.upload)] {
                     if let transfer, transfer.bytes > 0, transfer.seconds > 0 {

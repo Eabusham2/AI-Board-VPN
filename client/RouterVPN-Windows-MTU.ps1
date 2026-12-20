@@ -51,7 +51,14 @@ function global:Format-RouterVPNMTUCandidates {
         $Line="MTU $MTU : "+$(if($Working-is[bool]-and$Working){'working'}else{'not proved'})
         $Latency=Get-RouterVPNMTUValue $Candidate 'median_rtt_ms' 0
         $Kind=[string](Get-RouterVPNMTUValue $Candidate 'latency_kind' '')
-        if($Latency-is[ValueType]-and$Latency-isnot[bool]-and[double]$Latency-gt0-and$Kind){$Line+=' | '+$Kind+' '+([double]$Latency).ToString('0.0',[Globalization.CultureInfo]::InvariantCulture)+' ms'}
+        if($Latency-is[ValueType]-and$Latency-isnot[bool]-and[double]$Latency-gt0){
+            $Line+=' | idle '+([double]$Latency).ToString('0.00',[Globalization.CultureInfo]::InvariantCulture)+' ms'
+            if($Kind){$Line+=' ('+$Kind+')'}
+        }
+        $Loaded=Get-RouterVPNMTUValue $Candidate 'loaded_rtt_ms' 0
+        $Burst=Get-RouterVPNMTUValue $Candidate 'burst_mbps' 0
+        if($Loaded-is[ValueType]-and$Loaded-isnot[bool]-and[double]$Loaded-gt0){$Line+=' | loaded '+([double]$Loaded).ToString('0.00',[Globalization.CultureInfo]::InvariantCulture)+' ms'}
+        if($Burst-is[ValueType]-and$Burst-isnot[bool]-and[double]$Burst-gt0){$Line+=' | burst '+([double]$Burst).ToString('0.0',[Globalization.CultureInfo]::InvariantCulture)+' Mbps'}
         foreach($Direction in @('download','upload')){
             $Transfer=Get-RouterVPNMTUValue $Candidate $Direction
             $Rate=Get-RouterVPNMTUValue $Transfer 'mbps' 0
@@ -253,10 +260,10 @@ function global:Show-RouterVPNMTUDialog {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="AI-Board-VPN MTU" Width="690" Height="460" MinWidth="540" MinHeight="330" WindowStartupLocation="CenterOwner" Background="#0B1020" Foreground="#F5F7FF">
 <Grid Margin="20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 <TextBlock Text="MTU on the connected path" FontSize="23" FontWeight="Bold"/>
-<TextBlock Grid.Row="1" Margin="0,8,0,12" Foreground="#A8B6D5" TextWrapping="Wrap" Text="A running Auto measurement appears here. Retest starts a fresh measurement for this connection. Cancel waits for the captured test to finish or restore the previous MTU."/>
+<TextBlock Grid.Row="1" Margin="0,8,0,12" Foreground="#A8B6D5" TextWrapping="Wrap" Text="Test safe MTUs for this connection. Among sizes within 3% of the fastest, apply the one with the lowest combined idle and loaded latency. Cancel waits for the captured test to finish or restore the previous MTU."/>
 <TextBlock Name="MtuStatus" Grid.Row="2" TextWrapping="Wrap" Margin="0,0,0,10"/>
 <TextBox Name="MtuDetails" Grid.Row="3" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" Background="#101A2B" Foreground="#E8ECF8" Padding="10"/>
-<StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"><Button Name="Retest" Content="Retest MTU" Padding="12,6" Margin="4" IsEnabled="False"/><Button Name="CancelTest" Content="Cancel test" Padding="12,6" Margin="4" IsEnabled="False"/><Button Name="Close" Content="Close" Padding="12,6" Margin="4"/></StackPanel>
+<StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"><Button Name="Retest" Content="Test best MTU" Padding="12,6" Margin="4" IsEnabled="False"/><Button Name="CancelTest" Content="Cancel test" Padding="12,6" Margin="4" IsEnabled="False"/><Button Name="Close" Content="Close" Padding="12,6" Margin="4"/></StackPanel>
 </Grid></Window>
 '@
     $Reader=[Xml.XmlNodeReader]::new($Xaml);$Window=[Windows.Markup.XamlReader]::Load($Reader);$Reader.Dispose()

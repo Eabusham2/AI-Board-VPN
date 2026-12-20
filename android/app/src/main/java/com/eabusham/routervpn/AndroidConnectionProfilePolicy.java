@@ -27,7 +27,7 @@ final class AndroidConnectionProfilePolicy {
         only(source,allowed);
         for(Iterator<String> keys=source.keys();keys.hasNext();){
             String key=keys.next();Object value=source.get(key);
-            if(Arrays.asList("home_lan_access","kill_switch","base_fallback","auto_require_encrypted","auto_require_obfuscation","auto_require_pq","dns_parallel","daita_enabled","jumbo_tun","socks_enabled","auto_connect").contains(key)){
+            if(Arrays.asList("home_lan_access","kill_switch","base_fallback","auto_require_encrypted","auto_require_obfuscation","auto_require_pq","dns_parallel","daita_enabled","jumbo_tun","socks_enabled","i2p_web","auto_connect").contains(key)){
                 if(!(value instanceof Boolean))throw new IllegalArgumentException("Saved "+key+" must be On or Off.");
             }else if("dns_port".equals(key))integer(value,0,65535,key);
             else if("manual_mtu".equals(key))integer(value,0,9000,key);
@@ -66,7 +66,7 @@ final class AndroidConnectionProfilePolicy {
         choice(source,"ipv6_mode","","on","auto","off");
         if(external)AndroidExternalProtection.validate(source);
         else choice(source,"kill_switch_policy","","off","on-connect","always");
-        choice(source,"base_tunnel","","auto","wg","awg");
+        choice(source,"base_tunnel","","auto","wg","awg","shadowsocks");
         if (external) choice(source,"start_layer","","off","aes-256-gcm","aes-256-gcm+xor-whitening");
         else choice(source,"start_layer","","off","aes-256-gcm","aes-256-gcm+xor-whitening","direct-aes-256-gcm");
         if(external&&!tor)choice(source,"mtu_policy","auto","fixed","manual");

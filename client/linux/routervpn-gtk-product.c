@@ -578,9 +578,8 @@ static void on_connect(GtkButton *button, gpointer data) {
         return;
     }
     const char *mode = g_ptr_array_index(app->mode_ids, (guint)mode_index);
-    gint base_index = gtk_combo_box_get_active(GTK_COMBO_BOX(app->base_combo));
-    const char *base = base_index == 1 ? "wg" : (base_index == 2 ? "awg" : "auto");
-    char *body = g_strdup_printf("{\"mode\":\"%s\",\"base\":\"%s\"}", mode, base);
+    const char *base = gtk_combo_box_get_active_id(GTK_COMBO_BOX(app->base_combo));
+    char *body = g_strdup_printf("{\"mode\":\"%s\",\"base\":\"%s\"}", mode, base ? base : "auto");
     post_and_log(app, "/api/connect-logical", body, 180000, "Connect");
     g_free(body);
 }
@@ -654,9 +653,10 @@ static GtkWidget *build_modes_page(App *app) {
     gtk_label_set_xalign(GTK_LABEL(base_label), 0.0f);
     gtk_box_pack_start(GTK_BOX(box), base_label, FALSE, FALSE, 0);
     app->base_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->base_combo), "Auto");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->base_combo), "WireGuard");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->base_combo), "AmneziaWG");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->base_combo), "auto", "Auto");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->base_combo), "wg", "WireGuard");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->base_combo), "awg", "AmneziaWG");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->base_combo), "shadowsocks", "Shadowsocks 2022 (Raw only)");
     gtk_combo_box_set_active(GTK_COMBO_BOX(app->base_combo), 0);
     gtk_box_pack_start(GTK_BOX(box), app->base_combo, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), make_button("Connect Selected", G_CALLBACK(on_connect), app), FALSE, FALSE, 0);

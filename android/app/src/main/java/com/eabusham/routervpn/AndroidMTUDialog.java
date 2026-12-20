@@ -25,7 +25,7 @@ final class AndroidMTUDialog {
         text = new TextView(activity); text.setPadding(32, 24, 32, 24); text.setTextIsSelectable(true);
         ScrollView scroll = new ScrollView(activity); scroll.addView(text);
         dialog = new AlertDialog.Builder(activity).setTitle("Live Auto-MTU / Retest").setView(scroll)
-                .setPositiveButton("Retest", null).setNeutralButton("Cancel test", null).setNegativeButton("Close", null).create();
+                .setPositiveButton("Test best MTU", null).setNeutralButton("Cancel test", null).setNegativeButton("Close", null).create();
         dialog.setOnShowListener(d -> {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> operate("start"));
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> operate("cancel"));
@@ -114,14 +114,17 @@ final class AndroidMTUDialog {
             double rtt = row.optDouble("median_rtt_ms", Double.NaN);
             boolean publicSample = "https-response".equals(row.optString("latency_kind", ""));
             if (verified(row, publicSample ? "measured-public-system-tun-transfer" : "measured-private-system-tun"))
-                message.append(String.format(Locale.US, "%.1f↓ / %.1f↑ Mbps; %.2f ms%s", down, up, rtt, publicSample ? " HTTPS response" : " packet response"));
+                message.append(String.format(Locale.US, "%.1f↓ / %.1f↑ Mbps · idle %.2f ms%s", down, up, rtt, publicSample ? " HTTPS response" : " packet response"));
             else message.append("rejected — ").append(row.optString("failure", "no valid sample"));
+            double loaded = row.optDouble("loaded_rtt_ms", Double.NaN);
+            if (Double.isFinite(loaded) && loaded > 0)
+                message.append(String.format(Locale.US, " · loaded %.2f ms", loaded));
         }
         String failure = result.optString("failure", ""); if (!failure.isEmpty()) message.append("\n").append(failure);
         String policyNote = result.optString("policy_note", ""); if (!policyNote.isEmpty()) message.append("\n").append(policyNote);
         message.append(torConnection ? "\n\nTor uses TCP streams through this OS VPN. Interface capacity does not establish an unfragmented UDP packet limit." : publicTransfer ? "\n\nPublic HTTPS response and transfer measurements use this OS VPN; they do not establish an unfragmented UDP packet limit."
                 : "\n\nAuthenticated packets and private transfers use this OS VPN.");
-        message.append(" Retest can interrupt existing connections while replacing its TUN reader. Cancel restores the pre-test MTU only while the same session and physical path remain valid. Cached sizes must be measured again.");
+        message.append(" Test safe MTUs for this connection. Among sizes within 3% of the fastest, apply the one with the lowest combined idle and loaded latency. The test can interrupt existing connections while replacing its TUN reader. Cancel restores the pre-test MTU only while the same session and physical path remain valid. Cached sizes must be measured again.");
         text.setText(message.toString());
         boolean available = !"unavailable".equals(phase) && !"invalidated".equals(phase) && !"stopped".equals(phase);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!running && available && result.optBoolean("optimization_allowed", true) && !result.optBoolean("measurement_hold", false));

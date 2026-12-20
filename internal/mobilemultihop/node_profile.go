@@ -344,6 +344,8 @@ func NewNodeProfile(mode, files, profileJSON, start, dnsBootstrap string) (*Node
 	delete(route, "default_domain_resolver")
 	if len(policyTags) == 2 {
 		graph["inbounds"] = append(ins, nodeSOCKSUtilityInbound())
+	} else if profile["i2p_web"] == true {
+		graph["inbounds"] = append(ins, nodeI2PWebInbound())
 	}
 	encoded, _ := json.Marshal(graph)
 	pair, _ := json.Marshal(map[string]any{"entry": profile, "exit": profile})

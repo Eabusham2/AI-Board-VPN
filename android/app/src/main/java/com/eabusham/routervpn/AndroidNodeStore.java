@@ -334,7 +334,11 @@ final class AndroidNodeStore {
         this.root = new File(this.context.getFilesDir(), STORE_DIR);
     }
 
-    synchronized Node importBundle(byte[] bytes) throws Exception { synchronized (STORE_LOCK) {
+    synchronized Node importBundle(byte[] bytes) throws Exception {
+        return storeBundle(bytes, false);
+    }
+
+    private Node storeBundle(byte[] bytes, boolean localUpdate) throws Exception { synchronized (STORE_LOCK) {
         requireMutable("importing or replacing a AI-Board-VPN node");
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_BUNDLE) throw new IllegalArgumentException("Router bundle size is invalid.");
         // Validate original bytes before JSONObject can collapse duplicate
@@ -345,7 +349,18 @@ final class AndroidNodeStore {
                 .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
         io.nekohasekai.libbox.Libbox.routerValidatePrivateNodeJSON(source);
         JSONObject bundle = new JSONObject(source);
-        if (AndroidProfileSelection.recordDefaultForImport(bundle)) {
+        boolean changed = AndroidProfileSelection.recordDefaultForImport(bundle);
+        if (!localUpdate) {
+            // A downloaded profile cannot opt the user into a web outproxy.
+            for (String key : new String[]{"routerProfiles", "router_profiles"}) {
+                JSONArray profiles = bundle.optJSONArray(key);
+                if (profiles == null) continue;
+                for (int i = 0; i < profiles.length(); i++) {
+                    if (profiles.getJSONObject(i).remove("i2p_web") != null) changed = true;
+                }
+            }
+        }
+        if (changed) {
             bytes = bundle.toString().getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_BUNDLE) throw new IllegalArgumentException("Selected Router bundle exceeds its private storage limit.");
         }
@@ -390,7 +405,7 @@ final class AndroidNodeStore {
         }
         // Reentrant on this instance and the shared writer lock; import keeps
         // its original strict decoder, validation and partial-write rollback.
-        return importBundle(updated);
+        return storeBundle(updated, true);
     } }
 
     /** DNS result adoption must retain the same active node and exact private source. */

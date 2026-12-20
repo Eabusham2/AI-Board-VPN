@@ -16,6 +16,9 @@ func desktopNodeALLCandidates(bases []string) []runtimeCandidate {
 	var candidates []runtimeCandidate
 	for _, family := range []string{"max-tls-", "max-quic-"} {
 		for _, base := range bases {
+			if base != "wg" && base != "awg" {
+				continue
+			}
 			candidates = append(candidates, runtimeCandidate{RuntimeID: family + base, Base: base})
 		}
 	}

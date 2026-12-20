@@ -229,8 +229,9 @@ static void linux_speed_lab_defaults_v19(LinuxSpeedLabV12 *s) {
     if (node == NULL) return;
     s->updating_choices = TRUE;
     const char *base = obj_string(node, "base_tunnel");
-    linux_speed_lab_select_v19(s->base, base[0] != '\0' ? base : "auto");
     const char *top = linux_speed_lab_active_id_v12(s->topology);
+    if (strcmp(top, "router") != 0 && strcmp(base, "shadowsocks") == 0) base = "auto";
+    linux_speed_lab_select_v19(s->base, base[0] != '\0' ? base : "auto");
     gboolean saved = linux_speed_lab_flag_v19(node, "multihop_enabled");
     if (strcmp(top, "external") == 0) {
         linux_speed_lab_select_v19(s->entry, saved ? obj_string(node, "multihop_entry_id") : "");

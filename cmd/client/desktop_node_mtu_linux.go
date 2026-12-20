@@ -189,7 +189,7 @@ func captureDesktopPlatformMTUSnapshot(a *app, snapshot mtuRetestSnapshot) (live
 			return err
 		}
 		copy := record
-		live = mtuLiveSnapshot{Interface: record.Interface, Family: family, OriginalMTU: record.MTU, nodeRecord: &copy}
+		live = mtuLiveSnapshot{Interface: record.Interface, Family: family, OriginalMTU: record.MTU, nodeRecord: &copy, nodePolicy: h.policy}
 		return nil
 	})
 	return

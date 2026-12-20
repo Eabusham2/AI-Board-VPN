@@ -83,7 +83,7 @@ func captureDesktopMacOSPairedNodeMTUSnapshot(a *app, snapshot mtuRetestSnapshot
 	if err != nil {
 		return mtuLiveSnapshot{}, true, err
 	}
-	return mtuLiveSnapshot{Interface: record.Interface, Family: family, OriginalMTU: record.MTU, nodeRecord: &record}, true, nil
+	return mtuLiveSnapshot{Interface: record.Interface, Family: family, OriginalMTU: record.MTU, nodeRecord: &record, nodePolicy: h.policy}, true, nil
 }
 func openDesktopMacOSPairedNodeMTUOwner(a *app, snapshot mtuRetestSnapshot, live mtuLiveSnapshot, token string, command *exec.Cmd) (mtuKernelOwner, bool, error) {
 	h, handled, err := desktopMacOSPairedNodeMTUHost(a, snapshot)

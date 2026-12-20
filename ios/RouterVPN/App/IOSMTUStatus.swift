@@ -21,6 +21,7 @@ struct IOSMTUStatus: Decodable, Sendable {
         let packets_received: Int?
         let datagram_bytes: Int?
         let median_rtt_ms: Double?
+        let loaded_rtt_ms: Double?
         let latency_kind: String?
         let download: Transfer?
         let upload: Transfer?
@@ -83,7 +84,11 @@ struct IOSMTUStatus: Decodable, Sendable {
         if verified, let effective_mtu {
             let evidence = source == "measured-private-system-tun" ? "authenticated packets and transfer tests" : "HTTPS response and transfer tests"
             let path = source == "measured-tor-system-tun-transfer" ? "this proved Tor session" : "this VPN"
-            return "Verified current MTU: \(effective_mtu) bytes • \(evidence) through \(path)"
+            let summary = "Verified current MTU: \(effective_mtu) bytes • \(evidence) through \(path)"
+            guard let row = candidates?.first(where: { $0.mtu == effective_mtu && $0.valid(source: source ?? "") }),
+                  let idle = row.median_rtt_ms, let loaded = row.loaded_rtt_ms, loaded.isFinite, loaded > 0,
+                  let down = row.download?.mbps, let up = row.upload?.mbps else { return summary }
+            return summary + String(format: "\n%.1f↓ / %.1f↑ Mbps · idle %.2f ms · loaded %.2f ms", down, up, idle, loaded)
         }
         if running == true { return "MTU test: \(phase ?? "measuring") • result not yet verified" }
         if restored == true { return "Original MTU restored • no new measurement adopted" }

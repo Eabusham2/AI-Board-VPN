@@ -614,6 +614,8 @@ func (a *app) importProfileBundle(w http.ResponseWriter, r *http.Request) {
 		p.LinuxNaiveH3Parallel = false
 		// Each local user chooses MAX feedback after enrollment.
 		p.LinuxMAXTCPFeedback = false
+		// A downloaded router bundle cannot opt the user into a web outproxy.
+		p.I2PWeb = false
 		p.ID = newID()
 		if strings.TrimSpace(p.Name) == "" {
 			p.Name = "Home Router"
@@ -1095,6 +1097,9 @@ func (a *app) startModeAttempt(id string, holdOnFailure bool, transition ...*mod
 	}
 	if jumbo && !m.JumboSupported {
 		return errors.New("Jumbo TUN is not available for this mode; leave it off for WireGuard/AWG")
+	}
+	if p.I2PWeb && !a.desktopNodeConnectionSelected(m.ID) {
+		return errors.New("I2P web requires a paired native VPN connection")
 	}
 	if handled, err := a.startDesktopLinuxNodeConnection(startupCtx, p, m, [3]bool{daita, jumbo, socks}, holdOnFailure, transition...); handled {
 		return err

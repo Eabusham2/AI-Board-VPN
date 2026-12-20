@@ -161,12 +161,15 @@ final class RouterVPNModel: ObservableObject {
         return profile.requestsRouteLockdown
     }
 
-    func importBundle(_ data: Data) throws {
+    func importBundle(_ data: Data, newNode: Bool = false) throws {
         guard iosSpeedLabOwnership.admit(.profile) else { throw CancellationError() }
         multihopProgressGeneration = UUID(); multihopProgressText = ""
         guard data.count <= 32 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
         try IOSExternalExecution.validatePrivateNodeJSON(data)
-        let decoded = try JSONDecoder().decode(ClientBundle.self, from: data)
+        var decoded = try JSONDecoder().decode(ClientBundle.self, from: data)
+        if newNode {
+            for index in decoded.routerProfiles.indices { decoded.routerProfiles[index].i2pWeb = nil }
+        }
         try IOSExternalExecution.validateImported(decoded)
         let prepared = try IOSDNSRuntimePolicy.patch(decoded)
         let previous = bundle
@@ -189,6 +192,7 @@ final class RouterVPNModel: ObservableObject {
         let linked = try IOSNodeBundleStore.shared.link(data, preserving: persistedNodeBundle) { normalized in
             try IOSExternalExecution.validateImported(normalized)
             var prepared = normalized
+            for index in prepared.routerProfiles.indices { prepared.routerProfiles[index].i2pWeb = nil }
             prepared.endpoint = prepared.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !prepared.endpoint.isEmpty else {
                 throw NSError(domain: "RouterVPN.ProfileSave", code: 1,
@@ -278,7 +282,7 @@ final class RouterVPNModel: ObservableObject {
                 if http.statusCode == 401 || http.statusCode == 403 { throw NSError(domain: "RouterVPN.Pairing", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Pairing code is invalid, expired, already used, or this request is not from the home LAN"]) }
                 throw URLError(.badServerResponse)
             }
-            try importBundle(data)
+            try importBundle(data, newNode: true)
             lanPairingCode = ""
             UserDefaults.standard.set(raw, forKey: lanImportKey)
             message = "Paired securely with \(host) over the home LAN • \(iosRunnableLogicalModes.count) iOS runtime mode(s) available"
@@ -583,7 +587,7 @@ final class RouterVPNModel: ObservableObject {
             "mode": selection.rawProfileID,
             "modeCandidates": [selection.rawProfileID],
             "logicalMode": selection.logicalModeID,
-            "basePreference": selection.rawProfileID.hasPrefix("awg2") ? "awg" : "wg",
+            "basePreference": selection.rawProfileID == "shadowsocks" ? "shadowsocks" : (selection.rawProfileID.hasPrefix("awg2") ? "awg" : "wg"),
             "baseFallback": baseFallback,
             "bundle": try JSONEncoder().encode(launchBundle)
         ]

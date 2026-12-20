@@ -82,17 +82,29 @@ func nodeSOCKSUtilityPolicyTags(profile map[string]any, tunTag any) ([]any, erro
 // Off cannot retain a dormant listener, and imported source graphs cannot add
 // listeners by claiming a familiar tag.
 func nodeTUNWithSOCKSUtility(graph, profile map[string]any) (map[string]any, error) {
+	i2p, valid := profile["i2p_web"].(bool)
+	if profile["i2p_web"] != nil && !valid {
+		return nil, errors.New("I2P web selection must be a boolean")
+	}
+	if i2p {
+		split := profile["split_tunnel_mode"]
+		multi := profile["multihop_enabled"]
+		if profile["node_kind"] != "router-vpn" || profile["external"] != nil || profile["multihop_nodes"] != nil ||
+			(multi != nil && multi != false) || profile["socks_enabled"] == true || (split != nil && split != "" && split != "off") {
+			return nil, errors.New("I2P web requires one paired VPN with SOCKS5 and per-app routing off")
+		}
+	}
 	enabled, err := nodeSOCKSUtilityRequested(profile)
 	if err != nil {
 		return nil, err
 	}
 	rows, ok := graph["inbounds"].([]any)
 	count := 1
-	if enabled {
+	if enabled || i2p {
 		count++
 	}
 	if !ok || len(rows) != count {
-		return nil, errors.New("native node lost its exact TUN and private SOCKS5 utility selection")
+		return nil, errors.New("native node lost its exact TUN and local listener selection")
 	}
 	tun, ok := rows[0].(map[string]any)
 	if !ok || tun["type"] != "tun" || tun["tag"] == NodeSOCKSUtilityTag {
@@ -100,6 +112,9 @@ func nodeTUNWithSOCKSUtility(graph, profile map[string]any) (map[string]any, err
 	}
 	if enabled && !reflect.DeepEqual(rows[1], nodeSOCKSUtilityInbound()) {
 		return nil, errors.New("private SOCKS5 utility requires its owned 127.0.0.1:1080 listener")
+	}
+	if i2p && (tun["tag"] == nodeI2PWebTag || !reflect.DeepEqual(rows[1], nodeI2PWebInbound())) {
+		return nil, errors.New("I2P web requires its fixed loopback listener and paired board destination")
 	}
 	return tun, nil
 }

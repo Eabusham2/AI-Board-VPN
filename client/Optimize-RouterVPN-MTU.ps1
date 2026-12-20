@@ -131,21 +131,56 @@ function Set-Mtu([string]$Alias,[string]$Family,[int]$Mtu){
 }
 function Candidate-Mtus([int]$Ceiling){
   $minimum=[Math]::Max($MinMtu,(Minimum-Mtu));$ceiling=[Math]::Max($minimum,[Math]::Min($MaxMtu,$Ceiling));$floor=[Math]::Max($minimum,$ceiling-$Step*($MaxCandidates-1));$set=New-Object 'System.Collections.Generic.HashSet[int]'
+  [void]$set.Add($ceiling)
   for($m=$floor;$m-le$ceiling;$m+=$Step){[void]$set.Add($m)}
   foreach($m in @(1280,1320,1360,1380,1400,1420,1440,1460,1480,1500)){if($m-ge$floor-and$m-le$ceiling){[void]$set.Add($m)}}
   return @($set|Sort-Object -Descending|Select-Object -First $MaxCandidates)
 }
-function Median([double[]]$Values){if(-not$Values-or$Values.Count-eq0){return 0.0};$s=@($Values|Sort-Object);$n=$s.Count;if($n%2){return [double]$s[[int]($n/2)]};return ([double]$s[$n/2-1]+[double]$s[$n/2])/2.0}
+function Median([double[]]$Values){if(-not$Values-or$Values.Count-eq0){return 0.0};$s=@($Values|Sort-Object);$n=$s.Count;if($n%2){return [double]$s[[int][Math]::Floor($n/2)]};return ([double]$s[$n/2-1]+[double]$s[$n/2])/2.0}
 function Bench-Candidate($Ip,[int]$Port,[int]$Mtu){
   if($env:HOMEVPN_MTU_BENCH_FAKE){$table=$env:HOMEVPN_MTU_BENCH_FAKE|ConvertFrom-Json;$row=$table.PSObject.Properties[[string]$Mtu].Value;if(-not$row){return [pscustomobject]@{mtu=$Mtu;working=$false;success_ratio=0.0;mbps=0.0;median_rtt_ms=9999.0}};return [pscustomobject]@{mtu=$Mtu;working=if(Has-Property $row 'working'){[bool]$row.working}else{$true};success_ratio=[double]$row.success_ratio;mbps=[double]$row.mbps;median_rtt_ms=[double]$row.median_rtt_ms}}
   $family=$Ip.AddressFamily;$overhead=if($family-eq[Net.Sockets.AddressFamily]::InterNetworkV6){48}else{28};$size=[Math]::Max(64,$Mtu-$overhead);$payload=New-Object byte[] $size;[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($payload)
+  $loaded = New-Object 'System.Collections.Generic.List[double]'
   $udp=New-Object Net.Sockets.UdpClient($family);$udp.Client.ReceiveTimeout=$SocketTimeoutMs;$udp.Connect($Ip,$Port);$rtts=New-Object 'System.Collections.Generic.List[double]';$rates=New-Object 'System.Collections.Generic.List[double]';$sent=0;$replies=0
   try{
     for($i=0;$i-lt$RttSamples;$i++){try{$sw=[Diagnostics.Stopwatch]::StartNew();[void]$udp.Send($payload,$payload.Length);$sent++;$remote=New-Object Net.IPEndPoint([Net.IPAddress]::Any,0);if($family-eq[Net.Sockets.AddressFamily]::InterNetworkV6){$remote=New-Object Net.IPEndPoint([Net.IPAddress]::IPv6Any,0)};$data=$udp.Receive([ref]$remote);$sw.Stop();if($data.Length-gt0){$replies++;$rtts.Add($sw.Elapsed.TotalMilliseconds)}}catch{}}
-    for($round=0;$round-lt$BurstRounds;$round++){$sw=[Diagnostics.Stopwatch]::StartNew();$roundSent=0;$roundReplies=0;$recvBytes=0;for($i=0;$i-lt$BurstPackets;$i++){try{[void]$udp.Send($payload,$payload.Length);$roundSent++;$sent++}catch{break}};$deadline=[DateTime]::UtcNow.AddMilliseconds($SocketTimeoutMs);while($roundReplies-lt$roundSent-and[DateTime]::UtcNow-lt$deadline){try{$remote=New-Object Net.IPEndPoint([Net.IPAddress]::Any,0);if($family-eq[Net.Sockets.AddressFamily]::InterNetworkV6){$remote=New-Object Net.IPEndPoint([Net.IPAddress]::IPv6Any,0)};$data=$udp.Receive([ref]$remote);if($data.Length-gt0){$roundReplies++;$replies++;$recvBytes+=$data.Length}}catch{break}};$sw.Stop();if($roundSent-gt0){$bits=([double]($roundSent*$payload.Length+$recvBytes))*8.0;$rates.Add($bits/[Math]::Max(.001,$sw.Elapsed.TotalSeconds)/1000000.0)}}
+    for ($round=0; $round -lt $BurstRounds; $round++) {
+      $roundSent=0; $roundReplies=0; $recvBytes=0; $roundTime=0.0
+      $sw=[Diagnostics.Stopwatch]::StartNew()
+      for ($i=0; $i -lt $BurstPackets; $i++) {
+        try {
+          $stamp=$sw.Elapsed.TotalMilliseconds
+          [void]$udp.Send($payload,$payload.Length)
+          $roundTime-=$stamp
+          $roundSent++; $sent++
+        } catch { break }
+      }
+      $deadline=[DateTime]::UtcNow.AddMilliseconds($SocketTimeoutMs)
+      while ($roundReplies -lt $roundSent -and [DateTime]::UtcNow -lt $deadline) {
+        try {
+          $remote=New-Object Net.IPEndPoint([Net.IPAddress]::Any,0)
+          if ($family -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { $remote=New-Object Net.IPEndPoint([Net.IPAddress]::IPv6Any,0) }
+          $data=$udp.Receive([ref]$remote)
+          if ($data.Length -gt 0) {
+            $roundTime+=$sw.Elapsed.TotalMilliseconds
+            $roundReplies++; $replies++; $recvBytes+=$data.Length
+          }
+        } catch { break }
+      }
+      $sw.Stop()
+      if ($roundSent -eq $BurstPackets -and $roundReplies -eq $roundSent) { $loaded.Add($roundTime/$roundSent) }
+      if ($roundSent -gt 0) {
+        $bits=([double]($roundSent*$payload.Length+$recvBytes))*8.0
+        $rates.Add($bits/[Math]::Max(.001,$sw.Elapsed.TotalSeconds)/1000000.0)
+      }
+    }
   }finally{$udp.Close()}
   $ratio=if($sent){[double]$replies/$sent}else{0};$rtt=if($rtts.Count){Median $rtts.ToArray()}else{9999};$mbps=if($rates.Count){Median $rates.ToArray()}else{0};$working=$ratio-ge.90-and$rtts.Count-ge3-and$mbps-gt0
-  [pscustomobject]@{mtu=$Mtu;working=$working;success_ratio=[Math]::Round($ratio,4);mbps=[Math]::Round($mbps,3);median_rtt_ms=[Math]::Round($rtt,3)}
+  $loadedMs=0.0
+  if ($sent -eq ($RttSamples+$BurstRounds*$BurstPackets) -and $replies -eq $sent -and $loaded.Count -eq $BurstRounds) {
+    $loadedMs=Median $loaded.ToArray()
+  }
+  [pscustomobject]@{mtu=$Mtu;working=$working;loaded_rtt_ms=$loadedMs;success_ratio=[Math]::Round($ratio,4);mbps=[Math]::Round($mbps,3);median_rtt_ms=[Math]::Round($rtt,3)}
 }
 function Pick-Winner($Results){
   $good=@($Results|Where-Object{$_.working-and[double]$_.success_ratio-ge.90});if(-not$good){throw 'No MTU candidate passed the private tunnel benchmark.'};$fastest=($good|Measure-Object -Property mbps -Maximum).Maximum;$near=@($good|Where-Object{[double]$_.mbps-ge([double]$fastest*.97)});$bestRtt=($near|Measure-Object -Property median_rtt_ms -Minimum).Minimum;return $near|Where-Object{[double]$_.median_rtt_ms-le([double]$bestRtt+.25)}|Sort-Object mtu -Descending|Select-Object -First 1
@@ -238,4 +273,14 @@ if($Action-eq'restore'){Invoke-ApplyMeasured $true;exit 0}
 
 Require-Admin;$ctx=Read-Store;$profile=$ctx.Profile;$policy=if(Has-Property $profile 'mtu_policy'){([string]$profile.mtu_policy).ToLowerInvariant()}else{'default'};if($policy-ne'auto'-and$env:HOMEVPN_MTU_OPTIMIZE_FORCE-notin@('1','true','yes')){throw 'Set this node MTU policy to Auto before running Optimize MTU.'};if($env:HOMEVPN_JUMBO-eq'true'){throw 'Jumbo is explicit; disable Jumbo before automatic MTU optimization.'}
 Prove-Node $profile;$target=if((Has-Property $profile 'daita_host')-and$profile.daita_host){[string]$profile.daita_host}else{'10.77.0.1'};$ip=Private-IP $target;$port=if((Has-Property $profile 'daita_port')-and[int]$profile.daita_port-gt0){[int]$profile.daita_port}else{45999};$alias=Route-Alias $target;$family=Address-Family $ip;$familyNumber=if($family-eq'IPv6'){6}else{4};$original=Read-Mtu $alias $family;Ensure-KillSwitch $profile $alias;$ceiling=if((Has-Property $profile 'effective_mtu')-and[int]$profile.effective_mtu-ge[Math]::Max($MinMtu,(Minimum-Mtu $true))){[int]$profile.effective_mtu}else{[Math]::Min($MaxMtu,$original)};$results=New-Object System.Collections.ArrayList;$winner=$null
-try{foreach($mtu in @(Candidate-Mtus $ceiling)){Set-Mtu $alias $family $mtu;Start-Sleep -Milliseconds 120;Prove-Node $profile;[void]$results.Add((Bench-Candidate $ip $port $mtu))};$winner=Pick-Winner @($results);Set-Mtu $alias $family ([int]$winner.mtu);Prove-Node $profile;$path=Path-Context $profile;$adopted=$true;if($Action-eq'measure'){Set-Mtu $alias $family $original;$adopted=$false};[pscustomobject]@{ok=$true;owner_token=(Get-MtuOwnerCapability).Token;interface=$alias;family=$familyNumber;original_mtu=$original;winner=$winner;results=@($results);path_key=$path.Key;network_fingerprint=$path.Network;profile_fingerprint=$path.Generated;adopted=$adopted;durable_adoption=$false;durable_owner='AI-Board-VPN Go controller /api/mtu/retest'}|ConvertTo-Json -Depth 20}catch{$operationError=$_;try{Set-Mtu $alias $family $original}catch{throw 'MTU optimization failed and captured interface rollback was not confirmed.'};throw $operationError}
+$bestTest = $null -ne $env:HOMEVPN_MTU_BEST_MAX
+$minimum = [Math]::Max($MinMtu,(Minimum-Mtu $true))
+if ($bestTest) {
+  $ceiling=[int]$env:HOMEVPN_MTU_BEST_MAX
+  if ($Action -ne 'measure' -or $ceiling -lt $minimum -or $ceiling -gt $MaxMtu) { throw 'Invalid best MTU test ceiling.' }
+}
+$sizes=@(Candidate-Mtus $ceiling)
+if ($bestTest -and $original -ge $minimum -and $original -le $ceiling) {
+  $sizes=@($original) + @($sizes | Where-Object { $_ -ne $original } | Select-Object -First ($MaxCandidates-1))
+}
+try{foreach($mtu in $sizes){Set-Mtu $alias $family $mtu;Start-Sleep -Milliseconds 120;Prove-Node $profile;[void]$results.Add((Bench-Candidate $ip $port $mtu))};$winner=Pick-Winner @($results);if(-not $bestTest){Set-Mtu $alias $family ([int]$winner.mtu);Prove-Node $profile};$path=Path-Context $profile;$adopted=$true;if($Action-eq'measure'){Set-Mtu $alias $family $original;$adopted=$false};[pscustomobject]@{ok=$true;owner_token=(Get-MtuOwnerCapability).Token;interface=$alias;family=$familyNumber;original_mtu=$original;winner=$winner;results=@($results);path_key=$path.Key;network_fingerprint=$path.Network;profile_fingerprint=$path.Generated;adopted=$adopted;durable_adoption=$false;durable_owner='AI-Board-VPN Go controller /api/mtu/retest'}|ConvertTo-Json -Depth 20}catch{$operationError=$_;try{Set-Mtu $alias $family $original}catch{throw 'MTU optimization failed and captured interface rollback was not confirmed.'};throw $operationError}

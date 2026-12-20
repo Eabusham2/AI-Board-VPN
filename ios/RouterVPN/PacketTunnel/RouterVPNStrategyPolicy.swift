@@ -89,6 +89,7 @@ struct RouterVPNStrategyPolicy: Sendable {
         switch base {
         case "", "auto", "wg", "wireguard": preferred = "wg"
         case "awg", "awg2", "amneziawg": preferred = "awg"
+        case "shadowsocks": preferred = base
         default: throw Self.error("The captured strategy has an unknown tunnel base.")
         }
         let baseFallback = try Self.boolean(profile, "base_fallback")
@@ -101,7 +102,11 @@ struct RouterVPNStrategyPolicy: Sendable {
             if try Self.boolean(item, "base_selector") {
                 let logicalFallback = try Self.boolean(item, "fallback")
                 let fallback = base.isEmpty || base == "auto" || (logicalFallback && baseFallback)
-                keys = fallback ? [preferred, preferred == "wg" ? "awg" : "wg"] : [preferred]
+                if preferred == "shadowsocks" {
+                    keys = id == "base-raw" && variants[preferred] == preferred ? [preferred] : []
+                } else {
+                    keys = fallback ? [preferred, preferred == "wg" ? "awg" : "wg"] : [preferred]
+                }
             } else {
                 keys = ["native", "default", "auto", "wg", "awg", "awg2"] + variants.keys.sorted()
             }
@@ -139,7 +144,7 @@ struct RouterVPNStrategyPolicy: Sendable {
         let otherBase = base.isEmpty || base == "auto" || (allFallback && baseFallback)
         let preferredBase = preferred == "awg" ? "awg" : "wg"
         let bases = otherBase ? [preferredBase, preferredBase == "wg" ? "awg" : "wg"] : [preferredBase]
-        allOrder = all == nil ? [] : ["tls", "quic"].flatMap { family in bases.map { "max-\(family)-\($0)" } }
+        allOrder = all == nil || preferred == "shadowsocks" ? [] : ["tls", "quic"].flatMap { family in bases.map { "max-\(family)-\($0)" } }
         if let requested = profile["custom_layers"] {
             guard let values = requested as? [String], values.count <= 64 else { throw Self.error("The captured CUSTOM layer list is invalid.") }
             let normalized = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }

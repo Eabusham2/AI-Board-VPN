@@ -35,6 +35,9 @@ func nodeMultihopPredecessor(node *NodeProfile) (*externalPredecessor, error) {
 	if node == nil || node.profile == nil || !NodeProfileMode(node.mode) {
 		return nil, errors.New("native multihop has no complete captured node")
 	}
+	if node.profile["i2p_web"] == true {
+		return nil, errors.New("I2P web is already a second hop and cannot be an entry")
+	}
 	if node.profile["socks_enabled"] == true {
 		return nil, errors.New("private SOCKS5 utility requires a single paired node with Multihop off")
 	}

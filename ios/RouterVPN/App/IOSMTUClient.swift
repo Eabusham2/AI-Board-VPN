@@ -90,10 +90,10 @@ struct IOSMTUCard: View {
             Text("Live MTU / Retest").font(.headline)
             Text(probe.text).font(.caption.monospacedDigit()).textSelection(.enabled)
             let canCancel = probe.running || !probe.observedRequest.isEmpty
-            Button(canCancel ? "Cancel MTU test" : "Retest current native MTU") {
+            Button(canCancel ? "Cancel MTU test" : "Test best MTU") {
                 if canCancel { probe.cancel(includeObserved: true) } else { probe.start(model: model) }
             }.disabled(!model.connected || (!canCancel && (!probe.optimizationAllowed || IOSMTUMeasurementGate.held)))
-            Text("AI-Board-VPN nodes use authenticated packets and transfers. External and Tor exits use HTTPS response and transfer tests through the actual system VPN interface, with native DNS and exit verification. Tor tests can take up to four minutes; Cancel stops the owned test. Saved values and restored settings are not fresh measurements. Manual and Jumbo policies do not enter Auto-MTU.")
+            Text("Test safe MTUs for this connection. Among sizes within 3% of the fastest, apply the one with the lowest combined idle and loaded latency. AI-Board-VPN nodes use authenticated packets and transfers. External and Tor exits use HTTPS response and transfer tests through the actual system VPN interface, with native DNS and exit verification. Tor tests can take up to four minutes; Cancel stops the owned test. Saved values and restored settings are not fresh measurements. Manual and Jumbo policies do not enter Auto-MTU.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task {

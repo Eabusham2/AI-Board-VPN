@@ -164,7 +164,7 @@ func (c *Controller) measurementBudgets() (operation, candidate, reserve time.Du
 	return 45 * time.Second, 8 * time.Second, 10 * time.Second
 }
 
-func (c *Controller) measureExternal(ctx context.Context, engine *probeEngine, mtu int) Candidate {
+func (c *Controller) measureExternal(ctx context.Context, engine *probeEngine, mtu int, best bool) Candidate {
 	result := Candidate{MTU: mtu, LatencyKind: "https-response"}
 	capturedEngine := *engine
 	engine = &capturedEngine
@@ -213,5 +213,13 @@ func (c *Controller) measureExternal(ctx context.Context, engine *probeEngine, m
 	result.MedianRTT = measurement.Idle.Median
 	result.Download = measurement.Download
 	result.Upload = measurement.Upload
+	if best {
+		result.measureLoad(ctx, engine, c.external.hop(), measurement.Idle)
+		if result.Working && measurement.Download.Loaded == nil && measurement.Upload.Loaded == nil &&
+			(c.external.owner.VerifyExternal(ctx, engine.state) != nil || !c.live(ctx, engine.state)) {
+			result.Working = false
+			result.Failure = "external exit changed during loaded latency check"
+		}
+	}
 	return result
 }

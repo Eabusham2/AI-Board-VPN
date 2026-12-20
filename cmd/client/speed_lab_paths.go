@@ -495,7 +495,7 @@ func speedLabProfileOverrides(profile common.RouterProfile, q speedLabRequest) c
 		p.CustomLayers = cloneStrings(q.CustomLayers)
 		p.CustomTransports = nil
 	}
-	if base := normalizeBase(q.Base); base == "wg" || base == "awg" {
+	if base := normalizeBase(q.Base); base != "auto" {
 		p.BaseTunnel = base
 	}
 	if q.RequireEncrypted != nil {

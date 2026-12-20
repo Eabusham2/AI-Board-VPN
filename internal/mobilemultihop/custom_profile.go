@@ -72,6 +72,7 @@ func customUnitProfile(profile map[string]any) map[string]any {
 	unit["start_layer"] = "off"
 	unit["auto_require_pq"] = false
 	unit["daita_enabled"], unit["jumbo_tun"], unit["socks_enabled"] = false, false, false
+	delete(unit, "i2p_web")
 	unit["mtu_policy"], unit["manual_mtu"] = "auto", float64(0)
 	delete(unit, "effective_mtu")
 	delete(unit, "effective_mtu_source")

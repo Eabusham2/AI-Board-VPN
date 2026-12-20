@@ -17,6 +17,7 @@ type NodeDesktopCapture struct {
 	FinalTag, TUNTag                                          string
 	KillSwitchPolicy, IPv6Mode                                string
 	HomeLANAccess, UDPAvailable, SOCKSUtility                 bool
+	I2PWeb                                                    bool `json:",omitempty"`
 	BlockedLANCIDRs                                           []string
 	MTUPolicy                                                 string
 	ConfiguredMTU                                             int
@@ -107,6 +108,7 @@ func (p *NodeProfile) DesktopCapture() (NodeDesktopCapture, error) {
 		StartLayer: meta.StartLayer, FinalTag: "proxy", TUNTag: predecessorText(tun, "tag"),
 		KillSwitchPolicy: kill, IPv6Mode: ipv6, HomeLANAccess: len(blocked) == 0, UDPAvailable: true,
 		SOCKSUtility:    p.profile["socks_enabled"] == true,
+		I2PWeb:          p.profile["i2p_web"] == true,
 		BlockedLANCIDRs: append([]string(nil), blocked...), MTUPolicy: mtuPolicy, ConfiguredMTU: meta.ConfiguredMTU,
 		SelectedDNS: collector.selected,
 	}

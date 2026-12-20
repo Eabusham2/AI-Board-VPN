@@ -263,6 +263,9 @@ extension RouterVPNModel {
                 (value.routerProfiles[index].normalizedNodeKind == "external" && (["tor", "tor-bridge"].contains(exitMode) || Self.ordinaryExternalHopProtocols.contains(exitMode)) && value.routerProfiles[index].external?.protocolName == exitMode) else {
             throw iosMultihopError("Choose a AI-Board-VPN exit or the external node's exact imported protocol.")
         }
+        if value.routerProfiles[index].i2pWeb == true {
+            throw iosMultihopError("Turn off I2P web before using a separate multihop route.")
+        }
         value.selectedRouterID = exitID
         // This explicit graph replaces the standalone selection in this copy.
         value.routerProfiles[index].customTransports = nil

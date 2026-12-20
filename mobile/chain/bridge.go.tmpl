@@ -15,6 +15,10 @@ func RouterCustomNodeConfig(files, profile, start, bootstrap string) (string, er
 	return node.Config(), nil
 }
 
+func RouterBoardWebProxyConfig(config string) (string, error) {
+	return mobilemultihop.MobileI2PWebConfig(config)
+}
+
 func RouterNodeChainMemberInput(mode, files, profile, start, bootstrap string) (string, error) {
 	node, err := mobilemultihop.NewNodeProfile(mode, files, profile, start, bootstrap)
 	if err != nil {

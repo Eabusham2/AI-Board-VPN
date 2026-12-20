@@ -165,6 +165,9 @@ func validateDesktopMultihopTransport(s multihopSelection, err error) (multihopS
 	if err != nil {
 		return multihopSelection{}, err
 	}
+	if s.Control.I2PWeb {
+		return multihopSelection{}, fmt.Errorf("turn off I2P web before using a separate multihop route")
+	}
 	members := s.Nodes
 	if len(members) == 0 {
 		members = []desktopNodeChainMember{{Profile: s.Entry, Mode: s.EntryMode}, {Profile: s.Exit, Mode: s.ExitMode}}
@@ -185,6 +188,9 @@ func validateDesktopMultihopTransport(s multihopSelection, err error) (multihopS
 		return multihopSelection{}, fmt.Errorf("configure parallel DNS on the final node that owns application DNS")
 	}
 	for index, member := range members {
+		if member.Profile.I2PWeb {
+			return multihopSelection{}, fmt.Errorf("turn off I2P web on each member before using a separate multihop route")
+		}
 		if err := desktopRequiredTransport(member.Profile, member.Mode); err != nil {
 			return multihopSelection{}, err
 		}

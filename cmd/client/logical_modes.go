@@ -72,6 +72,7 @@ func loadLogicalModes(path string) ([]logicalMode, error) {
 		return nil, err
 	}
 	seen := map[string]bool{}
+	hasShadowsocks := false
 	for _, mode := range modes {
 		if strings.TrimSpace(mode.ID) == "" || strings.TrimSpace(mode.Name) == "" {
 			return nil, errors.New("logical mode id/name cannot be blank")
@@ -80,8 +81,23 @@ func loadLogicalModes(path string) ([]logicalMode, error) {
 			return nil, fmt.Errorf("duplicate logical mode %q", mode.ID)
 		}
 		seen[mode.ID] = true
+		if mode.ID == "shadowsocks" && mode.Variants["native"] == "shadowsocks" {
+			hasShadowsocks = true
+		}
+		if runtime, ok := mode.Variants["shadowsocks"]; ok && (mode.ID != "base-raw" || runtime != "shadowsocks") {
+			return nil, errors.New("the Shadowsocks base must use the paired Shadowsocks runtime in Raw tunnel")
+		}
 		if len(mode.Variants) == 0 {
 			return nil, fmt.Errorf("logical mode %q has no variants", mode.ID)
+		}
+	}
+	// Older bundles already contain the standalone profile. Reuse its exact
+	// runtime without regenerating credentials or adding a second proxy.
+	if hasShadowsocks {
+		for _, mode := range modes {
+			if mode.ID == "base-raw" && mode.BaseSelector {
+				mode.Variants["shadowsocks"] = "shadowsocks"
+			}
 		}
 	}
 	return modes, nil
@@ -112,6 +128,8 @@ func normalizeBase(value string) string {
 		return "awg"
 	case "wg", "wireguard":
 		return "wg"
+	case "shadowsocks":
+		return "shadowsocks"
 	default:
 		return "auto"
 	}
@@ -135,7 +153,8 @@ func logicalBaseOrder(profile common.RouterProfile, requested string, catalogFal
 	if automatic {
 		base = "wg"
 	}
-	if !catalogFallback || (!automatic && !profile.BaseFallback) {
+	// An explicit proxy choice must never fall back to a packet tunnel.
+	if base == "shadowsocks" || !catalogFallback || (!automatic && !profile.BaseFallback) {
 		return []string{base}
 	}
 	if base == "awg" {
@@ -181,11 +200,12 @@ func candidatesForLogical(mode logicalMode, profile common.RouterProfile, reques
 func (a *app) logicalStatuses() []logicalModeStatus {
 	preferred := a.preferredBase("auto")
 	catalog := a.logicalCatalog()
+	checked := make(map[string]logicalVariantStatus)
 	out := make([]logicalModeStatus, 0, len(catalog))
 	for _, logical := range catalog {
 		status := logicalModeStatus{
 			ID: logical.ID, Name: logical.Name, Description: logical.Description,
-			BaseSelector: logical.BaseSelector, Fallback: logical.Fallback,
+			BaseSelector: logical.BaseSelector, Fallback: logical.Fallback && preferred != "shadowsocks",
 			PreferredBase:  preferred,
 			Variants:       map[string]logicalVariantStatus{},
 			DAITASupported: true, JumboSupported: true,
@@ -194,19 +214,34 @@ func (a *app) logicalStatuses() []logicalModeStatus {
 		reasons := make([]string, 0, len(logical.Variants))
 		bases := make([]string, 0, len(logical.Variants))
 		for base, runtimeID := range logical.Variants {
-			raw, err := a.mode(runtimeID)
-			if err != nil {
-				status.Variants[base] = logicalVariantStatus{Base: base, RuntimeID: runtimeID, Reason: "runtime mode missing from catalog"}
-				reasons = append(reasons, strings.ToUpper(base)+": runtime mode missing")
+			// Only check a shared runtime once per catalog request.
+			variant, found := checked[runtimeID]
+			if !found {
+				variant.RuntimeID = runtimeID
+				if raw, err := a.mode(runtimeID); err == nil {
+					variant.Mode = raw
+					variant.Available, variant.Reason = a.checkMode(raw)
+				} else {
+					variant.Reason = "runtime mode missing from catalog"
+				}
+				checked[runtimeID] = variant
+			}
+			variant.Base = base
+			status.Variants[base] = variant
+			// The explicit proxy and the WG/AWG fallback group have different
+			// capabilities. Never merge their MTU, estimates or readiness.
+			if logical.BaseSelector && (base == "shadowsocks") != (preferred == "shadowsocks") {
 				continue
 			}
-			ok, reason := a.checkMode(raw)
-			status.Variants[base] = logicalVariantStatus{Base: base, RuntimeID: runtimeID, Available: ok, Reason: reason, Mode: raw}
-			if ok {
+			if variant.Available {
 				status.Available = true
 				bases = append(bases, base)
 			} else {
-				reasons = append(reasons, strings.ToUpper(base)+": "+reason)
+				reasons = append(reasons, strings.ToUpper(base)+": "+variant.Reason)
+			}
+			raw := variant.Mode
+			if raw.ID == "" {
+				continue
 			}
 			if firstMetric {
 				status.PingMinMs, status.PingMaxMs = raw.PingMinMs, raw.PingMaxMs
@@ -239,7 +274,12 @@ func (a *app) logicalStatuses() []logicalModeStatus {
 		}
 		sort.Strings(bases)
 		status.ReadyBases = bases
-		if !status.Available {
+		if firstMetric {
+			status.DAITASupported, status.JumboSupported = false, false
+		}
+		if logical.BaseSelector && preferred == "shadowsocks" && logical.Variants[preferred] == "" {
+			status.Reason = shadowsocksBaseUnavailable
+		} else if !status.Available {
 			status.Reason = strings.Join(reasons, " • ")
 		} else if logical.BaseSelector {
 			if v, ok := status.Variants[preferred]; ok && !v.Available && logical.Fallback {
@@ -289,12 +329,17 @@ func restoreEnv(key, old string, existed bool) {
 	}
 }
 
+const shadowsocksBaseUnavailable = "Shadowsocks 2022 is a Raw tunnel base. Choose Auto, WireGuard or AmneziaWG for this mode."
+
 func (a *app) startAllLogical(requestedBase string, catalogFallback bool) (runtimeCandidate, error) {
 	p, err := a.activeProfile()
 	if err != nil {
 		return runtimeCandidate{}, err
 	}
 	bases := logicalBaseOrder(p, requestedBase, catalogFallback)
+	if bases[0] == "shadowsocks" {
+		return runtimeCandidate{}, errors.New(shadowsocksBaseUnavailable)
+	}
 	if a.desktopNodeConnectionSelected("max-tls-wg") {
 		return a.startDesktopNodeALL(p, bases)
 	}
@@ -407,6 +452,9 @@ func (a *app) startLogicalMode(id, requestedBase string) (runtimeCandidate, erro
 	}
 	candidates := candidatesForLogical(logical, profile, requestedBase)
 	if len(candidates) == 0 {
+		if logical.BaseSelector && a.preferredBase(requestedBase) == "shadowsocks" {
+			return runtimeCandidate{}, errors.New(shadowsocksBaseUnavailable)
+		}
 		return runtimeCandidate{}, fmt.Errorf("logical mode %s has no runnable variant", id)
 	}
 	var failures []string

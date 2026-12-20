@@ -60,6 +60,14 @@ type loadedSampling struct {
 	failed bool
 }
 
+// WithMTULoad asks for the first timing sample as soon as payload bytes
+// arrive. Short MTU transfers often finish within the normal 60 ms interval.
+func WithMTULoad(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mtuLoadKey{}, true)
+}
+
+type mtuLoadKey struct{}
+
 func sampleUnderLoad(ctx context.Context, a *transferActivity, probe func(context.Context) (float64, error)) loadedSampling {
 	r := loadedSampling{}
 	select {
@@ -70,7 +78,11 @@ func sampleUnderLoad(ctx context.Context, a *transferActivity, probe func(contex
 	case <-a.started:
 	}
 	for i := 0; i < 24; i++ {
-		timer := time.NewTimer(60 * time.Millisecond)
+		delay := 60 * time.Millisecond
+		if i == 0 && ctx.Value(mtuLoadKey{}) == true {
+			delay = 0
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
