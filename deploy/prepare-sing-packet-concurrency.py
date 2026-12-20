@@ -603,6 +603,53 @@ func (b connectedFrames) WritePacketBatch(packets []*buf.Buffer, peers []M.Socks
 	return nil
 }'''),
 ))
+# Upgrade only our exact earlier send-side batching projection. The receive
+# operation keeps a complete connected frame under its authenticated owner.
+SEND_UOT_FILES = UOT_FILES
+_uot_blob, _uot_edits = SEND_UOT_FILES['common/uot/conn.go']
+UOT_FILES = dict(SEND_UOT_FILES)
+UOT_FILES['common/uot/conn.go'] = (_uot_blob, _uot_edits + (
+    ('''func (c *Conn) readPayload(p []byte) (int, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(c.Conn, header[:]); err != nil {
+		return 0, err
+	}
+	length := int(binary.BigEndian.Uint16(header[:]))
+	if len(p) < length {
+		return 0, E.Cause(io.ErrShortBuffer, "UoT read")
+	}
+	return io.ReadFull(c.Conn, p[:length])
+}''',
+     '''func (c *Conn) readPayload(p []byte) (n int, err error) {
+	// Do not let another reader take the payload between its length
+	// and data. The connected owner already serializes cipher reads.
+	// Hold its lock once, even across partial records. Never retry a
+	// partially consumed frame or ask the stream for the next packet.
+	if owner, ok := c.fixedOwner().(interface {
+		ReadAuthenticatedStream(func(net.Conn) error) error
+	}); ok {
+		err = owner.ReadAuthenticatedStream(func(in net.Conn) error {
+			var readErr error
+			n, readErr = readConnectedFrame(in, p)
+			return readErr
+		})
+		return n, err
+	}
+	return readConnectedFrame(c.Conn, p)
+}
+
+func readConnectedFrame(in net.Conn, p []byte) (int, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(in, header[:]); err != nil {
+		return 0, err
+	}
+	length := int(binary.BigEndian.Uint16(header[:]))
+	if len(p) < length {
+		return 0, E.Cause(io.ErrShortBuffer, "UoT read")
+	}
+	return io.ReadFull(in, p[:length])
+}'''),
+))
 PATCHES.update(UOT_FILES)
 
 
@@ -679,12 +726,15 @@ def verify_tree(directory, allow_packet_only=False):
                 except ValueError:
                     if relative not in PREVIOUS_UOT_FILES:
                         raise
-                    try:
-                        original = _transform(relative, data, SCALAR_UOT_FILES, reverse=True)
-                        state = 'scalar'
-                    except ValueError:
-                        original = _transform(relative, data, PREVIOUS_UOT_FILES, reverse=True)
-                        state = 'previous'
+                    for state, projection in (('send', SEND_UOT_FILES), ('scalar', SCALAR_UOT_FILES),
+                                              ('previous', PREVIOUS_UOT_FILES)):
+                        try:
+                            original = _transform(relative, data, projection, reverse=True)
+                            break
+                        except ValueError:
+                            continue
+                    else:
+                        raise ValueError('Unknown prepared UoT source: ' + relative)
             uot_versions[relative] = state
             if state != 'current':
                 upgrades[relative] = transform(relative, original)
@@ -720,7 +770,7 @@ def verify_tree(directory, allow_packet_only=False):
         # The first release edited conn.go alone. Reject a half-applied
         # upgrade before any on-disk write, even if both blobs are known.
         pair = uot_versions['common/uot/conn.go'], uot_versions['common/uot/conn_wait.go']
-        if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('current', 'current')):
+        if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('send', 'current'), ('current', 'current')):
             raise ValueError('Prepared sing has a partial UoT policy')
     for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES):
         changed = pristine_upgrades.intersection(group)

@@ -912,12 +912,47 @@ for _before, _after in DIRECT_RECEIVE:
         raise ValueError("Unexpected WireGuard Direct AES receive source")
     NEW = NEW.replace(_before, _after, 1)
 
+# Keep the same captured peer as UnbindPacketConn.ReadFrom. The TCP
+# address belongs to the outer stream and need not match the inner tunnel.
+# Cache the normalized Endpoint only for a fixed authenticated association.
+WRITE_BATCH_NEW = NEW
+NEW = NEW.replace(
+    '	writer N.PacketBatchWriter\n}',
+    '	writer N.PacketBatchWriter\n	endpoint conn.Endpoint\n}', 1
+).replace(
+    '			bound := bufio.NewUnbindPacketConn(udpConn)',
+    '''			peer := M.SocksaddrFromNet(udpConn.RemoteAddr())
+			bound := bufio.NewUnbindPacketConnWithAddr(udpConn, peer)''', 1
+).replace(
+    '						candidate = &readyUOTPacket{owner, writer}',
+    '''						ready := &readyUOTPacket{UnbindPacketConn: owner, writer: writer}
+						if peer.IsIP() && peer.Port != 0 {
+							ready.endpoint = remoteEndpoint(M.SocksaddrFromNet(peer.UDPAddr()).Unwrap().AddrPort())
+						}
+						candidate = ready''', 1
+).replace(
+    """	if fixed {
+		n, err = direct.ExtendedConn.Read(packets[0])""",
+    """	var stable conn.Endpoint
+	if fixed {
+		stable = direct.endpoint
+		n, err = direct.ExtendedConn.Read(packets[0])
+	} else if ready, ok := udpConn.PacketConn.(*readyUOTPacket); ok && ready.endpoint != nil {
+		stable = ready.endpoint
+		n, err = ready.ExtendedConn.Read(packets[0])""", 1
+).replace(
+    '	if fixed {\n		eps[0] = direct.endpoint',
+    '	if stable != nil {\n		eps[0] = stable', 1
+)
+
 def blobsha(data):return hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
 def inputs():return [Path(__file__).resolve(),ROOT/'deploy/prepare-hysteria2-deadlines.py']+STACK.inputs()
 def patch(source):
     original=source
     if source.count(NEW)==1:
         original=source.replace(NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
+    elif source.count(WRITE_BATCH_NEW)==1:
+        original=source.replace(WRITE_BATCH_NEW,OLD,1).replace(BATCH_NEW,BATCH_OLD,1)
     elif source.count(ORDERED_NEW)==1:
         original=source.replace(ORDERED_NEW,OLD,1)
     elif source.count(SINGLE_PACKET_NEW)==1:
@@ -934,7 +969,8 @@ def patch(source):
     legacy=original.replace(LEGACY_OLD,LEGACY_NEW,1)
     previous=original.replace(OLD,PREVIOUS_NEW,1)
     single=original.replace(OLD,SINGLE_PACKET_NEW,1)
-    if source not in (original,legacy,previous,single,ordered,result):raise ValueError("Partial WireGuard bind correction")
+    batched=original.replace(OLD,WRITE_BATCH_NEW,1).replace(BATCH_OLD,BATCH_NEW,1)
+    if source not in (original,legacy,previous,single,ordered,batched,result):raise ValueError("Partial WireGuard bind correction")
     return result
 
 ENDPOINT_SOURCE_SHA = '20edc21a2c31b34075e529621c337a9f0b2a775b'
