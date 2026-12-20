@@ -58,7 +58,7 @@ NAIVE = importlib.util.module_from_spec(_naive_spec)
 _naive_spec.loader.exec_module(NAIVE)
 
 def inputs():
-    files = [Path(__file__).resolve(), *sorted((ROOT / 'mobile/relay').glob('*.tmpl'))] + HY2.inputs() + AMNEZIA.inputs() + XRAY.sources() + WHITENING.inputs() + PQ.inputs() + COMPOSITE.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + STRATEGY.inputs() + SERVER_TOR.inputs() + SERVER_CHAIN.inputs()
+    files = [Path(__file__).resolve(), BURST_TEMPLATE, *sorted((ROOT / 'mobile/relay').glob('*.tmpl'))] + HY2.inputs() + AMNEZIA.inputs() + XRAY.sources() + WHITENING.inputs() + PQ.inputs() + COMPOSITE.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + STRATEGY.inputs() + SERVER_TOR.inputs() + SERVER_CHAIN.inputs()
     for package in PACKAGES: files += sorted((ROOT/'internal'/package).glob('*.go'))
     return list(dict.fromkeys(files + OBSERVATION.inputs() + NAIVE.inputs()))
 
@@ -129,7 +129,7 @@ DESKTOP_HY2['patches'][HY2_PACKETS] = (
 )
 
 
-def prepare_desktop_hy2(vendor):
+def prepare_ordered_hy2(vendor):
     module = vendor / DESKTOP_HY2['copy']
     # Upgrade only the complete verified shared projection. On subsequent
     # calls verify the desktop projection directly, without undoing it.
@@ -143,6 +143,72 @@ def prepare_desktop_hy2(vendor):
     if not prepared and not HY2.upgrade_pair(vendor, DESKTOP_HY2):
         raise ValueError('Native Hysteria2 routing is missing')
     HY2.OWNER.verify(vendor, modules=(HY2.OWNER.QUIC, DESKTOP_HY2))
+
+
+# Enable bounded headroom for authenticated desktop Hysteria2 datagrams.
+# Other QUIC users and the server keep the original limits. No waiting or
+# mixing of sessions is allowed on the connection's frame dispatch loop.
+BURST_TEMPLATE = ROOT/'mobile/desktop/hysteria2_receive.go.tmpl'
+BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.OWNER.QUIC)
+BURST_QUIC['patches']['datagram_queue.go'] = (
+    ('\trcvMx    sync.Mutex\n', '\tclientBurst bool // guarded by rcvMx\n\trcvMx    sync.Mutex\n'),
+    ('// HandleDatagramFrame handles a received DATAGRAM frame.', '''// RouterVPNEnableDatagramBurst reserves no memory up front. Only normal
+// MTU-sized replies can use the additional space (at most 256 KiB).
+func (c *Conn) RouterVPNEnableDatagramBurst() {
+	if q := c.datagramQueue; q != nil {
+		q.rcvMx.Lock()
+		q.clientBurst = true
+		q.rcvMx.Unlock()
+	}
+}
+
+// HandleDatagramFrame handles a received DATAGRAM frame.'''),
+    ('if len(h.rcvQueue) < maxDatagramRcvQueueLen {',
+     'if len(h.rcvQueue) < maxDatagramRcvQueueLen || (h.clientBurst && len(data) <= 2048 && len(h.rcvQueue) < 2*maxDatagramRcvQueueLen) {'),
+    ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
+)
+BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+BURST_HY2['patches'][HY2_PACKETS] += (
+    ('import E "github.com/sagernet/sing/common/exceptions"', '''import (
+	"sync"
+
+	E "github.com/sagernet/sing/common/exceptions"
+)'''),
+    ('func (c *Client) loopMessages(conn *clientQUICConnection) {',
+     '''func (c *Client) loopMessages(conn *clientQUICConnection) {
+	var delivery routerVPNClientDelivery
+	defer delivery.close()
+	conn.quicConn.RouterVPNEnableDatagramBurst()'''),
+    ('c.handleMessage(conn, message)', 'c.handleMessage(conn, message, &delivery)'),
+    ('handleMessage(conn *clientQUICConnection, data []byte)',
+     'handleMessage(conn *clientQUICConnection, data []byte, delivery *routerVPNClientDelivery)'),
+    ('conn.handleUDPMessage(message)', 'conn.handleUDPMessage(message, delivery)'),
+    ('handleUDPMessage(message *udpMessage)', 'handleUDPMessage(message *udpMessage, delivery *routerVPNClientDelivery)'),
+    ('\tudpConn.inputPacket(message)\n}\n',
+     '\tdelivery.input(udpConn, message)\n}\n\n' + BURST_TEMPLATE.read_text(encoding='utf-8')),
+)
+
+
+def prepare_desktop_hy2(vendor):
+    vendor = Path(vendor).resolve()
+    revisions = (
+        (BURST_QUIC, HY2.OWNER.QUIC, 'datagram_queue.go'),
+        (BURST_HY2, DESKTOP_HY2, HY2_PACKETS),
+    )
+    def verify():
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop Hysteria2 routing is missing')
+        HY2.OWNER.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+
+    # Never accept a partial or edited projection as an upgrade source.
+    datagrams = vendor / BURST_QUIC['copy']
+    if datagrams.exists() and HY2.OWNER.git_blob(HY2.owned(datagrams, 'datagram_queue.go').read_bytes()) != BURST_QUIC['guards']['datagram_queue.go']:
+        verify()
+        return
+    prepare_ordered_hy2(vendor)
+    for new, prior, name in revisions:
+        HY2.OWNER.upgrade_prepared_file(new, prior, vendor/new['copy'], name)
+    verify()
 
 
 def prepare_native(vendor, xray, *, env=None):

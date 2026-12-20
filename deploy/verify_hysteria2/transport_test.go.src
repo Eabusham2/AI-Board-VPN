@@ -1,0 +1,41 @@
+package quic
+
+import (
+	"context"
+	"testing"
+
+	"github.com/sagernet/quic-go/internal/utils"
+	"github.com/sagernet/quic-go/internal/wire"
+)
+
+func TestRouterVPNDesktopTransport(t *testing.T) {
+	for _, test := range []struct {
+		opt         bool
+		size, limit int
+	}{{false, 1024, 128}, {true, 2049, 128}, {true, 2048, 256}} {
+		q := newDatagramQueue(func() {}, utils.DefaultLogger)
+		c := &Conn{datagramQueue: q}
+		if test.opt {
+			c.RouterVPNEnableDatagramBurst()
+		}
+		f := &wire.DatagramFrame{Data: make([]byte, test.size)}
+		for i := 0; i < 312; i++ {
+			f.Data[0] = byte(i)
+			q.HandleDatagramFrame(f)
+		}
+		if len(q.rcvQueue) != test.limit {
+			t.Fatal("datagrams", len(q.rcvQueue), test)
+		}
+		for i := 0; i < test.limit; i++ {
+			data, err := q.Receive(context.Background())
+			if err != nil || data[0] != byte(i) || len(data) != test.size {
+				t.Fatal("lost or reordered", i, err)
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := q.Receive(ctx); err != context.Canceled {
+			t.Fatal("missing cancellation")
+		}
+	}
+}

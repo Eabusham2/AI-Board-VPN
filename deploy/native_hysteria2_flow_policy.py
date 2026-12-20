@@ -784,7 +784,9 @@ def upgrade_pair(vendor, spec):
     before = path.read_bytes()
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB):
+    # The association change only updated outbound.go. A checkout at the
+    # preceding stream revision already has the current ownership helper.
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB, PRIOR_STREAM):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.prepare_existing(spec, vendor/spec['copy'])

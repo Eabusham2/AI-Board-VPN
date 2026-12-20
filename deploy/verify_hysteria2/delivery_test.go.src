@@ -1,0 +1,187 @@
+package hysteria2
+
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing/common/buf"
+)
+
+func desktopMessage(i, size int) *udpMessage {
+	m := allocMessage()
+	m.sessionID = 77
+	m.packetID = uint16(i)
+	m.fragmentTotal = 1
+	m.destination = "172.20.1.2:65201"
+	p := make([]byte, size)
+	binary.BigEndian.PutUint32(p, uint32(i))
+	m.data = buf.As(p)
+	return m
+}
+
+func desktopSession() *udpPacketConn {
+	return newUDPPacketConn(context.Background(), &routerVPNPacketDeadlinePeer{}, func() {})
+}
+
+func TestRouterVPNDesktopBacklog(t *testing.T) {
+	s := desktopSession()
+	defer s.Close()
+	fast := desktopSession()
+	defer fast.Close()
+	var d routerVPNClientDelivery
+	defer d.close()
+	for i := 0; i < 192; i++ {
+		d.input(s, desktopMessage(i, 1392))
+	}
+	d.input(fast, desktopMessage(300, 64))
+	if len(fast.data) != 1 {
+		t.Fatal("unrelated flow blocked")
+	}
+	(<-fast.data).releaseMessage()
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 192; i++ {
+		select {
+		case m := <-s.data:
+			if v := binary.BigEndian.Uint32(m.data.Bytes()); v != uint32(i) {
+				t.Fatalf("data order %d vs %d", v, i)
+			}
+			m.releaseMessage()
+		case <-deadline:
+			t.Fatalf("only %d of 192", i)
+		}
+	}
+}
+
+func TestRouterVPNDesktopCancellation(t *testing.T) {
+	for n := 0; n < 48; n++ {
+		var d routerVPNClientDelivery
+		var all []*udpPacketConn
+		for j := 0; j < 9; j++ {
+			s := desktopSession()
+			all = append(all, s)
+			for i := 0; i < 65; i++ {
+				d.input(s, desktopMessage(i, 130))
+			}
+		}
+		d.mu.Lock()
+		flows, packets := len(d.flows), d.packets
+		d.mu.Unlock()
+		if flows != 8 || packets != 8 {
+			d.close()
+			t.Fatal("worker bound")
+		}
+		for j, s := range all {
+			if j%2 == 0 {
+				s.Close()
+			}
+		}
+		d.close()
+		if d.bytes != 0 || d.packets != 0 || len(d.flows) != 0 {
+			t.Fatal("pending after cancel")
+		}
+		for _, s := range all {
+			s.Close()
+			for len(s.data) > 0 {
+				(<-s.data).releaseMessage()
+			}
+		}
+	}
+}
+
+func TestRouterVPNDesktopFragment(t *testing.T) {
+	s := desktopSession()
+	defer s.Close()
+	c := &clientQUICConnection{udpConnMap: map[uint32]*udpPacketConn{77: s}}
+	var d routerVPNClientDelivery
+	defer d.close()
+	for i := 0; i < 64; i++ {
+		d.input(s, desktopMessage(i, 124))
+	}
+	if d.done != nil || d.flows != nil {
+		t.Fatal("unexpected worker in the direct receive path")
+	}
+	for _, i := range []uint8{1, 1, 0} {
+		m := desktopMessage(90, 4)
+		m.fragmentTotal = 2
+		m.fragmentID = i
+		m.data.Bytes()[0] = i
+		b := m.pack()
+		data := append([]byte{}, b.Bytes()...)
+		b.Release()
+		m.releaseMessage()
+		if err := new(Client).handleMessage(c, data, &d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 64; i++ {
+		(<-s.data).releaseMessage()
+	}
+	_ = s.SetReadDeadline(time.Now().Add(time.Second))
+	var packet [16]byte
+	n, addr, err := s.ReadFrom(packet[:])
+	if err != nil || n != 8 || addr.String() != "172.20.1.2:65201" || packet[0] != 0 || packet[4] != 1 {
+		t.Fatal(n, addr, err, packet)
+	}
+	if err := new(Client).handleMessage(c, []byte{0}, &d); err == nil {
+		t.Fatal("bad frame accepted")
+	}
+	s.Close()
+}
+
+func TestRouterVPNDesktopBudget(t *testing.T) {
+	for _, size := range []int{12, 65535} {
+		var d routerVPNClientDelivery
+		var all []*udpPacketConn
+		for j := 0; j < 5; j++ {
+			s := desktopSession()
+			all = append(all, s)
+			for i := 0; i < 64; i++ {
+				d.input(s, desktopMessage(i, 12))
+			}
+			for i := 0; i < 139; i++ {
+				d.input(s, desktopMessage(i, size))
+			}
+		}
+		d.mu.Lock()
+		used, pending := d.bytes, d.packets
+		d.mu.Unlock()
+		d.close()
+		if used > routerVPNBurstBytes || pending > routerVPNBurstPackets ||
+			(size == 12 && pending != 512) || (size == 65535 && pending != 15) {
+			t.Errorf("size %d used %d bytes across %d packets", size, used, pending)
+		}
+		for _, s := range all {
+			s.Close()
+			for len(s.data) > 0 {
+				(<-s.data).releaseMessage()
+			}
+		}
+	}
+}
+
+// Check that the final accepted packet remains deliverable when the burst
+// ends before a subsequent datagram can wake the consumer.
+func TestRouterVPNDesktopSingleOverflow(t *testing.T) {
+	s := desktopSession()
+	defer s.Close()
+	var d routerVPNClientDelivery
+	defer d.close()
+	for i := 0; i <= cap(s.data); i++ {
+		d.input(s, desktopMessage(i, 128))
+	}
+	if d.done == nil {
+		t.Fatal("missing overflow owner")
+	}
+	if err := s.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [128]byte
+	for i := 0; i <= cap(s.data); i++ {
+		n, _, err := s.ReadFrom(buf[:])
+		if err != nil || n != len(buf) || int(binary.BigEndian.Uint32(buf[:])) != i {
+			t.Fatalf("read %d: %d bytes, %v", i, n, err)
+		}
+	}
+}

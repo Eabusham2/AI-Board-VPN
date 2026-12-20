@@ -1,0 +1,123 @@
+// routerVPNClientDelivery belongs to exactly one ordered QUIC receive loop.
+// Deliver immediately unless this UDP session already has a backlog. A slow
+// reader must not block the other sessions that share the QUIC connection.
+type routerVPNClientDelivery struct {
+	mu      sync.Mutex
+	done    chan struct{}
+	workers sync.WaitGroup
+	flows   map[*udpPacketConn]*routerVPNPendingUDP
+	packets int
+	bytes   int
+}
+
+// The receiver already has a channel of 64 complete packets per session.
+// Bound the extra queue by count and backing storage across the connection.
+// Only sessions with a full channel create a worker. Unused queues are freed.
+const (
+	routerVPNBurstPerFlow = 128
+	routerVPNBurstPackets = 512
+	routerVPNBurstBytes   = 1 << 20
+	routerVPNBurstWorkers = 8
+)
+
+type routerVPNPendingUDP struct {
+	queue        [routerVPNBurstPerFlow]routerVPNQueuedUDP
+	head, length int
+}
+
+type routerVPNQueuedUDP struct {
+	message *udpMessage
+	charge  int
+}
+
+func (d *routerVPNClientDelivery) input(c *udpPacketConn, m *udpMessage) {
+	// Keep the original defragmenter on the ordered receive loop.
+	if m.fragmentTotal > 1 {
+		m = c.defragger.feed(m)
+		if m == nil {
+			return
+		}
+	}
+	d.mu.Lock()
+	f := d.flows[c]
+	if f == nil {
+		select {
+		case c.data <- m:
+			d.mu.Unlock()
+			return
+		default:
+		}
+	}
+	charge := m.data.RawCap() + len(m.destination) + 128
+	if d.packets >= routerVPNBurstPackets || charge > routerVPNBurstBytes-d.bytes ||
+		(f != nil && f.length == routerVPNBurstPerFlow) ||
+		(f == nil && len(d.flows) == routerVPNBurstWorkers) {
+		d.mu.Unlock()
+		m.releaseMessage()
+		return
+	}
+	first := f == nil
+	if first {
+		if d.flows == nil {
+			d.flows = make(map[*udpPacketConn]*routerVPNPendingUDP)
+			d.done = make(chan struct{})
+		}
+		f = new(routerVPNPendingUDP)
+		d.flows[c] = f
+	}
+	f.queue[(f.head+f.length)%len(f.queue)] = routerVPNQueuedUDP{m, charge}
+	f.length++
+	d.packets++
+	d.bytes += charge
+	if first {
+		d.workers.Add(1)
+		go d.drain(c, f)
+	}
+	d.mu.Unlock()
+}
+
+func (d *routerVPNClientDelivery) drain(c *udpPacketConn, f *routerVPNPendingUDP) {
+	defer d.workers.Done()
+	d.mu.Lock()
+	for {
+		next := f.queue[f.head]
+		d.mu.Unlock()
+		sent := false
+		select {
+		case <-c.ctx.Done():
+		case <-d.done:
+		case c.data <- next.message:
+			sent = true
+		}
+		d.mu.Lock()
+		// After a successful send the reader might already have released
+		// the message. Use only the previously captured charge.
+		for {
+			item := &f.queue[f.head]
+			if !sent {
+				item.message.releaseMessage()
+			}
+			d.bytes -= item.charge
+			d.packets--
+			*item = routerVPNQueuedUDP{}
+			f.head = (f.head + 1) % len(f.queue)
+			f.length--
+			if f.length == 0 {
+				delete(d.flows, c)
+				d.mu.Unlock()
+				return
+			}
+			if sent {
+				break
+			}
+		}
+	}
+}
+
+// Only the receive loop calls close, after its last input.
+func (d *routerVPNClientDelivery) close() {
+	if d.done != nil {
+		close(d.done)
+		d.workers.Wait()
+	}
+}
