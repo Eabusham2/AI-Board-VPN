@@ -34,6 +34,70 @@
  	} else {
  		as4 := endpoint.DstIP().As4()
  		copy(ua.IP, as4[:])
+@@ -425,7 +434,17 @@
+ 	var n, start int
+ 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+ 		for start < len(msgs) {
+-			n, err = pc.WriteBatch(msgs[start:], 0)
++			window := len(msgs) - start
++			if readySendWindow != nil {
++				window, err = readySendWindow(conn, msgs[start:])
++				if err != nil {
++					return sentPackets, err
++				}
++				if window < 1 || window > len(msgs)-start {
++					return sentPackets, io.ErrNoProgress
++				}
++			}
++			n, err = pc.WriteBatch(msgs[start:start+window], 0)
+ 			// A failed sendmmsg may report -1; positive progress remains atomic.
+ 			if n > 0 {
+ 				// Each vector is one original datagram, even when several share GSO.
+@@ -567,3 +586,44 @@
+ 	}
+ 	return n, nil
+ }
++
++// The normal sender remains responsible for message ordering, partial
++// progress and GSO fallback. A platform can check readiness before a batch.
++var readySendWindow func(*net.UDPConn, []ipv6.Message) (int, error)
++
++// A writable socket can accept a single complete message. Leave larger
++// vectors intact and fit additional messages to the writable half of the
++// grant. Do not wait for an entire user batch to fit.
++func writablePrefix(msgs []ipv6.Message, grant int) int {
++	if grant <= 0 || len(msgs) < 2 {
++		return len(msgs)
++	}
++	room := grant / 2
++	for i, msg := range msgs {
++		charge := 4096
++		for _, part := range msg.Buffers {
++			charge += 2 * len(part)
++		}
++		if i > 0 && charge > room {
++			return i
++		}
++		room -= charge
++	}
++	return len(msgs)
++}
++
++func readyForDatagrams(c syscall.RawConn, msgs []ipv6.Message, readiness func(uintptr) (bool, int)) (int, error) {
++	n := len(msgs)
++	err := c.Write(func(fd uintptr) bool {
++		ok, grant := readiness(fd)
++		if !ok {
++			return false
++		}
++		n = writablePrefix(msgs, grant)
++		return true
++	})
++	if err != nil {
++		return 0, err
++	}
++	return n, nil
++}
 --- a/conn/controlfns_linux.go
 +++ b/conn/controlfns_linux.go
 @@ -7,6 +7,7 @@
@@ -242,7 +306,7 @@
  	}
 --- /dev/null
 +++ b/device/queue_control.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +// SPDX-License-Identifier: MIT
 +// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
 +package device
@@ -340,6 +404,7 @@
 +	now := time.Since(p.device.aqmEpoch)
 +	for _, e := range c.elems {
 +		p.aqmFlows.register(e, now)
++		p.aqmFlows.sentToRelay(e, now)
 +	}
 +	c.aqmAccount = p.aqmBytes
 +	c.aqmAt = now
@@ -384,7 +449,7 @@
 +	// Account it first. As with the last packet of a sparse flow, a
 +	// further signal remains due for the next eligible segment.
 +	if p.aqmState.drop(now, c.aqmAt, remaining, max(int64(c.aqmMax), int64(p.device.tun.mtu.Load())+int64(p.device.paddings.transport.Load())+MinMessageSize), elem.lastInFlow() || elem.carriesECN) {
-+		if p.aqmFlows.signal(elem.ecnTag, now, p.aqmState.period()) {
++		if p.aqmFlows.signalOrPending(elem.ecnTag, now, p.aqmState.period()) {
 +			return false
 +		}
 +		p.device.aqmDrops.Add(1)
@@ -405,6 +470,16 @@
  
  			if len(elem.packet) == 0 || elem.packet[0] == 0 {
  				device.log.Verbosef("%v - Receiving keepalive packet", peer)
+@@ -568,6 +566,9 @@
+ 				continue
+ 			}
+ 
++			if device.aqmEnabled && device.aqmTarget == time.Millisecond && elem.endpoint != nil {
++				peer.aqmFlows.acknowledgeRelay(elem.packet, elem.endpoint.DstIP().IsLoopback(), time.Since(device.aqmEpoch))
++			}
+ 			bufs = append(bufs, elem.buffer[int(elem.padding):int(elem.padding)+MessageTransportHeaderSize+len(elem.packet)])
+ 		}
+ 
 --- a/device/send.go
 +++ b/device/send.go
 @@ -14,6 +14,7 @@
@@ -494,7 +569,7 @@
  	}
  }
  
-@@ -677,9 +696,17 @@
+@@ -677,9 +696,20 @@
  	}()
  	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
  
@@ -509,11 +584,14 @@
  	bufs := make([][]byte, 0, maxBatchSize)
  
 -	for elemsContainer := range peer.queue.outbound.c {
++	if device.aqmEnabled {
++		defer func() { device.log.Verbosef("Local relay signals: %d", peer.aqmFlows.feedback.Load()) }()
++	}
 +	for elemsContainer := range outbound {
  		bufs = bufs[:0]
  		if elemsContainer == nil {
  			return
-@@ -691,7 +718,9 @@
+@@ -691,7 +721,9 @@
  			// The timers and SendBuffers code are resilient to a few stragglers.
  			// TODO: rework peer shutdown order to ensure
  			// that we never accidentally keep timers alive longer than necessary.
@@ -524,7 +602,7 @@
  			for _, elem := range elemsContainer.elems {
  				device.PutMessageBuffer(elem.buffer)
  				device.PutOutboundElement(elem)
-@@ -700,12 +729,24 @@
+@@ -700,12 +732,24 @@
  			continue
  		}
  		dataSent := false
@@ -550,7 +628,7 @@
  			if !elem.isKeepalive {
  				dataSent = true
  			}
-@@ -713,12 +754,14 @@
+@@ -713,12 +757,14 @@
  			bufs = append(bufs, elem.packet)
  		}
  
@@ -573,7 +651,7 @@
  		for _, elem := range elemsContainer.elems {
 --- /dev/null
 +++ b/device/queued_flows.go
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,145 @@
 +// SPDX-License-Identifier: MIT
 +
 +package device
@@ -589,6 +667,8 @@
 +// packet of another flow pay its congestion signal. A hash collision just
 +// shares the old eligibility, without a growing map or retained addresses.
 +type queuedFlows struct {
++	loop     atomic.Pointer[returnDelay]
++	feedback atomic.Uint64
 +	marks    [256]atomic.Pointer[pendingCongestion]
 +	marked   atomic.Uint64
 +	seed     maphash.Seed
@@ -644,8 +724,9 @@
 +// one signal to the next eligible plaintext segment of that TCP flow,
 +// before sealing, without retaining the payload, key or addresses.
 +type pendingCongestion struct {
-+	tag   uint64
-+	until time.Duration
++	shared atomic.Bool
++	tag    uint64
++	until  time.Duration
 +}
 +
 +func (q *queuedFlows) signal(tag uint64, now, period time.Duration) bool {
@@ -700,6 +781,21 @@
 +	}
 +	e.ecnTag = 0
 +	return true
++}
++
++// The relay-delay observer and the local queue can identify the same
++// congestion before the next data segment is sealed. Let one queue
++// decision share a pending notification for this exact loopback flow.
++// Do not extend the deadline, consume the mark or change a sealed packet.
++func (q *queuedFlows) signalOrPending(tag uint64, now, period time.Duration) bool {
++	if q.signal(tag, now, period) {
++		return true
++	}
++	if tag == 0 || q.loop.Load() == nil {
++		return false
++	}
++	mark := q.marks[uint8(tag)].Load()
++	return mark != nil && mark.tag == tag && now <= mark.until && mark.shared.CompareAndSwap(false, true)
 +}
 --- /dev/null
 +++ b/device/sparse_flow_test.go
@@ -1293,5 +1389,600 @@
 +			}
 +		}
 +		b.Unlock()
++	}
++}
+--- /dev/null
++++ b/device/return_delay.go
+@@ -0,0 +1,167 @@
++package device
++
++import (
++	"encoding/binary"
++	"hash/maphash"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// A local proxy can accept an encrypted batch immediately even if the
++// stream below it is backed up. Sample a single outstanding TCP range per
++// flow. Acknowledgments are observed only after authentication, replay and
++// allowed-IP checks. Nothing waits or retains packet data here.
++type returnDelay struct {
++	slots [16]returnBucket
++	next  atomic.Int64
++}
++
++// Keep 64 samples per peer. Permit four flows to share a bucket and
++// match the entire keyed tuple hash on both send and ACK paths.
++type returnBucket struct {
++	mu    sync.Mutex
++	slots [4]returnSample
++}
++type returnSample struct {
++	tag                   uint64
++	end                   uint32
++	sent, min, seen, next time.Duration
++	slow                  uint8
++	high                  bool
++}
++
++// Caller holds the bucket lock. Never evict a live flow. An ACK cannot
++// allocate a slot or overwrite a different flow's observation.
++func (b *returnBucket) sample(tag uint64, now time.Duration, create bool) *returnSample {
++	var free *returnSample
++	for i := range b.slots {
++		r := &b.slots[i]
++		if r.tag != 0 && now >= r.seen && now-r.seen > time.Second {
++			*r = returnSample{}
++		}
++		if r.tag == tag {
++			return r
++		}
++		if r.tag == 0 && free == nil {
++			free = r
++		}
++	}
++	if create && free != nil {
++		free.tag = tag
++		return free
++	}
++	return nil
++}
++func (q *queuedFlows) sentToRelay(e *QueueOutboundElement, now time.Duration) {
++	tab := q.loop.Load()
++	if tab == nil || e.ecnTag == 0 || e.carriesECN {
++		return
++	}
++	b := e.packet
++	if len(b) < 1024 || b[0] != 0x45 || b[33]&0x17 != 0x10 {
++		return
++	}
++	size := len(b) - 20 - int(b[32]>>4)*4
++	if size <= 0 {
++		return
++	}
++	tag := e.ecnTag
++	bucket := &tab.slots[tag%uint64(len(tab.slots))]
++	bucket.mu.Lock()
++	defer bucket.mu.Unlock()
++	s := bucket.sample(tag, now, true)
++	if s == nil {
++		return
++	}
++	if s.sent == 0 || now-s.sent > 250*time.Millisecond {
++		s.sent = now
++		s.seen = now
++		s.end = binary.BigEndian.Uint32(b[24:]) + uint32(size)
++	}
++}
++func (q *queuedFlows) acknowledgeRelay(b []byte, local bool, now time.Duration) {
++	tab := q.loop.Load()
++	if !local {
++		if tab != nil {
++			q.loop.CompareAndSwap(tab, nil)
++		}
++		return
++	}
++	if len(b) < 40 || b[0] != 0x45 || b[9] != 6 || b[6]&0x3f != 0 || b[7] != 0 || b[33]&0x17 != 0x10 ||
++		int(binary.BigEndian.Uint16(b[2:])) != len(b) || b[32]>>4 < 5 || int(b[32]>>4)*4+20 != len(b) {
++		return
++	}
++	if tab == nil {
++		q.loop.CompareAndSwap(nil, &returnDelay{})
++		return
++	}
++	var key [12]byte
++	copy(key[0:4], b[16:20])
++	copy(key[4:8], b[12:16])
++	copy(key[8:10], b[22:24])
++	copy(key[10:12], b[20:22])
++	tag := maphash.Bytes(q.seed, key[:])
++	if tag == 0 {
++		return
++	}
++	bucket := &tab.slots[tag%uint64(len(tab.slots))]
++	bucket.mu.Lock()
++	defer bucket.mu.Unlock()
++	s := bucket.sample(tag, now, false)
++	if s == nil || s.sent == 0 || s.sent > now {
++		return
++	}
++	advance := int32(binary.BigEndian.Uint32(b[28:]) - s.end)
++	if advance < 0 || advance > 1<<20 {
++		return
++	}
++	elapsed := now - s.sent
++	s.sent = 0
++	if elapsed <= 0 || elapsed >= 250*time.Millisecond {
++		s.slow = 0
++		s.high = false
++		return
++	}
++	if s.min == 0 || elapsed < s.min {
++		s.min = elapsed
++	}
++	// Do not act on an isolated delayed ACK. A persistent LAN queue needs
++	// two successive samples above its low-water delay. Respect active ECN
++	// recovery and leave at least one control interval between signals.
++	if elapsed < s.min+2*time.Millisecond && elapsed < 8*time.Millisecond || b[33]&0x40 != 0 {
++		s.slow = 0
++		s.high = false
++		return
++	}
++	// Keep the LAN response for ordinary queue pressure. A second
++	// high sample can shorten the shared cooldown for a different flow.
++	// Never hold data and never mark on a single delayed ACK.
++	// Use the existing 8 ms transport budget, with room left for
++	// application work. Reduce the shared interval only after two
++	// observations exceed it. No packet or acknowledgment is delayed.
++	high := elapsed > 8*time.Millisecond && elapsed >= s.min+2*time.Millisecond
++	persistent := high && s.high
++	s.high = high
++	if s.slow < 2 {
++		s.slow++
++	}
++	if s.slow < 2 || now < s.next {
++		return
++	}
++	interval := 20 * time.Millisecond
++	if persistent {
++		const budget = 8 * time.Millisecond
++		interval = max(5*time.Millisecond, (interval*budget/elapsed)*budget/elapsed)
++	}
++	deadline := tab.next.Load()
++	if int64(now) < deadline || !tab.next.CompareAndSwap(deadline, int64(now+interval)) {
++		return
++	}
++	if q.signal(tag, now, 20*time.Millisecond) {
++		s.next = now + max(20*time.Millisecond, 2*elapsed)
++		s.slow = 0
++		s.high = false
++		q.feedback.Add(1)
++	}
++}
+--- /dev/null
++++ b/device/return_delay_test.go
+@@ -0,0 +1,209 @@
++package device
++
++import (
++	"encoding/binary"
++	"sync"
++	"testing"
++	"time"
++)
++
++func relayVectors() ([]byte, []byte) {
++	data := make([]byte, 1280)
++	data[0] = 0x45
++	data[1] = 2
++	data[9] = 6
++	data[32] = 0x50
++	data[33] = 0x10
++	data[12] = 10
++	data[16] = 11
++	data[20] = 22
++	data[22] = 33
++	binary.BigEndian.PutUint16(data[2:], 1280)
++	binary.BigEndian.PutUint32(data[24:], 0xfffffff0)
++	ack := append([]byte{}, data[:40]...)
++	ack[1] = 0
++	ack[12], ack[16] = ack[16], ack[12]
++	ack[20], ack[22] = ack[22], ack[20]
++	binary.BigEndian.PutUint16(ack[2:], 40)
++	binary.BigEndian.PutUint32(ack[28:], 1224)
++	return data, ack
++}
++func TestInnerDelay(t *testing.T) {
++	const ms = time.Millisecond
++	q := newQueuedFlows()
++	packet, ack := relayVectors()
++	q.acknowledgeRelay(ack, false, ms)
++	if q.loop.Load() != nil {
++		t.Fatal("ordinary tunnel")
++	}
++	q.acknowledgeRelay(ack, true, ms)
++	send := func(at time.Duration) *QueueOutboundElement {
++		e := &QueueOutboundElement{packet: append([]byte{}, packet...)}
++		q.register(e, at)
++		e.lastInFlow()
++		q.sentToRelay(e, at)
++		return e
++	}
++	send(2 * ms)
++	q.acknowledgeRelay(ack, true, 3*ms)
++	send(4 * ms)
++	q.acknowledgeRelay(ack, true, 10*ms)
++	if q.feedback.Load() != 0 {
++		t.Fatal("one spike")
++	}
++	send(11 * ms)
++	ack[22]++
++	q.acknowledgeRelay(ack, true, 16*ms)
++	ack[22]--
++	if q.feedback.Load() != 0 {
++		t.Fatal("different flow")
++	}
++	q.acknowledgeRelay(ack, true, 17*ms)
++	e := send(18 * ms)
++	if q.feedback.Load() != 1 || !e.carriesECN || e.packet[1]&3 != 3 {
++		t.Fatal("missing congestion signal")
++	}
++	if send(19 * ms).carriesECN {
++		t.Fatal("duplicate mark")
++	}
++	q.acknowledgeRelay(ack, false, 20*ms)
++	if q.loop.Load() != nil {
++		t.Fatal("roaming left tracker active")
++	}
++}
++func TestInnerRelayRace(t *testing.T) {
++	q := newQueuedFlows()
++	b, a := relayVectors()
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			for j := 1; j < 500; j++ {
++				n := time.Duration(j) * time.Millisecond
++				if i%2 == 0 {
++					q.acknowledgeRelay(a, j%81 != 0, n)
++					continue
++				}
++				e := &QueueOutboundElement{packet: append([]byte{}, b...)}
++				q.register(e, n)
++				q.sentToRelay(e, n)
++				e.lastInFlow()
++			}
++		}(i)
++	}
++	wg.Wait()
++}
++
++func TestInnerShared(t *testing.T) {
++	q := newQueuedFlows()
++	data, a := relayVectors()
++	b := append([]byte{}, a...)
++	b[22]++
++	const ms = time.Millisecond
++	q.acknowledgeRelay(a, true, ms)
++	send := func(at time.Duration) {
++		for i := 0; i < 2; i++ {
++			p := append([]byte{}, data...)
++			p[20] += byte(i)
++			e := &QueueOutboundElement{packet: p}
++			q.register(e, at)
++			q.sentToRelay(e, at)
++			e.lastInFlow()
++		}
++	}
++	send(2 * ms)
++	for _, v := range [][]byte{a, b} {
++		q.acknowledgeRelay(v, true, 3*ms)
++	}
++	send(5 * ms)
++	for _, v := range [][]byte{a, b} {
++		q.acknowledgeRelay(v, true, 11*ms)
++	}
++	send(13 * ms)
++	for _, v := range [][]byte{a, b} {
++		q.acknowledgeRelay(v, true, 19*ms)
++	}
++	if q.feedback.Load() != 1 {
++		t.Fatal("simultaneous reductions")
++	}
++	send(25 * ms)
++	q.acknowledgeRelay(b, true, 35*ms)
++	if q.feedback.Load() != 1 {
++		t.Fatal("too early")
++	}
++	send(40 * ms)
++	q.acknowledgeRelay(b, true, 49*ms)
++	if q.feedback.Load() != 2 {
++		t.Fatal("sustained congestion was ignored")
++	}
++}
++
++// Force all four TCP source ports into one of the old 64 hash slots.
++// Independent marks must still reach the intended flow in FIFO order.
++func TestInnerCollidingDownloadFeedback(t *testing.T) {
++	const ms = time.Millisecond
++	q := newQueuedFlows()
++	data, a := relayVectors()
++	q.acknowledgeRelay(a, true, ms)
++	var key uint64
++	var flows []uint16
++	for v := 1; v <= 65535 && len(flows) < 4; v++ {
++		binary.BigEndian.PutUint16(data[20:], uint16(v))
++		e := &QueueOutboundElement{packet: append([]byte{}, data...)}
++		q.register(e, ms)
++		e.lastInFlow()
++		if len(flows) == 0 {
++			key = e.ecnTag % 64
++		}
++		if e.ecnTag != 0 && e.ecnTag%64 == key {
++			flows = append(flows, uint16(v))
++		}
++	}
++	if len(flows) != 4 {
++		t.Fatal("unable to construct four test flows")
++	}
++	for i, v := range flows {
++		binary.BigEndian.PutUint16(data[20:], v)
++		binary.BigEndian.PutUint16(a[22:], v)
++		at := time.Duration(2+65*i) * ms
++		for j := 0; j < 2; j++ {
++			e := &QueueOutboundElement{packet: append([]byte{}, data...)}
++			q.register(e, at)
++			q.sentToRelay(e, at)
++			e.lastInFlow()
++			q.acknowledgeRelay(a, true, at+9*ms)
++			at += 11 * ms
++		}
++		e := &QueueOutboundElement{packet: append([]byte{}, data...)}
++		q.register(e, at)
++		e.lastInFlow()
++		if !e.carriesECN || q.feedback.Load() != uint64(i+1) {
++			t.Fatalf("download %d lost its independent feedback", i+1)
++		}
++	}
++}
++
++func TestInnerPersistentOnly(t *testing.T) {
++	const ms = time.Millisecond
++	for _, check := range []struct{ rtt1, rtt2, expect time.Duration }{
++		{10 * ms, 10 * ms, 12800 * time.Microsecond}, {7 * ms, 12 * ms, 20 * ms}, {12 * ms, 6 * ms, 20 * ms},
++		{15 * ms, 23 * ms, 5 * ms}, {8 * ms, 8 * ms, 20 * ms}, {18 * ms, 18 * ms, 5 * ms}} {
++		q := newQueuedFlows()
++		b, a := relayVectors()
++		q.acknowledgeRelay(a, true, ms)
++		at := 2 * ms
++		for _, delta := range []time.Duration{ms, check.rtt1, check.rtt2} {
++			e := &QueueOutboundElement{packet: append([]byte{}, b...)}
++			q.register(e, at)
++			e.lastInFlow()
++			q.sentToRelay(e, at)
++			at += delta
++			q.acknowledgeRelay(a, true, at)
++			at += ms
++		}
++		if q.feedback.Load() != 1 || q.loop.Load().next.Load() != int64(at-ms+check.expect) {
++			t.Fatal("unexpected shared response deadline", check)
++		}
++	}
++}
+--- /dev/null
++++ b/conn/udp_pressure_linux.go
+@@ -0,0 +1,66 @@
++//go:build linux && !android
++
++package conn
++
++import (
++	"golang.org/x/net/ipv6"
++	"golang.org/x/sys/unix"
++	"net"
++	"os"
++)
++
++// Probe once with no timeout. Use Go's socket poller to wait if needed.
++// Errors are handled by the original write path. No host limits change.
++func lanUDPWritable(fd uintptr) (bool, int) {
++	poll := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
++	n, err := unix.Poll(poll[:], 0)
++	if err != nil {
++		return true, 0
++	}
++	if n == 0 {
++		// The Linux UDP writable threshold is half the reported grant.
++		// Only grow the previously configured LAN socket, once and only
++		// under actual pressure. Do not lower an existing grant or tune a
++		// system setting. Unsupported kernels retain ordinary write polling.
++		size, e := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
++		if e == nil && size == 512<<10 && unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, 512<<10) == nil {
++			poll[0].Revents = 0
++			n, err = unix.Poll(poll[:], 0)
++			if err == nil && n == 1 && poll[0].Revents == unix.POLLOUT {
++				if actual, readErr := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF); readErr == nil && actual > 0 {
++					return true, actual
++				}
++			}
++		}
++		return false, 0
++	}
++	if poll[0].Revents&unix.POLLOUT == 0 {
++		return true, 0
++	}
++	size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
++	if err != nil {
++		return true, 0
++	}
++	return true, size
++}
++
++func linuxSendWindow(c *net.UDPConn, msgs []ipv6.Message) (int, error) {
++	if c == nil || len(msgs) == 0 {
++		return len(msgs), nil
++	}
++	addr, ok := msgs[0].Addr.(*net.UDPAddr)
++	if !ok || addr == nil || addr.IP.IsLoopback() {
++		return len(msgs), nil
++	}
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, err
++	}
++	return readyForDatagrams(raw, msgs, lanUDPWritable)
++}
++
++func init() {
++	if os.Getenv("ROUTER_VPN_QUEUE_PROFILE") == "lan" {
++		readySendWindow = linuxSendWindow
++	}
++}
+--- /dev/null
++++ b/conn/udp_pressure_test.go
+@@ -0,0 +1,56 @@
++package conn
++
++import (
++	"golang.org/x/net/ipv6"
++	"os"
++	"testing"
++)
++
++type pressurePoll struct {
++	calls int
++	stop  bool
++}
++
++func (*pressurePoll) Control(func(uintptr)) error   { return nil }
++func (*pressurePoll) Read(func(uintptr) bool) error { return nil }
++func (p *pressurePoll) Write(f func(uintptr) bool) error {
++	for i := 0; i < 3; i++ {
++		p.calls++
++		if f(42) {
++			return nil
++		}
++		if p.stop {
++			return os.ErrDeadlineExceeded
++		}
++	}
++	return os.ErrDeadlineExceeded
++}
++func TestReadyDatagrams(t *testing.T) {
++	group := ipv6.Message{Buffers: [][]byte{make([]byte, 1024), make([]byte, 24576)}}
++	msgs := []ipv6.Message{group, group, group, group}
++	for _, a := range []struct{ limit, want int }{{0, 4}, {524288, 4}, {1, 1}, {110591, 1}, {221184, 2}, {442367, 3}} {
++		if n := writablePrefix(msgs, a.limit); n != a.want {
++			t.Fatalf("%+v got %d", a, n)
++		}
++	}
++	p := new(pressurePoll)
++	n, err := readyForDatagrams(p, msgs, func(fd uintptr) (bool, int) {
++		if fd != 42 {
++			t.Fatal("fd")
++		}
++		return p.calls >= 2, 221184
++	})
++	if n != 2 || err != nil || p.calls != 2 {
++		t.Fatal(n, err, p)
++	}
++	p.stop = true
++	n, err = readyForDatagrams(p, msgs, func(uintptr) (bool, int) { return false, 0 })
++	if n != 0 || err != os.ErrDeadlineExceeded {
++		t.Fatal(n, err)
++	}
++	for _, m := range msgs {
++		if len(m.Buffers) != 2 || len(m.Buffers[1]) != 24576 {
++			t.Fatal("vector changed")
++		}
++	}
++}
+--- /dev/null
++++ b/device/max_feedback_test.go
+@@ -0,0 +1,82 @@
++package device
++
++import (
++	"bytes"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestPendingMAXFeedback(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		local    bool
++		other    bool
++		wantDrop bool
++	}{
++		{"same flow", true, false, false},
++		{"different flow colliding on the same index", true, true, true},
++		{"not a loopback relay", false, false, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			d := new(Device)
++			d.aqmEnabled = true
++			d.aqmEpoch = time.Now().Add(-time.Second)
++			d.tun.mtu.Store(1400)
++			p := &Peer{device: d, aqmBytes: new(atomic.Int64), aqmFlows: newQueuedFlows()}
++			p.aqmState.target = time.Millisecond
++			p.aqmState.interval = 20 * time.Millisecond
++			if tc.local {
++				p.aqmFlows.loop.Store(&returnDelay{})
++			}
++			c := new(QueueOutboundElementsContainer)
++			for i := 0; i < 24; i++ {
++				c.elems = append(c.elems, &QueueOutboundElement{packet: ecnFrame(4, 2)})
++			}
++			p.trackAQM(c)
++			d.finishAQM(c)
++			now := c.aqmAt + 30*time.Millisecond
++			p.aqmState.firstAbove = now - time.Millisecond
++			e := c.elems[0]
++			tag := e.ecnTag
++			if tc.other {
++				tag ^= 256
++			}
++			if !p.aqmFlows.signal(tag, now-time.Millisecond, 20*time.Millisecond) {
++				t.Fatal("failed to seed notification")
++			}
++			sealed := append([]byte{}, e.packet...)
++			dropped := p.dropAQM(c, e, now, 0)
++			if !bytes.Equal(sealed, e.packet) {
++				t.Fatal("changed encrypted bytes")
++			}
++			if dropped != tc.wantDrop {
++				t.Fatalf("duplicate notification dropped data: %t", dropped)
++			}
++			if !tc.wantDrop {
++				if d.aqmDrops.Load() != 0 {
++					t.Fatal("counted a discarded packet")
++				}
++				next := &QueueOutboundElement{packet: ecnFrame(4, 2)}
++				p.aqmFlows.register(next, now+time.Millisecond)
++				next.lastInFlow()
++				if !next.carriesECN || next.packet[1]&3 != 3 {
++					t.Fatal("missing notification")
++				}
++				another := &QueueOutboundElement{packet: ecnFrame(4, 2)}
++				p.aqmFlows.register(another, now+2*time.Millisecond)
++				another.lastInFlow()
++				if another.carriesECN {
++					t.Fatal("duplicate mark")
++				}
++			}
++			for _, elem := range c.elems {
++				elem.clearPointers()
++			}
++			c.releaseAQM()
++			if p.aqmBytes.Load() != 0 {
++				t.Fatal("leaked queue credits")
++			}
++		})
 +	}
 +}
