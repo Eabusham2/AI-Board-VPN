@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -181,13 +182,39 @@ func (s *transportSession) probe(path string) (float64, error) {
 // back through the tunnel. A failed or incomplete final request remains a
 // failure. This is outside the transfer window and takes no socket samples.
 func (s *transportSession) finish() error {
-	if err := s.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		return err
+	return s.finishBy(time.Now().Add(2 * time.Second))
+}
+
+func (s *transportSession) finishBy(deadline time.Time) (err error) {
+	if err = s.SetDeadline(deadline); err != nil {
+		if !errors.Is(err, os.ErrInvalid) {
+			return err
+		}
+		// The native WebSocket rejects SetDeadline. Bound this final
+		// request by retiring its own stream on expiry, including while
+		// waiting for EOF. Do not close the shared carrier or start a TLS
+		// close-notify exchange after the deadline has expired.
+		stream := s.Conn
+		if conn, ok := stream.(*tls.Conn); ok {
+			stream = conn.NetConn()
+		}
+		done := make(chan struct{})
+		timer := time.AfterFunc(time.Until(deadline), func() {
+			defer close(done)
+			_ = stream.SetWriteDeadline(deadline)
+			_ = stream.Close()
+		})
+		defer func() {
+			if !timer.Stop() {
+				<-done
+				err = os.ErrDeadlineExceeded
+			}
+		}()
 	}
 	if _, err := s.probe("/healthz?complete"); err != nil {
 		return err
 	}
-	_, err := s.reader.ReadByte()
+	_, err = s.reader.ReadByte()
 	switch err {
 	case io.EOF:
 		return nil

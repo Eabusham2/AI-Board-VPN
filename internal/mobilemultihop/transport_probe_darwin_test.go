@@ -4,18 +4,18 @@ package mobilemultihop
 
 import (
 	"bufio"
-	"net/http"
-	"strings"
-	"sync"
-	"time"
-
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestTransportFailureKinds(t *testing.T) {
@@ -116,5 +116,105 @@ func TestLastRequestCannotAcceptEarlyClose(t *testing.T) {
 	}()
 	if _, e := s.health(); e == nil {
 		t.Fatal("accepted early close")
+	}
+}
+
+// The native SIP003 WebSocket can interrupt a stream but deliberately
+// rejects a combined deadline. Keep all response and EOF checks on it.
+type transportNoDeadline struct {
+	net.Conn
+	err error
+}
+
+func (c transportNoDeadline) SetDeadline(time.Time) error { return c.err }
+
+func TestLastRequestOnWebSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name, nonce, body string
+		want              error
+	}{
+		{"complete", "test", "ready", nil},
+		{"trailing", "test", "ready!", errTransportResponse},
+		{"foreign", "wrong", "ready", errTransportResponse},
+		{"partial", "test", "rea", ErrTransportMeasurement},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p := net.Pipe()
+			defer c.Close()
+			defer p.Close()
+			done := make(chan error, 1)
+			go func() {
+				defer p.Close()
+				p.SetDeadline(time.Now().Add(time.Second))
+				req, err := http.ReadRequest(bufio.NewReader(p))
+				if err != nil || !req.Close || req.RequestURI != "/healthz?complete" {
+					done <- errors.New("missing final request")
+					return
+				}
+				_, err = fmt.Fprintf(p, "HTTP/1.1 200 OK\r\nConnection: close\r\nX-AI-Board-Benchmark: %s\r\nContent-Length: 5\r\n\r\n%s", tc.nonce, tc.body)
+				done <- err
+			}()
+			conn := transportNoDeadline{c, os.ErrInvalid}
+			s := transportSession{Conn: conn, reader: bufio.NewReader(conn), host: "127.0.0.1", nonce: "test"}
+			err := s.finish()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("completion = %v, want %v", err, tc.want)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLastRequestRejectsRealDeadlineError(t *testing.T) {
+	c, p := net.Pipe()
+	defer c.Close()
+	defer p.Close()
+	conn := transportNoDeadline{c, syscall.EIO}
+	s := transportSession{Conn: conn, reader: bufio.NewReader(conn)}
+	if !errors.Is(s.finish(), syscall.EIO) {
+		t.Fatal("lost deadline failure")
+	}
+}
+
+func TestLastRequestWebSocketTimeout(t *testing.T) {
+	for _, name := range []string{"write", "header", "eof"} {
+		t.Run(name, func(t *testing.T) {
+			c, p := net.Pipe()
+			defer c.Close()
+			defer p.Close()
+			conn := transportNoDeadline{c, os.ErrInvalid}
+			s := transportSession{Conn: conn, reader: bufio.NewReader(conn), host: "127.0.0.1", nonce: "test"}
+			finished := make(chan error, 1)
+			go func() {
+				p.SetDeadline(time.Now().Add(time.Second))
+				if name != "write" {
+					if _, err := http.ReadRequest(bufio.NewReader(p)); err != nil {
+						finished <- err
+						return
+					}
+				}
+				if name == "eof" {
+					if _, err := io.WriteString(p, "HTTP/1.1 200 OK\r\nX-AI-Board-Benchmark: test\r\nContent-Length: 5\r\n\r\nready"); err != nil {
+						finished <- err
+						return
+					}
+				}
+				if name == "write" {
+					_, err := p.Write([]byte("unread"))
+					finished <- err
+				} else {
+					_, err := p.Read(make([]byte, 1))
+					finished <- err
+				}
+			}()
+			if err := s.finishBy(time.Now().Add(100 * time.Millisecond)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("stalled %s did not time out: %v", name, err)
+			}
+			if err := <-finished; !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("stream was not retired: %v", err)
+			}
+		})
 	}
 }
