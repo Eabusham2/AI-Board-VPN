@@ -193,6 +193,23 @@ type receiveFlowController struct {
 	} else if c.routerVPNAdaptive {'''),
 )
 
+# Two overlapping TCP requests can still drain the link as fast as data
+# arrives. A shared session by itself is not evidence of receiver pressure.
+# Use normal QUIC growth until there is a queue or RTT inflation. This
+# applies only to the dedicated, authenticated TCP slots with shared state.
+DRAIN_CREDIT = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (DRAIN_CREDIT, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('if c.routerVPNAdaptive && c.routerVPNShared != nil && !c.routerVPNShared.Load() {',
+     '''if c.routerVPNAdaptive && c.routerVPNShared != nil &&
+		(!c.routerVPNShared.Load() || (c.highestReceived <= c.bytesRead &&
+			c.rttStats.MinRTT() > 0 && rtt <= c.rttStats.MinRTT()+time.Millisecond)) {'''),
+    # An idle application can take longer than three trips to consume a
+    # window. Shrink a shared slot only with independent evidence of delay.
+    ('if needed < current*3/4 && (pressure || elapsed > 3*goal) {',
+     'if needed < current*3/4 && (pressure || elapsed > 3*goal && (delayed || c.routerVPNShared == nil)) {'),
+)
+
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
 
@@ -821,7 +838,7 @@ def upgrade_stream_modules(vendor, spec, template):
     except ValueError:
         # The app may have skipped the preceding credit revision.
         # A partial or modified file never satisfies this full check.
-        for prior in (DELAY_CREDIT, FIRST_CREDIT):
+        for prior in (SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
             try:
                 OWNER.verify_tree(prior, directory)
             except ValueError:

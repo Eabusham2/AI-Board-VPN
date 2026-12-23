@@ -1060,13 +1060,76 @@ def physical_patch(source, reverse=False):
     return source
 
 
-def patch(source):
+def _read_binding(source):
     if 'routerVPNPhysicalKey' in source:
         old = physical_patch(source, reverse=True)
         if _patch_bind(old) != old or physical_patch(old) != source:
             raise ValueError('Partial physical WireGuard bind patch')
         return source
     return physical_patch(_patch_bind(source))
+
+
+
+# Preserve the already verified receive-only projection on upgrade. The
+# only new capability is a writer owned by the existing fixed socket.
+PHYSICAL_WRITES = (
+    ("""type routerVPNPhysicalPacket struct {
+	*bufio.UnbindPacketConn""",
+     """type routerVPNPhysicalPacket struct {
+	*bufio.UnbindPacketConn
+	writeReady func([][]byte, int) error"""),
+    ("""						candidate = &routerVPNPhysicalPacket{owner, remoteEndpoint(c.connectAddr), receive}""",
+     """						grant := &routerVPNPhysicalPacket{UnbindPacketConn: owner, endpoint: remoteEndpoint(c.connectAddr), readReady: receive}
+						if sender, ok := udpConn.(interface {
+							RouterVPNFixedWriter(context.Context, net.Conn, netip.AddrPort) func([][]byte, int) error
+						}); ok {
+							grant.writeReady = sender.RouterVPNFixedWriter(g.ctx, udpConn, c.connectAddr)
+						}
+						candidate = grant"""),
+    ("""	var writer N.PacketBatchWriter
+	var frames []*buf.Buffer""",
+     """	var writeReady func([][]byte, int) error
+	if grant, ok := udpConn.PacketConn.(*routerVPNPhysicalPacket); ok && destination == c.connectAddr && len(bufs) > 1 && len(bufs) <= 4 {
+		writeReady = grant.writeReady
+	}
+	var writer N.PacketBatchWriter
+	var frames []*buf.Buffer"""),
+    ("""		if writer != nil {
+			// The queue owns these bytes""",
+     """		if writeReady != nil {
+			continue
+		}
+		if writer != nil {
+			// The queue owns these bytes"""),
+    ("""	if writer != nil {
+		if err = g.ctx.Err(); err != nil {""",
+     """	if writeReady != nil {
+		if err = writeReady(bufs, offset); err != nil {
+			udpConn.Close()
+		}
+		return err
+	}
+	if writer != nil {
+		if err = g.ctx.Err(); err != nil {"""),
+)
+
+
+def patch(source):
+    original = source
+    installed = 'RouterVPNFixedWriter' in source
+    if installed:
+        for old, new in reversed(PHYSICAL_WRITES):
+            if source.count(new) != 1:
+                raise ValueError('Incomplete fixed WireGuard packet writer')
+            source = source.replace(new, old, 1)
+    source = _read_binding(source)
+    for old, new in PHYSICAL_WRITES:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected fixed WireGuard packet writer source')
+        source = source.replace(old, new, 1)
+    if installed and original != source:
+        raise ValueError('Unrecognized fixed WireGuard packet writer')
+    return source
 
 
 def _patch_bind(source):

@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'verify_hysteria2'
 CASES = {
     'hysteria2': ('Backlog', 'Budget', 'Cancellation', 'Fragment', 'SingleOverflow', 'PrimarySessions'),
-    'quic': ('Transport',),
+    'quic': ('Transport', 'DrainedCredit'),
 }
 
 

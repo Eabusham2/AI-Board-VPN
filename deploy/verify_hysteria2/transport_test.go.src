@@ -2,7 +2,11 @@ package quic
 
 import (
 	"context"
+	"github.com/sagernet/quic-go/internal/monotime"
+	"github.com/sagernet/quic-go/internal/protocol"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/quic-go/internal/utils"
 	"github.com/sagernet/quic-go/internal/wire"
@@ -37,5 +41,57 @@ func TestRouterVPNDesktopTransport(t *testing.T) {
 		if _, err := q.Receive(ctx); err != context.Canceled {
 			t.Fatal("missing cancellation")
 		}
+	}
+}
+
+func TestRouterVPNDesktopDrainedCredit(t *testing.T) {
+	const initial = 256 << 10
+	base := 3 * time.Millisecond
+	shared := new(atomic.Bool)
+	shared.Store(true)
+	t0 := monotime.Now()
+	makeWindow := func() *receiveFlowController {
+		stats := &utils.RTTStats{}
+		stats.UpdateRTT(base, 0)
+		return &receiveFlowController{rttStats: stats, epochStartTime: t0, bytesRead: 3 * initial / 4, highestReceived: 3 * initial / 4,
+			receiveWindow: initial, receiveWindowSize: initial, maxReceiveWindowSize: 4 * initial,
+			routerVPNAdaptive: true, routerVPNShared: shared}
+	}
+	for _, allowed := range []bool{true, false} {
+		expected := protocol.ByteCount(initial)
+		if allowed {
+			expected *= 2
+		}
+		f := makeWindow()
+		checks := 0
+		f.allowWindowIncrease = func(delta protocol.ByteCount) bool {
+			checks++
+			if delta != initial {
+				t.Fatal("different growth from native", delta)
+			}
+			return allowed
+		}
+		if end := f.getWindowUpdate(t0.Add(5 * time.Millisecond)); end <= initial || f.receiveWindowSize != expected || checks != 1 {
+			t.Fatal("drained session lost native growth or skipped budget", end, f.receiveWindowSize, checks)
+		}
+	}
+	f := makeWindow()
+	f.getWindowUpdate(t0.Add(40 * time.Millisecond))
+	if f.receiveWindowSize != initial {
+		t.Fatal("application idle time counted as congestion")
+	}
+	f = makeWindow()
+	f.highestReceived = initial
+	f.routerVPNPressure = true
+	f.rttStats.UpdateRTT(80*time.Millisecond, 0)
+	if end := f.getWindowUpdate(t0.Add(38 * time.Millisecond)); end <= initial || f.receiveWindowSize >= initial {
+		t.Fatal("sustained queue did not drain", end, f.receiveWindowSize)
+	}
+	f = makeWindow()
+	shared.Store(false)
+	f.rttStats.UpdateRTT(80*time.Millisecond, 0)
+	f.getWindowUpdate(t0.Add(2 * time.Millisecond))
+	if f.receiveWindowSize != 2*initial {
+		t.Fatal("changed unshared stream")
 	}
 }

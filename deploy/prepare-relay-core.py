@@ -168,6 +168,8 @@ func (c *Conn) RouterVPNEnableDatagramBurst() {
     ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
 )
 BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+PRIOR_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.DRAIN_CREDIT)
+PRIOR_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 BURST_HY2['patches'][HY2_PACKETS] += (
     ('import E "github.com/sagernet/sing/common/exceptions"', '''import (
 	"sync"
@@ -208,18 +210,37 @@ def prepare_desktop_hy2(vendor):
         # roll back if any other input differs from the complete projection.
         helper = HY2.owned(vendor, BURST_HY2['copy'] + '/' + HY2.HELPER)
         old = helper.read_bytes()
+        flow = HY2.owned(datagrams, 'flow_controller_base.go')
+        old_flow = flow.read_bytes()
+        def verify_or_upgrade_credit():
+            try:
+                verify()
+            except ValueError:
+                if not HY2.plan(vendor)[4]:
+                    raise
+                HY2.OWNER.verify(vendor, modules=(PRIOR_BURST_QUIC, BURST_HY2))
+                source = HY2.OWNER.transform(PRIOR_BURST_QUIC, 'flow_controller_base.go', old_flow, reverse=True)
+                expected = HY2.OWNER.transform(BURST_QUIC, 'flow_controller_base.go', source)
+                try:
+                    HY2.OWNER.upgrade_prepared_file(BURST_QUIC, PRIOR_BURST_QUIC, datagrams, 'flow_controller_base.go')
+                    verify()
+                except BaseException:
+                    if not flow.is_symlink() and flow.read_bytes() == expected:
+                        flow.write_bytes(old_flow)
+                    raise
+
         if hashlib.sha256(old).hexdigest() in (HY2.PRIMARY_HELPER_SHA256, HY2.FOUR_SLOT_HELPER_SHA256):
             _, _, _, template, prepared, _ = HY2.plan(vendor)
             if not prepared:
                 raise ValueError('Unexpected desktop Hysteria2 version')
             try:
                 helper.write_bytes(template)
-                verify()
+                verify_or_upgrade_credit()
             except BaseException:
                 helper.write_bytes(old)
                 raise
         else:
-            verify()
+            verify_or_upgrade_credit()
         return
     prepare_ordered_hy2(vendor)
     for new, prior, name in revisions:

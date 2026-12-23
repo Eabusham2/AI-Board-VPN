@@ -26,6 +26,7 @@ type peerBind struct {
 	mu         sync.Mutex
 	generation uint64
 	conn       net.Conn
+	writeReady func([][]byte, int) error
 	cancel     context.CancelFunc
 }
 
@@ -76,6 +77,13 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 		return nil, 0, errors.New("native AWG protected peer dial failed")
 	}
 	b.conn = c
+	if runtime.GOOS == "linux" && b.ctx.Value(physicalReceiveKey{}) == true && b.BatchSize() > 1 {
+		if owner, ok := c.(interface {
+			RouterVPNFixedWriter(context.Context, net.Conn, netip.AddrPort) func([][]byte, int) error
+		}); ok {
+			b.writeReady = owner.RouterVPNFixedWriter(ctx, c, b.target)
+		}
+	}
 	// The target is fixed for the lifetime of this protected dial. Box the
 	// immutable endpoint once instead of allocating a copy for every packet.
 	var endpoint awgconn.Endpoint = peerEndpoint(b.target)
@@ -146,6 +154,7 @@ func (b *peerBind) Close() error {
 	b.generation++
 	c, cancel := b.conn, b.cancel
 	b.conn = nil
+	b.writeReady = nil
 	b.cancel = nil
 	b.mu.Unlock()
 	if cancel != nil {
@@ -206,10 +215,13 @@ func (b *peerBind) Send(packets [][]byte, remote awgconn.Endpoint) error {
 		return errors.New("unowned AWG send target or batch")
 	}
 	b.mu.Lock()
-	c := b.conn
+	c, send := b.conn, b.writeReady
 	b.mu.Unlock()
 	if c == nil || b.ctx.Err() != nil {
 		return net.ErrClosed
+	}
+	if send != nil && len(packets) > 1 && len(packets) <= peerReceiveLimit {
+		return send(packets, 0)
 	}
 	// Only group datagrams that this exact paired transport already
 	// supplied together. The first request and all packet boundaries stay

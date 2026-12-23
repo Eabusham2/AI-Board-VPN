@@ -109,46 +109,11 @@ func (r *desktopFixedReader) sender() netip.AddrPort {
 // immediately available packets in one system call. It does not change the
 // physical socket, packet destinations, read ownership or traffic policy.
 func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, []int) (int, error) {
-	if ctx == nil || ctx.Err() != nil || c == nil || exact != c || c.packet == nil || c.remote == nil ||
-		!target.IsValid() || !target.Addr().IsGlobalUnicast() || target.Addr().Is4In6() || target.Addr().Zone() != "" ||
-		target.Port() == 0 || target.Port() == 53 || target.Port() == 853 ||
-		c.remote.Port != int(target.Port()) || c.remote.AddrPort() != target {
+	raw, udp := c.fixedSocket(ctx, exact, target)
+	if udp == nil {
 		return nil
 	}
 	p, s := c.packet, c.packet.socket
-	if !p.connected || s == nil || s.remote != target || s.network != "udp" || s.parent != nil || s.scopedPolicy != nil ||
-		s.applicationCurrent != nil || s.ctx == nil || s.ctx.Err() != nil || s.broker == nil {
-		return nil
-	}
-	policy, ok := s.broker.policy.(*DesktopLinuxSocketPolicy)
-	if !ok || policy == nil || s.broker.source != policy || s.binding.Owner != policy.owner ||
-		s.broker.owner != policy.owner || s.broker.capture != policy.capture {
-		return nil
-	}
-	o := &policy.options
-	if !o.BufferTunnelUDP || !o.UnwrappedTunnelUDP || o.HostProtectionOff || o.PressurePeer != target ||
-		o.NaiveH3UDP || o.PhysicalBatchPeer != target {
-		return nil
-	}
-	udp, ok := s.packet.(*net.UDPConn)
-	if !ok || udp == nil || udp.RemoteAddr() != nil {
-		return nil
-	}
-	local, ok := udp.LocalAddr().(*net.UDPAddr)
-	if !ok || local == nil || local.AddrPort() != s.local || s.local.Addr() != s.binding.LocalAddress ||
-		s.local.Port() == 0 || s.local.Addr().Is4() != target.Addr().Is4() || !s.allowed(target) {
-		return nil
-	}
-	s.mu.Lock()
-	eligible := !s.closing && len(s.peers) == 1 && s.peers[target] != nil
-	s.mu.Unlock()
-	if !eligible {
-		return nil
-	}
-	raw, err := udp.SyscallConn()
-	if err != nil {
-		return nil
-	}
 	r := &desktopFixedReader{raw: raw, peer: target}
 	r.receive = r.poll
 	return func(packets [][]byte, sizes []int) (int, error) {
@@ -187,6 +152,52 @@ func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, ex
 		}
 		return n, e
 	}
+}
+
+// Reads and writes have identical authority. Only a dedicated socket for
+// the single enrolled data peer can opt in, never a control or DNS socket.
+func (c *desktopConnectedPacket) fixedSocket(ctx context.Context, exact net.Conn, target netip.AddrPort) (syscall.RawConn, *net.UDPConn) {
+	if ctx == nil || ctx.Err() != nil || c == nil || exact != c || c.packet == nil || c.remote == nil ||
+		!target.IsValid() || !target.Addr().IsGlobalUnicast() || target.Addr().Is4In6() || target.Addr().Zone() != "" ||
+		target.Port() == 0 || target.Port() == 53 || target.Port() == 853 ||
+		c.remote.Port != int(target.Port()) || c.remote.AddrPort() != target {
+		return nil, nil
+	}
+	p, s := c.packet, c.packet.socket
+	if !p.connected || s == nil || s.remote != target || s.network != "udp" || s.parent != nil || s.scopedPolicy != nil ||
+		s.applicationCurrent != nil || s.ctx == nil || s.ctx.Err() != nil || s.broker == nil {
+		return nil, nil
+	}
+	policy, ok := s.broker.policy.(*DesktopLinuxSocketPolicy)
+	if !ok || policy == nil || s.broker.source != policy || s.binding.Owner != policy.owner ||
+		s.broker.owner != policy.owner || s.broker.capture != policy.capture {
+		return nil, nil
+	}
+	o := &policy.options
+	if !o.BufferTunnelUDP || !o.UnwrappedTunnelUDP || o.HostProtectionOff || o.PressurePeer != target ||
+		o.NaiveH3UDP || o.PhysicalBatchPeer != target {
+		return nil, nil
+	}
+	udp, ok := s.packet.(*net.UDPConn)
+	if !ok || udp == nil || udp.RemoteAddr() != nil {
+		return nil, nil
+	}
+	local, ok := udp.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil || local.AddrPort() != s.local || s.local.Addr() != s.binding.LocalAddress ||
+		s.local.Port() == 0 || s.local.Addr().Is4() != target.Addr().Is4() || !s.allowed(target) {
+		return nil, nil
+	}
+	s.mu.Lock()
+	eligible := !s.closing && len(s.peers) == 1 && s.peers[target] != nil
+	s.mu.Unlock()
+	if !eligible {
+		return nil, nil
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return nil, nil
+	}
+	return raw, udp
 }
 
 func (r *desktopFixedReader) erase() {
@@ -374,4 +385,134 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 	}
 	r.erase()
 	return 0, none, errors.New("desktop physical socket rejected ungranted UDP peers")
+}
+
+// RouterVPNFixedWriter retains the protected socket and cancellation
+// context. The caller already owns each complete encrypted datagram.
+// There is no timer or coalescing of distinct wire packets.
+func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, int) error {
+	raw, udp := c.fixedSocket(ctx, exact, target)
+	if udp == nil {
+		return nil
+	}
+	return func(packets [][]byte, offset int) error {
+		p := c.packet
+		if ctx.Err() != nil || p.socket.packet != udp || p.socket.remote != target || !p.connected {
+			return net.ErrClosed
+		}
+		return p.sendFixed(ctx, raw, target, packets, offset, desktopSendMMsg)
+	}
+}
+
+type desktopSendCall func(uintptr, []desktopFixedMessage) (int, syscall.Errno)
+
+func desktopSendMMsg(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+	n, _, errno := unix.Syscall6(unix.SYS_SENDMMSG, fd, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL, 0, 0)
+	return int(n), errno
+}
+
+// A successful prefix belongs to the kernel even if a later write fails.
+// Resume only from the first unsent record, checking the live grant again
+// after a write wait, a partial send or cancellation.
+func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn, peer netip.AddrPort, packets [][]byte, offset int, send desktopSendCall) error {
+	if len(packets) < 2 || len(packets) > desktopFixedWidth || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
+		return errors.New("invalid protected UDP vector")
+	}
+	var frames [desktopFixedWidth]desktopFixedMessage
+	var iov [desktopFixedWidth]unix.Iovec
+	var name [unix.SizeofSockaddrInet6]byte
+	size := uint32(unix.SizeofSockaddrInet6)
+	if peer.Addr().Is4() {
+		binary.NativeEndian.PutUint16(name[:2], unix.AF_INET)
+		size = unix.SizeofSockaddrInet4
+		addr := peer.Addr().As4()
+		copy(name[4:8], addr[:])
+	} else {
+		binary.NativeEndian.PutUint16(name[:2], unix.AF_INET6)
+		addr := peer.Addr().As16()
+		copy(name[8:24], addr[:])
+	}
+	binary.BigEndian.PutUint16(name[2:4], peer.Port())
+	for i, b := range packets {
+		if len(b) <= offset || len(b)-offset > 65507 {
+			return errors.New("invalid protected UDP record")
+		}
+		iov[i] = unix.Iovec{Base: &b[offset], Len: uint64(len(b) - offset)}
+		frames[i].header = unix.Msghdr{Name: &name[0], Namelen: size, Iov: &iov[i], Iovlen: 1}
+	}
+	s := p.socket
+	if !p.connected || s.remote != peer || ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	if err := s.beginIO(); err != nil {
+		return err
+	}
+	defer s.io.Done()
+	if _, err := s.permit(s.ctx, peer); err != nil {
+		return err
+	}
+	current := func() bool { return ctx.Err() == nil && s.allowed(peer) }
+	pos := 0
+	for pos < len(packets) {
+		if !current() {
+			return net.ErrClosed
+		}
+		if p.waitWritable != nil {
+			if err := p.waitWritable(); err != nil {
+				return err
+			}
+		}
+		var sent int
+		var errno syscall.Errno
+		var denied bool
+		err := raw.Write(func(fd uintptr) bool {
+			for {
+				if !current() {
+					denied = true
+					return true
+				}
+				sent, errno = send(fd, frames[pos:len(packets)])
+				if errno != unix.EINTR {
+					return errno != unix.EAGAIN
+				}
+			}
+		})
+		runtime.KeepAlive(packets)
+		if err != nil {
+			return err
+		}
+		if denied || !current() {
+			return net.ErrClosed
+		}
+		if errno != 0 {
+			if pos == 0 && sent <= 0 && (errno == unix.ENOSYS || errno == unix.EOPNOTSUPP || errno == unix.EPERM) {
+				// Unsupported kernel and no bytes submitted. Use the existing guard
+				// for each record without changing the peer or creating a new socket.
+				for _, b := range packets {
+					if !current() {
+						return net.ErrClosed
+					}
+					n, e := p.WriteTo(b[offset:], net.UDPAddrFromAddrPort(peer))
+					if e != nil {
+						return e
+					}
+					if n != len(b)-offset {
+						return io.ErrShortWrite
+					}
+				}
+				return nil
+			}
+			return os.NewSyscallError("sendmmsg", errno)
+		}
+		if sent < 1 || sent > len(packets)-pos {
+			return io.ErrShortWrite
+		}
+		for i := pos; i < pos+sent; i++ {
+			if frames[i].size != uint32(len(packets[i])-offset) {
+				return io.ErrShortWrite
+			}
+		}
+		pos += sent
+	}
+	return nil
 }

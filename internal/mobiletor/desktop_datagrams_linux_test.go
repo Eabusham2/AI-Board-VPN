@@ -385,3 +385,122 @@ func TestProxyDatagramsAdmission(t *testing.T) {
 		t.Fatal("eligible dedicated UDP reader missing")
 	}
 }
+
+type fixedWriteModel struct{ syscall.RawConn }
+
+func (*fixedWriteModel) Write(call func(uintptr) bool) error {
+	for i := 0; i < 6; i++ {
+		if call(0) {
+			return nil
+		}
+	}
+	return errors.New("readiness did not resume")
+}
+func TestFixedSendPartialAndRevocation(t *testing.T) {
+	for _, how := range []string{"complete", "revoked", "error", "deadline", "invalid"} {
+		c, _, _, _ := fixedTransfer(t)
+		p, s := c.packet, c.packet.socket
+		in := [][]byte{{202, 1}, {202, 2}, {202, 3}, {202, 4}}
+		if how == "invalid" {
+			in[3] = in[3][:1]
+		}
+		waits, submissions := 0, 0
+		p.waitWritable = func() error {
+			waits++
+			if waits == 2 && how == "deadline" {
+				return os.ErrDeadlineExceeded
+			}
+			return nil
+		}
+		var emitted []byte
+		send := func(_ uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+			submissions++
+			switch submissions {
+			case 1:
+				return -1, unix.EINTR
+			case 2:
+				return -1, unix.EAGAIN
+			}
+			if len(m) != 4-len(emitted) {
+				t.Fatal("resubmitted prefix", len(m), len(emitted))
+			}
+			if len(emitted) > 0 && how == "error" {
+				return -1, unix.EIO
+			}
+			for i := range m[:2] {
+				h := m[i].header
+				if h.Iov.Len != 1 || h.Namelen != unix.SizeofSockaddrInet4 || h.Iovlen != 1 {
+					t.Fatal("invalid frame")
+				}
+				emitted = append(emitted, *h.Iov.Base)
+				m[i].size = 1
+			}
+			if how == "revoked" {
+				s.broker.current = func() bool { return false }
+			}
+			return 2, 0
+		}
+		err := p.sendFixed(t.Context(), &fixedWriteModel{}, s.remote, in, 1, send)
+		switch how {
+		case "complete":
+			if err != nil || !bytes.Equal(emitted, []byte{1, 2, 3, 4}) || waits != 2 {
+				t.Fatal("ordered send", emitted, err)
+			}
+		case "invalid":
+			if err == nil || waits != 0 || submissions != 0 {
+				t.Fatal("partial admission", err)
+			}
+		default:
+			expected := map[string]error{"revoked": net.ErrClosed, "error": unix.EIO, "deadline": os.ErrDeadlineExceeded}
+			if !errors.Is(err, expected[how]) || !bytes.Equal(emitted, []byte{1, 2}) {
+				t.Fatal(how, emitted, err)
+			}
+		}
+		s.cancel()
+	}
+}
+
+func TestFixedSendRealLinux(t *testing.T) {
+	for _, ip := range []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback} {
+		network := "udp4"
+		if ip.To4() == nil {
+			network = "udp6"
+		}
+		tx, err := net.ListenUDP(network, &net.UDPAddr{IP: ip})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rx, err := net.ListenUDP(network, &net.UDPAddr{IP: ip})
+		if err != nil {
+			tx.Close()
+			t.Fatal(err)
+		}
+		remote := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+		c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), tx, tx.LocalAddr().(*net.UDPAddr).AddrPort(), remote)
+		raw, err := tx.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := c.packet
+		data := [][]byte{{7, 8, 0}, {7, 8, 1, 2, 3}, {7, 8, 3, 9}, {7, 8, 5, 4, 3, 2, 1}}
+		if err := rx.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for _, send := range []desktopSendCall{desktopSendMMsg, func(uintptr, []desktopFixedMessage) (int, syscall.Errno) { return -1, unix.ENOSYS }} {
+			if err := p.sendFixed(t.Context(), raw, remote, data, 2, send); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range data {
+				var buf [8]byte
+				n, addr, err := rx.ReadFromUDPAddrPort(buf[:])
+				if err != nil || addr != p.socket.local || !bytes.Equal(buf[:n], want[2:]) {
+					t.Fatal("wire mismatch", n, addr, err)
+				}
+			}
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rx.Close()
+	}
+}
