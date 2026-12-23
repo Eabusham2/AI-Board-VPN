@@ -1,0 +1,168 @@
+//go:build linux && !android
+
+package tun
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"golang.org/x/sys/unix"
+)
+
+func TestIntactReverseMapping(t *testing.T) {
+	s := &System{inet4Address: netip.MustParseAddr("172.29.94.1"), inet4NextAddress: netip.MustParseAddr("172.29.94.2"), tcpPort: 30401, tcpNat4: NewNat(t.Context(), time.Minute), mtu: 1280}
+	app := netip.MustParseAddrPort("172.29.94.1:41109")
+	service := netip.MustParseAddrPort("198.51.100.77:443")
+	port := s.tcpNat4.Lookup(app, service)
+	if port == 0 {
+		t.Fatal("no allocation")
+	}
+	makeFrame := func(mss, tcpLen, count, tail int, flags byte) ([]byte, GSOOptions) {
+		n := 20 + tcpLen + mss*(count-1) + tail
+		if n > 65535 {
+			t.Fatal(n)
+		}
+		p := make([]byte, virtioNetHdrLen+n)
+		v := virtioNetHdr{flags: unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: unix.VIRTIO_NET_HDR_GSO_TCPV4, hdrLen: uint16(20 + tcpLen), gsoSize: uint16(mss), csumStart: 20, csumOffset: 16}
+		if err := v.encode(p); err != nil {
+			t.Fatal(err)
+		}
+		pkt := p[virtioNetHdrLen:]
+		pkt[0] = 0x45
+		pkt[1] = 0x2a
+		pkt[6] = 0x40
+		pkt[8] = 64
+		pkt[9] = unix.IPPROTO_TCP
+		ip := header.IPv4(pkt)
+		ip.SetTotalLength(uint16(n))
+		copy(pkt[12:], s.inet4Address.AsSlice())
+		copy(pkt[16:], s.inet4NextAddress.AsSlice())
+		ip.SetChecksum(^ip.CalculateChecksum())
+		tcp := header.TCP(pkt[20:])
+		tcp.SetSourcePort(s.tcpPort)
+		tcp.SetDestinationPort(port)
+		binary.BigEndian.PutUint32(tcp[4:], 0xffffffd0)
+		binary.BigEndian.PutUint32(tcp[8:], 0x1afe01ce)
+		tcp[12] = byte(tcpLen/4) << 4
+		tcp[13] = flags
+		tcp[14] = 0xfe
+		if tcpLen == 32 {
+			copy(tcp[20:], []byte{1, 1, 8, 10, 1, 2, 3, 4, 1, 2, 3, 4})
+		}
+		for i := tcpLen; i < len(tcp); i++ {
+			tcp[i] = byte(13 * i)
+		}
+		tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))))
+		_, opt, e := parseVirtioRead(p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return p, opt
+	}
+	split := func(full []byte, translate bool) [][]byte {
+		n := 128
+		sizes := make([]int, n)
+		dest := make([][]byte, n)
+		for i := range dest {
+			dest[i] = make([]byte, s.mtu)
+		}
+		count, e := handleVirtioRead(bytes.Clone(full), dest, sizes, 0)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for i := range count {
+			p := dest[i][:sizes[i]]
+			if translate {
+				ok, e := s.processIPv4TCP(header.IPv4(p), header.TCP(p[20:]))
+				if e != nil || !ok {
+					t.Fatal("no matching NAT", e)
+				}
+			}
+			if !header.IPv4(p).IsChecksumValid() {
+				t.Fatal("bad IPv4 checksum", i)
+			}
+			dest[i] = p
+		}
+		return dest[:count]
+	}
+	for _, mss := range []int{524, 1108, 1228} {
+		for _, tcpLen := range []int{20, 32} {
+			for _, count := range []int{2, 16, 48} {
+				for _, tail := range []int{1, mss - 1, mss} {
+					for _, flag := range []byte{0x18, 0x10} {
+						raw, opt := makeFrame(mss, tcpLen, count, tail, flag)
+						src := bytes.Clone(raw)
+						expected := split(src, true)
+						calls := 0
+						ok, e := routervpnTryTCPReturn(s, raw, opt, func(b []byte) (int, error) {
+							calls++
+							packets := split(b, false)
+							if len(packets) != count {
+								t.Fatal("wrong output count", len(packets), count)
+							}
+							for i, v := range packets {
+								if !bytes.Equal(v, expected[i]) {
+									t.Fatalf("unequal mapping at %d of %d", i, count)
+								}
+							}
+							return len(b), nil
+						})
+						if e != nil || !ok || calls != 1 {
+							t.Fatal(ok, e, calls)
+						}
+						for _, cause := range []error{unix.EINVAL, unix.EAGAIN, unix.EIO} {
+							input := bytes.Clone(src)
+							ok, e = routervpnTryTCPReturn(s, input, opt, func([]byte) (int, error) { return 0, cause })
+							if ok || e != nil || !bytes.Equal(input, src) {
+								t.Fatal("destructive fallback", cause)
+							}
+						}
+						ok, e = routervpnTryTCPReturn(s, bytes.Clone(src), opt, func([]byte) (int, error) { return 1, nil })
+						if !ok || !errors.Is(e, io.ErrShortWrite) {
+							t.Fatal("accepted prefix eligible for retry")
+						}
+					}
+				}
+			}
+		}
+	}
+	p, o := makeFrame(1228, 32, 2, 927, 0x18)
+	for _, off := range []int{0, 9, 12, 16, 21, 22, 32, 33} {
+		buf := bytes.Clone(p)
+		buf[virtioNetHdrLen+off] ^= 4
+		backup := bytes.Clone(buf)
+		ok, e := routervpnTryTCPReturn(s, buf, o, func([]byte) (int, error) { t.Fatal("bad tuple accepted", off); return 0, nil })
+		if ok || e != nil || !bytes.Equal(buf, backup) {
+			t.Fatal("changed ineligible frame", off)
+		}
+	}
+	for i := 0; i < 7; i++ {
+		q := o
+		switch i {
+		case 0:
+			q.NeedsCsum = false
+		case 1:
+			q.GSOSize = 0
+		case 2:
+			q.HdrLen = 99
+		case 3:
+			q.CsumStart = 22
+		case 4:
+			q.CsumOffset = 14
+		case 5:
+			q.GSOType = GSOTCPv6
+		case 6:
+			q.GSOSize = 1500
+		}
+		ok, e := routervpnTryTCPReturn(s, p, q, func([]byte) (int, error) { t.Fatal("bad offload accepted"); return 0, nil })
+		if ok || e != nil {
+			t.Fatal("invalid header did not fall through")
+		}
+	}
+}

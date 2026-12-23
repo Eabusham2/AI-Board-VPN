@@ -127,7 +127,7 @@ func (e *Endpoint) Start(stage adapter.StartStage) error {
 	}
 	// Upstream owns protocol and cryptography. Never log the IPC string, keys,
 	// packet contents or the peer-supplied errors containing that configuration.
-	device := awg.NewDevice(e.stack, e.bind, &awg.Logger{Verbosef: func(string, ...any) {}, Errorf: func(string, ...any) {}})
+	device := awg.NewDevice(e.stack.deviceInput(), e.bind, &awg.Logger{Verbosef: func(string, ...any) {}, Errorf: func(string, ...any) {}})
 	if err := device.IpcSet(e.runtime.UAPI); err != nil {
 		device.Close()
 		e.closed = true

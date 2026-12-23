@@ -4,7 +4,10 @@ package tun
 
 import (
 	"context"
+	"io"
 	"net"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -109,8 +112,11 @@ type routervpnNaiveTCPKey struct{}
 // RouterVPNWithNaiveTCP is bound to the validated node graph lifetime.
 // MTU replacement gets a new startup context but keeps that lifetime.
 func RouterVPNWithNaiveTCP(ctx context.Context, mode, start string) context.Context {
-	if mode == "naive-h2" && (start == "" || start == "off") &&
-		ctx.Value(routervpnLocalWindowKey{}) == true {
+	if ctx.Value(routervpnLocalWindowKey{}) != true || (start != "" && start != "off" && start != "direct-aes-256-gcm") {
+		return ctx
+	}
+	switch mode {
+	case "naive-h2", "hysteria2", "naive-h3", "shadowsocks", "ss-v2ray", "split", "max", "reality-vision", "reality-pq-vision", "reality-xhttp", "custom":
 		return context.WithValue(ctx, routervpnNaiveTCPKey{}, true)
 	}
 	return ctx
@@ -127,4 +133,104 @@ func (t *NativeTun) routervpnNaiveTCPActive(s *System) bool {
 // account for its second virtio prefix check. No extra packet slots.
 func (t *NativeTun) routervpnPairReturns(s *System) bool {
 	return t.routervpnNaiveTCPActive(s) && s.frontHeadroom == virtioNetHdrLen
+}
+
+// The current device writes every mapped frame synchronously in
+// NativeTun.BatchWrite. No other return owner is eligible to borrow
+// the packet storage of an attached tunnel.
+func (r *forwardReturn) RouterVPNImmediateReturn(self Return) bool {
+	if r == nil || self != r || r.closed.Load() || r.dispatcher == nil ||
+		&r.dispatcher.returnPath != r {
+		return false
+	}
+	w, ok := r.dispatcher.writeback.(*systemWritebackLinux)
+	if !ok || w == nil || w.frontHeadroom != virtioNetHdrLen || PacketOffset != 0 {
+		return false
+	}
+	t, ok := w.linuxTUN.(*NativeTun)
+	if !ok || t == nil || !t.vnetHdr || t.routervpnNaiveVNET || t.routervpnOwnedIndex < 1 {
+		return false
+	}
+	o := &t.options
+	life := o.RouterVPNNetworkLifetime
+	return life != nil && life.Err() == nil && life.Value(routerVPNRouteECNKey{}) == true &&
+		o.FileDescriptor == 0 && o.NetNs == "" && !o.EXP_ExternalConfiguration &&
+		o.AutoRoute && o.Name == "router-vpn" && o.GSO && o.MTU >= 1280 && o.MTU <= 1500
+}
+
+// Keep a verified local proxy reply in its original TCP segmentation
+// format across NAT. The normal TUN reader still handles all other packets.
+func (t *NativeTun) routervpnReplyReader(s *System) func([][]byte, int, []int) (int, error) {
+	if t.options.RouterVPNNetworkLifetime == nil || t.options.RouterVPNNetworkLifetime.Err() != nil ||
+		t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration || t.options.NetNs != "" ||
+		!t.options.AutoRoute || t.options.Name != "router-vpn" || t.routervpnOwnedIndex < 1 ||
+		!t.routervpnPairReturns(s) || !t.gro.canTCPGRO() || t.routervpnPressure != nil ||
+		s.tcpNat4 == nil || s.tcpPort == 0 || !s.inet4Address.Is4() || !s.inet4NextAddress.Is4() {
+		return nil
+	}
+	accept := func(frame []byte, opt GSOOptions) (bool, error) {
+		return routervpnTryTCPReturn(s, frame, opt, t.routervpnWriteReturn)
+	}
+	return func(bufs [][]byte, offset int, sizes []int) (int, error) {
+		return t.routervpnReadBatch(bufs, offset, sizes, accept)
+	}
+}
+
+func (t *NativeTun) routervpnWriteReturn(frame []byte) (int, error) {
+	t.writeAccess.Lock()
+	defer t.writeAccess.Unlock()
+	return t.tunFile.Write(frame)
+}
+
+func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]byte) (int, error)) (bool, error) {
+	const ipLen = 20
+	const guardLen = virtioNetHdrLen + ipLen + 60
+	if len(frame) < virtioNetHdrLen+40 || len(frame) > virtioNetHdrLen+65535 ||
+		o.GSOType != GSOTCPv4 || !o.NeedsCsum || o.CsumStart != ipLen || o.CsumOffset != 16 ||
+		o.GSOSize == 0 || o.HdrLen < 40 || o.HdrLen > ipLen+60 ||
+		int(o.HdrLen)+int(o.GSOSize) > s.mtu || len(frame) <= virtioNetHdrLen+int(o.HdrLen)+int(o.GSOSize) {
+		return false, nil
+	}
+	pkt := frame[virtioNetHdrLen:]
+	ip := header.IPv4(pkt)
+	if ip[0] != 0x45 || ip.TransportProtocol() != header.TCPProtocolNumber ||
+		ip.DestinationAddr() == s.broadcastAddr || ip.More() || ip.FragmentOffset() != 0 || int(ip.TotalLength()) != len(pkt) ||
+		ip.SourceAddr() != s.inet4Address || ip.DestinationAddr() != s.inet4NextAddress {
+		return false, nil
+	}
+	tcp := header.TCP(pkt[ipLen:])
+	if tcp.SourcePort() != s.tcpPort || tcp.DestinationPort() == 0 ||
+		tcp[12]&0xf != 0 || int(tcp[12]>>4)*4+ipLen != int(o.HdrLen) ||
+		(tcp[13] != 0x10 && tcp[13] != 0x18) || !ip.DestinationAddr().IsGlobalUnicast() {
+		return false, nil
+	}
+	// This is exactly the reverse branch of processIPv4TCP. Validate the
+	// original tuple there as usual. Do not save or manufacture mappings.
+	var original [guardLen]byte
+	prefix := virtioNetHdrLen + int(o.HdrLen)
+	copy(original[:], frame[:prefix])
+	back, err := s.processIPv4TCP(ip, tcp)
+	if err != nil || !back {
+		copy(frame[:prefix], original[:])
+		return false, nil
+	}
+	ip.SetChecksum(0)
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))))
+	v := virtioNetHdr{flags: unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: unix.VIRTIO_NET_HDR_GSO_TCPV4, hdrLen: o.HdrLen, gsoSize: o.GSOSize, csumStart: o.CsumStart, csumOffset: o.CsumOffset}
+	if e := v.encode(frame[:virtioNetHdrLen]); e != nil {
+		copy(frame[:prefix], original[:])
+		return false, nil
+	}
+	n, err := write(frame)
+	if n == 0 {
+		// A rejected large write has consumed nothing. Restore the original
+		// checksum and addresses before using the ordinary segment path.
+		copy(frame[:prefix], original[:])
+		return false, nil
+	}
+	if err == nil && n != len(frame) {
+		err = io.ErrShortWrite
+	}
+	return true, err
 }

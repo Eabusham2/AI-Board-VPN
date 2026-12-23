@@ -1,0 +1,69 @@
+package tun
+
+import (
+	"context"
+	"testing"
+)
+
+func TestDesktopAWGReturn(t *testing.T) {
+	life, cancel := context.WithCancel(RouterVPNWithRouteECN(context.Background()))
+	defer cancel()
+	n := &NativeTun{vnetHdr: true, routervpnOwnedIndex: 3}
+	n.options.FileDescriptor = 0
+	n.options.Name = "router-vpn"
+	n.options.MTU = 1280
+	n.options.GSO = true
+	n.options.AutoRoute = true
+	n.options.RouterVPNNetworkLifetime = life
+	w := &systemWritebackLinux{linuxTUN: n, frontHeadroom: virtioNetHdrLen}
+	d := &ForwardDispatcher{writeback: w}
+	r := &d.returnPath
+	r.dispatcher = d
+	if !r.RouterVPNImmediateReturn(r) {
+		t.Fatal("missing ownership")
+	}
+	deny := func(label string) {
+		t.Helper()
+		if r.RouterVPNImmediateReturn(r) {
+			t.Fatal("wrong owner", label)
+		}
+	}
+	if r.RouterVPNImmediateReturn(&struct{ *forwardReturn }{r}) {
+		t.Fatal("delegation")
+	}
+	orig := n.options
+	n.options.Name = "other"
+	deny("other TUN")
+	n.options = orig
+	n.options.MTU = 9000
+	deny("jumbo")
+	n.options = orig
+	n.options.FileDescriptor = 4
+	deny("foreign descriptor")
+	n.options = orig
+	n.options.RouterVPNNetworkLifetime = context.Background()
+	deny("no matching graph")
+	n.options = orig
+	n.options.NetNs = "other"
+	deny("other namespace")
+	n.options = orig
+	for _, b := range []*bool{&n.vnetHdr, &n.routervpnNaiveVNET, &n.options.GSO, &n.options.AutoRoute, &n.options.EXP_ExternalConfiguration} {
+		*b = !*b
+		deny("ineligible stack")
+		*b = !*b
+	}
+	w.frontHeadroom++
+	deny("header")
+	w.frontHeadroom--
+	w.linuxTUN = &struct{ *NativeTun }{n}
+	deny("wrapped device")
+	w.linuxTUN = n
+	d.writeback = &struct{ *systemWritebackLinux }{w}
+	deny("wrapped writer")
+	d.writeback = w
+	r.closed.Store(true)
+	deny("closed")
+	r.closed.Store(false)
+	cancel()
+	deny("cancelled")
+}

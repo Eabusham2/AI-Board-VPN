@@ -1,0 +1,215 @@
+package routervpnamnezia
+
+import (
+	"bytes"
+	"errors"
+	wg "github.com/sagernet/sing-box/transport/wireguard"
+	"github.com/sagernet/sing-tun"
+	"net"
+	"runtime"
+	"sync"
+	"testing"
+)
+
+type fakeIncoming struct {
+	wg.Device
+	kept [][]byte
+}
+
+func (d *fakeIncoming) Write(b [][]byte, offset int) (int, error) {
+	for _, p := range b {
+		d.kept = append(d.kept, p[offset:])
+	}
+	return len(b), nil
+}
+func (d *fakeIncoming) BatchSize() int { return 1 }
+func (d *fakeIncoming) Close() error   { return nil }
+
+type inlineReturn struct {
+	head     int
+	grant    bool
+	onReturn func([][]byte) [][]byte
+}
+
+func (r *inlineReturn) ReturnHeadroom() int                           { return r.head }
+func (r *inlineReturn) RouterVPNImmediateReturn(self tun.Return) bool { return r == self && r.grant }
+func (r *inlineReturn) ReturnPackets(v [][]byte) [][]byte             { return r.onReturn(v) }
+
+func loanSet(t *testing.T, width int) (*nativeTun, *fakeIncoming, *inlineReturn) {
+	t.Helper()
+	d := new(fakeIncoming)
+	n := &nativeTun{Device: d, done: make(chan struct{}), output: make(chan []byte, 128)}
+	a := &inlineReturn{head: width, grant: true}
+	if e := n.attach(a); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	return n, d, a
+}
+
+func loanGroup(n int) ([][]byte, [][]byte) {
+	packets := make([][]byte, n)
+	memory := make([][]byte, n)
+	for i := range n {
+		memory[i] = bytes.Repeat([]byte{0x9e}, 8200)
+		p := memory[i][16 : 16+1280]
+		p[0] = 0x45
+		p[9] = 6
+		p[66] = byte(i)
+		packets[i] = memory[i][:16+1280]
+	}
+	return packets, memory
+}
+
+func TestRouterVPNLoanData(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 4} {
+		a, d, s := loanSet(t, 10)
+		if _, linuxOnly := a.deviceInput().(*awgReceiveOwner); linuxOnly != (runtime.GOOS == "linux") {
+			t.Fatal("wrong owner")
+		}
+		group, mem := loanGroup(n)
+		write := &awgReceiveOwner{a}
+		e := tcpReturnTailroom(group, 16, 10)
+		if n > 1 && runtime.GOOS == "linux" && e[0] != (n-1)*1280+10 {
+			t.Fatal("missing writable tail")
+		}
+		expect := append([]byte(nil), group[n-1][16:]...)
+		s.onReturn = func(v [][]byte) [][]byte {
+			if len(v) != n || cap(v) != n {
+				t.Fatal("wrong width")
+			}
+			for i, p := range v {
+				if len(p) != 1290 || &p[0] != &group[i][6] || cap(p) != len(p)+e[i] ||
+					!bytes.Equal(p[:10], make([]byte, 10)) || p[10] != 0x45 || p[76] != byte(i) {
+					t.Fatal("invalid loan", i)
+				}
+				mark := p[len(p):cap(p)]
+				for k := range mark {
+					mark[k] = 0x3c
+				}
+			}
+			// Mimic the real forwarder's in-place compaction.
+			v[0] = v[n-1]
+			return v[:1]
+		}
+		if count, err := write.Write(group, 16); err != nil || count != len(group) {
+			t.Fatal(count, err)
+		}
+		for i, b := range mem {
+			end := len(group[i]) + e[i]
+			if !bytes.Equal(b[6:end], make([]byte, end-6)) ||
+				!bytes.Equal(b[:6], bytes.Repeat([]byte{0x9e}, 6)) ||
+				!bytes.Equal(b[end:], bytes.Repeat([]byte{0x9e}, len(b)-end)) {
+				t.Fatal("write or erasure outside the authorized room", i)
+			}
+			clear(b)
+		}
+		if len(d.kept) != 1 || !bytes.Equal(d.kept[0], expect) {
+			t.Fatal("stack received mutable storage")
+		}
+	}
+}
+func TestRouterVPNLoanDenials(t *testing.T) {
+	for _, key := range []string{"generic", "no grant", "other start", "other head", "width", "capacity", "embedded owner", "jumbo"} {
+		head, offset, n := 10, 16, 2
+		if key == "other head" {
+			head = 12
+		}
+		if key == "other start" {
+			offset = 18
+		}
+		if key == "width" {
+			n = 5
+		}
+		a, _, s := loanSet(t, head)
+		x, _ := loanGroup(n)
+		if key == "capacity" {
+			if runtime.GOOS != "linux" {
+				continue
+			}
+			x[0] = x[0][:len(x[0]):len(x[0])]
+		}
+		if key == "jumbo" {
+			x[0] = x[0][:2048]
+		}
+		if key == "no grant" {
+			s.grant = false
+		}
+		if key == "embedded owner" {
+			wrapper := &struct{ *inlineReturn }{s}
+			if a.detach(s) != nil || a.attach(wrapper) != nil {
+				t.Fatal("attach")
+			}
+		}
+		calls := 0
+		s.onReturn = func(v [][]byte) [][]byte {
+			calls++
+			for i, b := range v {
+				if &b[head] == &x[i][offset] || !bytes.Equal(b[head:], x[i][offset:]) {
+					t.Fatal("unauthorized loan", key)
+				}
+				clear(b)
+			}
+			return v[:0]
+		}
+		write := (&awgReceiveOwner{a}).Write
+		if key == "generic" {
+			write = a.Write
+		}
+		m, e := write(x, offset)
+		if m != n || e != nil || calls != 1 || x[0][16] != 0x45 {
+			t.Fatal(key, m, e, calls)
+		}
+	}
+}
+func TestRouterVPNLoanLifetime(t *testing.T) {
+	a, _, s := loanSet(t, 10)
+	write := (&awgReceiveOwner{a}).Write
+	var start, end sync.WaitGroup
+	start.Add(1)
+	end.Add(1)
+	s.onReturn = func(v [][]byte) [][]byte {
+		start.Done()
+		end.Wait()
+		if len(v) != 2 || v[0][10] != 0x45 {
+			t.Error("released before call ended")
+		}
+		return nil
+	}
+	group, _ := loanGroup(2)
+	done := make(chan error, 1)
+	go func() { _, err := write(group, 16); done <- err }()
+	start.Wait()
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	end.Done()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, e := write(group, 16); !errors.Is(e, net.ErrClosed) {
+		t.Fatal(e)
+	}
+}
+func TestRouterVPNLoanAllocations(t *testing.T) {
+	a, _, s := loanSet(t, 10)
+	s.onReturn = func(v [][]byte) [][]byte { return nil }
+	group, _ := loanGroup(4)
+	use := func(f func([][]byte, int) (int, error)) func() {
+		return func() {
+			for _, b := range group {
+				b[16] = 0x45
+				b[25] = 6
+			}
+			if n, err := f(group, 16); err != nil || n != len(group) {
+				panic("bad write")
+			}
+		}
+	}
+	before := testing.AllocsPerRun(300, use(a.Write))
+	after := testing.AllocsPerRun(300, use((&awgReceiveOwner{a}).Write))
+	t.Logf("AWG allocations for four ready packets %.0f to %.0f", before, after)
+	if after >= before || after > 1 {
+		t.Fatal("unexpected heap traffic")
+	}
+}

@@ -158,7 +158,7 @@ func routervpnNewLinuxNative(options Options) (Tun, error) {
 	}
 	err = t.configure(link)
 	if err == nil && t.routervpnNaiveVNET && (!t.vnetHdr || t.readRawConn == nil) {
-		return t, errors.New("native Naive TCP offload did not initialize")
+		return t, errors.New("native proxy TCP offload did not initialize")
 	}
 	return t, err
 }

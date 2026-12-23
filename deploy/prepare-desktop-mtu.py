@@ -48,6 +48,8 @@ def system_reader_patch(raw):
     if raw.count(original) != 1:
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
     edits = (
+        (b'func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {', b'func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {\n readBatch := linuxTUN.BatchRead\n if owner,ok:=linuxTUN.(interface{routervpnReplyReader(*System) func([][]byte,int,[]int)(int,error)});ok{\n  if read:=owner.routervpnReplyReader(s);read!=nil{readBatch=read}\n }'),
+        (b'n, err := linuxTUN.BatchRead(packetBuffers, s.frontHeadroom, packetSizes)', b'n, err := readBatch(packetBuffers, s.frontHeadroom, packetSizes)'),
         (b'\tfor i := range packetBuffers {\n\t\tpacketBuffers[i] = make([]byte, s.mtu+s.frontHeadroom)', b"""	slotLen := s.mtu + s.frontHeadroom
 	slotCap := slotLen
 	if link, ok := linuxTUN.(interface{ routervpnPairReturns(*System) bool }); ok && link.routervpnPairReturns(s) {
@@ -140,6 +142,9 @@ def linux_retirement_patch(raw):
             end = len(raw)
         raw = raw[:start]+body+raw[end:]
 
+    replace(b'func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {', b'func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {\n return t.routervpnReadBatch(buffers,offset,readN,nil)\n}\nfunc(t *NativeTun)routervpnReadBatch(buffers [][]byte,offset int,readN []int,fast func([]byte,GSOOptions)(bool,error))(int,error){')
+    replace(b'count, err := handleVirtioRead(t.pendingBuffer[:pendingLength], buffers, readN, offset)', b'if fast!=nil {\n   frame:=t.pendingBuffer[:pendingLength]\n   if _,opt,err:=parseVirtioRead(frame);err==nil {\n    if handled,e:=fast(frame,opt);handled||e!=nil{return 0,e}\n   }\n  }\n  count, err := handleVirtioRead(t.pendingBuffer[:pendingLength], buffers, readN, offset)')
+    replace(b'if used > 0 && gsoSegmentCount(payload, options) > len(buffers)-used {', b'if fast!=nil && options.GSOType==GSOTCPv4 {\n   // An earlier reply batch must be flushed before any later frame.\n   if used>0 {\n    t.writeBuffer,t.pendingBuffer=t.pendingBuffer,t.writeBuffer\n    t.pendingLength=readLength\n    break\n   }\n   if ok,e:=fast(t.writeBuffer[:readLength],options);ok||e!=nil{return 0,e}\n  }\n  if used > 0 && gsoSegmentCount(payload, options) > len(buffers)-used {')
     replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool\n\troutervpnNaiveVNET bool')
     # Preserve UDP and DNS datagram boundaries for the Naive TCP path.
     replace(b'\t} else {\n\t\terr = setUDPOffload(t.tunFd)',

@@ -410,3 +410,76 @@ func (t *nativeTun) Close() error {
 	})
 	return nil
 }
+
+// Only the pinned AWG device owns a distinct, writable message buffer
+// for each decrypted frame until its Write call returns. Other callers
+// of nativeTun.Write retain the original independent-copy semantics.
+type awgReceiveOwner struct{ *nativeTun }
+
+func (t *nativeTun) deviceInput() awgtun.Device {
+	if runtime.GOOS == "linux" {
+		return &awgReceiveOwner{t}
+	}
+	return t
+}
+
+type awgImmediateReturn interface {
+	RouterVPNImmediateReturn(tun.Return) bool
+}
+
+func (p *awgReceiveOwner) Write(buffers [][]byte, offset int) (int, error) {
+	t := p.nativeTun
+	path := t.returnPath.Load()
+	if path == nil || path.headroom != 10 || offset != 16 || len(buffers) == 0 || len(buffers) > peerReceiveLimit {
+		return t.Write(buffers, offset)
+	}
+	owner, ok := path.path.(awgImmediateReturn)
+	if !ok || !owner.RouterVPNImmediateReturn(path.path) {
+		return t.Write(buffers, offset)
+	}
+	// The engine leaves its header before each frame. Limit writable
+	// capacity to exactly the same prefix and TCP space as the copy path.
+	extra := tcpReturnTailroom(buffers, offset, path.headroom)
+	start := offset - path.headroom
+	for i, b := range buffers {
+		if len(b) < offset+20 || len(b) > offset+1500 || cap(b)-len(b) < extra[i] {
+			return t.Write(buffers, offset)
+		}
+	}
+	select {
+	case <-t.done:
+		return 0, net.ErrClosed
+	default:
+	}
+	if t.returnPath.Load() != path {
+		return t.Write(buffers, offset)
+	}
+	var v [peerReceiveLimit][]byte
+	for i, b := range buffers {
+		clear(b[start:offset])
+		v[i] = b[start : len(b) : len(b)+extra[i]]
+	}
+	remaining := path.path.ReturnPackets(v[:len(buffers):len(buffers)])
+	var err error
+	for _, frame := range remaining {
+		// Unmatched control traffic may outlive this callback in the local
+		// stack. Give it its own copy even when all other frames were consumed.
+		if len(frame) < path.headroom {
+			err = errors.New("invalid AWG return packet")
+			break
+		}
+		packet := append([]byte(nil), frame[path.headroom:]...)
+		if _, err = t.Device.Write([][]byte{packet}, 0); err != nil {
+			break
+		}
+	}
+	// ReturnPackets may compact v. Only the original input names every
+	// loan, including the extra writable tail of a coalesced TCP packet.
+	for i, b := range buffers {
+		clear(b[start : len(b)+extra[i]])
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(buffers), nil
+}
