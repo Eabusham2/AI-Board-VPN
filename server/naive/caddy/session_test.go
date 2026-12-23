@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -63,4 +66,39 @@ func TestNaiveUDPSessionEnds(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A busy private origin can request prompt acknowledgements. The request
+// may race with an orderly disconnect but cannot extend socket ownership.
+func TestNaiveLocalAcknowledgementLifetime(t *testing.T) {
+	if caddyhttp.RouterVPNReadFeedback(nil) != nil {
+		t.Fatal("nil target")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux TCP feedback")
+	}
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	wake := caddyhttp.RouterVPNReadFeedback(target)
+	if wake == nil {
+		t.Fatal("no local target")
+	}
+	wake()
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wake()
 }

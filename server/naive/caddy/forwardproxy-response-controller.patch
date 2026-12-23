@@ -142,7 +142,7 @@
  			}
  		}
  		if er != nil {
-@@ -819,3 +849,100 @@
+@@ -819,3 +849,104 @@
  	_ caddyhttp.MiddlewareHandler = (*Handler)(nil)
  	_ caddyfile.Unmarshaler       = (*Handler)(nil)
  )
@@ -156,7 +156,7 @@
 +
 +// Each active large download can overlap one source read with a response
 +// write. The reader cannot get ahead by more than one 64 KiB block. The
-+// caller remains the sole owner of HTTP/2 writes and flushes.
++// caller remains the sole owner of response writes and flushes.
 +var routerVPNReadAhead = make(chan struct{}, 16)
 +
 +func routerVPNReadAndFlush(dst io.Writer, s *routerVPNDownstream, controller *http.ResponseController, buf []byte) (written int64, err error) {
@@ -175,6 +175,7 @@
 +	go func() {
 +		defer close(joined)
 +		defer close(ready)
++		feedback := caddyhttp.RouterVPNReadFeedback(s.TCPConn)
 +		for {
 +			var b []byte
 +			select {
@@ -183,6 +184,9 @@
 +				return
 +			}
 +			n, e := s.Read(b)
++			if feedback != nil && e == nil && n > 0 && n < len(b) {
++				feedback()
++			}
 +			select {
 +			case ready <- chunk{b, n, e}:
 +			case <-quit:

@@ -201,7 +201,7 @@
  	for _, f := range s.onShutdownFuncs {
  		server.RegisterOnShutdown(f)
  	}
-@@ -1669,3 +1683,62 @@
+@@ -1669,3 +1683,89 @@
  	}
  	return h3Network, nil
  }
@@ -249,7 +249,9 @@
 +		return
 +	}
 +	_ = raw.Control(func(fd uintptr) {
-+		const unsent = 128 << 10
++		// Linux wakes the writer once less than half remains.
++		// Leave room for a complete 64 KiB write and TLS framing at wakeup.
++		const unsent = 192 << 10
 +		before, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
 +		if err == nil && (before == 0 || before > unsent) {
 +			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, unsent)
@@ -263,6 +265,31 @@
 +	}
 +	s, ok := r.Context().Value(routerVPNHTTP2Key{}).(*routerVPNHTTP2Socket)
 +	return ok && s != nil && s.tcp != nil && s.applied.Load()
++}
++
++// RouterVPNReadFeedback is scoped to a TCP origin on this same host.
++// Once a busy response has entered read-ahead, a delayed ACK can outlast
++// the local sender's probe timeout. Request prompt acknowledgement on a
++// short read. The kernel still owns every ACK, packet and timeout.
++func RouterVPNReadFeedback(c *net.TCPConn) func() {
++	if runtime.GOOS != "linux" || c == nil {
++		return nil
++	}
++	local, ok := c.LocalAddr().(*net.TCPAddr)
++	if !ok || local == nil {
++		return nil
++	}
++	peer, ok := c.RemoteAddr().(*net.TCPAddr)
++	if !ok || peer == nil || !(local.IP.IsPrivate() || local.IP.IsLoopback()) || !local.IP.Equal(peer.IP) || local.Zone != peer.Zone {
++		return nil
++	}
++	conn, err := c.SyscallConn()
++	if err != nil {
++		return nil
++	}
++	return func() {
++		_ = conn.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, 12 /* Linux TCP_QUICKACK */, 1) })
++	}
 +}
 --- a/caddyconfig/httpcaddyfile/serveroptions.go
 +++ b/caddyconfig/httpcaddyfile/serveroptions.go
