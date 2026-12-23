@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"net"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -102,4 +103,68 @@ func TestDesktopAWGReturn(t *testing.T) {
 	r.closed.Store(false)
 	cancel()
 	deny("cancelled")
+}
+
+// Use real TCP sockets so a change that accidentally pins the send
+// buffer, changes the peer's socket or overrides a smaller limit fails.
+func TestDesktopLocalWriteReadiness(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	peer, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	sock, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	get := func(c *net.TCPConn, set int) (limit, available int) {
+		t.Helper()
+		sys, e := c.SyscallConn()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e2 := sys.Control(func(fd uintptr) {
+			if set != 0 {
+				e = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, set)
+			}
+			if e == nil {
+				limit, e = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
+			}
+			if e == nil {
+				available, e = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+			}
+		}); e2 != nil {
+			t.Fatal(e2)
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		return
+	}
+	orig, peerSend := get(peer, 0)
+	for _, limit := range []int{256 << 10, 64 << 10, 8192} {
+		_, before := get(sock, limit)
+		if !routervpnLocalWriteReadiness(sock) {
+			t.Fatal("readiness unavailable")
+		}
+		value, after := get(sock, 0)
+		if value != min(limit, 65536) || before != after {
+			t.Fatal(value, before, after)
+		}
+		if r, a := get(peer, 0); r != orig || a != peerSend {
+			t.Fatal("peer options changed")
+		}
+	}
+	if err := sock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if routervpnLocalWriteReadiness(sock) {
+		t.Fatal("closed connection admitted")
+	}
 }

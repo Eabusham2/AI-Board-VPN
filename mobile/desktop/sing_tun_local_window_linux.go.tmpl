@@ -34,6 +34,15 @@ func (t *NativeTun) routervpnLocalWindow(s *System, accepted net.Conn) {
 	if !ok {
 		return
 	}
+	// When TCP offload is active a single write may already contain 64 KiB
+	// of payload. A fixed send buffer also charges data in flight and the
+	// kernel's per-frame bookkeeping. Leave its sizing to TCP and apply
+	// backpressure only while another full write remains unsent.
+	if t.routervpnNaiveTCPActive(s) && t.routervpnOwnedIndex > 0 && t.gro.canTCPGRO() &&
+		t.options.AutoRoute && t.options.RouterVPNNetworkLifetime != nil &&
+		t.options.RouterVPNNetworkLifetime.Err() == nil && routervpnLocalWriteReadiness(conn) {
+		return
+	}
 	// Only this link's local TCP forwarder feeds data back through the
 	// virtual interface. Apply backpressure before it can put a large
 	// burst into the device ring. Leave external transport sockets, receive
@@ -41,6 +50,30 @@ func (t *NativeTun) routervpnLocalWindow(s *System, accepted net.Conn) {
 	if err := conn.SetWriteBuffer(64 << 10); err != nil {
 		s.logger.Debug("local TUN send buffer unavailable: ", err)
 	}
+}
+
+// This socket belongs to the local, accepted side of the captured TUN.
+// Never relax an existing, smaller threshold. Unsupported kernels use the
+// previous local send-buffer policy without changing external sockets.
+func routervpnLocalWriteReadiness(conn *net.TCPConn) bool {
+	const frame = 64 << 10
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	enabled := false
+	err = raw.Control(func(fd uintptr) {
+		before, e := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
+		if e != nil || before == 0 {
+			return
+		}
+		if uint32(before) <= frame {
+			enabled = true
+			return
+		}
+		enabled = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, frame) == nil
+	})
+	return err == nil && enabled
 }
 
 type routervpnStreamReplyKey struct{}

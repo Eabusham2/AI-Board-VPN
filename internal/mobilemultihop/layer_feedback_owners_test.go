@@ -2,6 +2,7 @@ package mobilemultihop
 
 import (
 	"encoding/json"
+	"net/netip"
 	"testing"
 )
 
@@ -105,6 +106,57 @@ func TestPhysicalShadowsocksOwnerAdmission(t *testing.T) {
 		ep["type"] = "naive"
 		if read().DatagramRoot != "" {
 			t.Fatal("no packet endpoint")
+		}
+	}
+}
+
+func TestReadyQUICCarrierUsesTheSolePhysicalDatagram(t *testing.T) {
+	for _, ip := range []string{"192.168.2.17", "2001:db8::1"} {
+		peer := netip.AddrPortFrom(netip.MustParseAddr(ip), 443)
+		dst := PhysicalEgress{Host: ip, Port: 443, Network: "udp"}
+		tcp := ExternalDesktopPhysicalRoot{Family: "outbounds", Tag: "other", Type: "shadowsocks", Destinations: []PhysicalEgress{{Host: ip, Network: "tcp", Port: 443}}}
+		for _, mode := range []string{"hysteria2", "max-quic-wg", "max-quic-awg", "split", "ss-v2ray", "max", "naive-h3"} {
+			typ := "hysteria2"
+			if mode == "naive-h3" {
+				typ = "naive"
+			}
+			carrier := ExternalDesktopPhysicalRoot{Family: "outbounds", Type: typ, Tag: "carrier", Destinations: []PhysicalEgress{dst}}
+			for _, roots := range [][]ExternalDesktopPhysicalRoot{{carrier}, {tcp, carrier}, {carrier, tcp}} {
+				if !LinuxReadyQUICPeer(mode, roots, peer) {
+					t.Fatalf("%s lost the authenticated carrier", mode)
+				}
+				for _, bad := range []string{"naive-h2", "wg-pq", "awg2-pq", "max-tls-awg", "custom", "unknown"} {
+					if LinuxReadyQUICPeer(bad, roots, peer) {
+						t.Fatalf("ineligible mode %s", bad)
+					}
+				}
+			}
+			if LinuxReadyQUICPeer(mode, []ExternalDesktopPhysicalRoot{carrier, carrier}, peer) {
+				t.Fatal("accepted redundant peer")
+			}
+			for _, port := range []uint16{0, 53, 853, 8400} {
+				if LinuxReadyQUICPeer(mode, []ExternalDesktopPhysicalRoot{carrier}, netip.AddrPortFrom(peer.Addr(), port)) {
+					t.Fatal("wrong tuple")
+				}
+			}
+			for _, change := range []func(*ExternalDesktopPhysicalRoot){
+				func(r *ExternalDesktopPhysicalRoot) { r.DynamicSOCKSUDP = true },
+				func(r *ExternalDesktopPhysicalRoot) { r.SOCKSControl = &dst },
+				func(r *ExternalDesktopPhysicalRoot) { r.Type = "shadowsocks" },
+				func(r *ExternalDesktopPhysicalRoot) { r.Family = "endpoints" },
+				func(r *ExternalDesktopPhysicalRoot) { r.Tag = "" },
+				func(r *ExternalDesktopPhysicalRoot) { r.Destinations = nil },
+				func(r *ExternalDesktopPhysicalRoot) { r.Destinations = []PhysicalEgress{dst, dst} },
+				func(r *ExternalDesktopPhysicalRoot) {
+					r.Destinations = []PhysicalEgress{{Host: "other.invalid", Network: "udp", Port: 443}}
+				},
+			} {
+				test := carrier
+				change(&test)
+				if LinuxReadyQUICPeer(mode, []ExternalDesktopPhysicalRoot{tcp, test}, peer) {
+					t.Fatalf("%s admitted another owner", mode)
+				}
+			}
 		}
 	}
 }

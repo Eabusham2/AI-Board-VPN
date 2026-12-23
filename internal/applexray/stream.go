@@ -21,8 +21,16 @@ type streamBatchReader interface {
 	ReadStreamBatch() (StreamBatch, error)
 }
 
-// The upstream Xray connection has no working deadlines. Keep the deadline
-// worker and a single outstanding read, including across short TLS reads.
+// Only adapters with two independently owned buffers may read ahead. There
+// is one transport reader and at most one unpublished batch. All other
+// transports retain the original one-buffer lifetime, even on short reads.
+type streamBatchPair interface {
+	streamBatchReader
+	IndependentStreamBatches() bool
+}
+
+// The upstream Xray connection has no working deadlines. The deadline
+// worker retains the unread tail until the application resumes or closes.
 type streamRead struct {
 	data  []byte
 	batch StreamBatch
@@ -67,6 +75,9 @@ func (c *StreamConn) receive() {
 	// Native Xray already owns a batch. Only ordinary net.Conn transports
 	// need the intermediate read buffer.
 	reader, _ := c.transport.(streamBatchReader)
+	pair, ok := reader.(streamBatchPair)
+	overlap := ok && pair.IndependentStreamBatches()
+	outstanding := false
 	var data []byte
 	if reader == nil {
 		data = make([]byte, 32<<10)
@@ -84,6 +95,19 @@ func (c *StreamConn) receive() {
 			}
 			item.data = data[:n:n]
 		}
+		// Overlap the next native read with consumption of the last batch.
+		// Wait for its release before delivering any bytes or a terminal error.
+		if outstanding {
+			select {
+			case <-c.done:
+				if item.batch != nil {
+					item.batch.Release()
+				}
+				return
+			case <-c.consumed:
+				outstanding = false
+			}
+		}
 		if item.batch != nil || len(item.data) != 0 {
 			select {
 			case <-c.done:
@@ -93,10 +117,14 @@ func (c *StreamConn) receive() {
 				return
 			case c.available <- item:
 			}
-			select {
-			case <-c.done:
-				return
-			case <-c.consumed:
+			if overlap && err == nil {
+				outstanding = true
+			} else {
+				select {
+				case <-c.done:
+					return
+				case <-c.consumed:
+				}
 			}
 		}
 		if err != nil {

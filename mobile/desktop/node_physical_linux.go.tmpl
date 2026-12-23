@@ -119,14 +119,13 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 				} else if options.UnwrappedTunnelUDP && outer.Type == mobilemultihop.PQType {
 					options.PressurePeer = linuxPQDataPeer(config, transport, outer)
 				}
-				// Only an enrolled QUIC carrier with one fixed, protected UDP
-				// destination may collect adjacent datagrams. This excludes
-				// DNS, packet tunnels, AES relays and additional roots.
-				if options.UnwrappedTunnelUDP && !meta.AppTCP && !outer.DynamicSOCKSUDP &&
-					(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
-					(h3 || transport == "hysteria2" && outer.Type == "hysteria2") {
-					options.ProxyBatchPeer = options.PressurePeer
-				}
+			}
+			// Grant grouping to the exact outer datagram peer. The inner
+			// carrier may have an independent TCP lane or a packet endpoint.
+			if options.UnwrappedTunnelUDP && !meta.AppTCP &&
+				(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
+				mobilemultihop.LinuxReadyQUICPeer(transport, captured.PhysicalRoots, options.PressurePeer) {
+				options.ProxyBatchPeer = options.PressurePeer
 			}
 			fast := transport == "awg2-fast"
 			strong := transport == "awg2-strong"

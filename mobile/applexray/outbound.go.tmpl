@@ -341,14 +341,19 @@ func (c *rayConn) Close() error {
 	return err
 }
 
-// Use the same buffered Xray reader as Conn.Read. The deadline worker
-// lends the batch to one consumer and waits for Release before reading
-// again. No underlying socket or replacement dialer is exposed.
+// ReadMultiBuffer transfers ownership to the caller. Alternate between
+// two slots so the deadline worker can read while the application copies
+// the previous batch. The worker waits for Release before reusing a slot.
 type streamRay struct {
 	*rayConn
-	reader  xbuf.Reader
-	pending xbuf.MultiBuffer
+	reader xbuf.Reader
+	slots  [2]streamBatch
+	next   uint8
 }
+
+type streamBatch struct{ pending xbuf.MultiBuffer }
+
+func (*streamRay) IndependentStreamBatches() bool { return true }
 
 func (c *streamRay) ReadStreamBatch() (applexray.StreamBatch, error) {
 	batch, err := c.reader.ReadMultiBuffer()
@@ -356,19 +361,21 @@ func (c *streamRay) ReadStreamBatch() (applexray.StreamBatch, error) {
 		xbuf.ReleaseMulti(batch)
 		return nil, err
 	}
-	c.pending = batch
-	return c, err
+	slot := &c.slots[c.next]
+	c.next ^= 1
+	slot.pending = batch
+	return slot, err
 }
 
-func (c *streamRay) Take(p []byte) (int, bool) {
+func (b *streamBatch) Take(p []byte) (int, bool) {
 	var n int
-	c.pending, n = xbuf.SplitBytes(c.pending, p)
-	return n, c.pending.IsEmpty()
+	b.pending, n = xbuf.SplitBytes(b.pending, p)
+	return n, b.pending.IsEmpty()
 }
 
-func (c *streamRay) Release() {
-	xbuf.ReleaseMulti(c.pending)
-	c.pending = nil
+func (b *streamBatch) Release() {
+	xbuf.ReleaseMulti(b.pending)
+	b.pending = nil
 }
 
 type bindingKey struct{}

@@ -2,6 +2,7 @@ package mobilemultihop
 
 import (
 	"encoding/json"
+	"net/netip"
 	"router-vpn/internal/common"
 	"router-vpn/internal/nativecomposite"
 	"router-vpn/internal/nativesip003"
@@ -83,6 +84,41 @@ func (p *DesktopNodePolicy) LinuxPhysicalTransportFor(sealed string) string {
 		return ""
 	}
 	return units[len(units)-1]
+}
+
+// LinuxReadyQUICPeer permits the same protected reader when a QUIC
+// carrier is reached through a composite or a nested packet graph. The
+// caller supplies the single, already authorized pressure peer. A TCP
+// sibling cannot extend the grant to a second datagram destination.
+func LinuxReadyQUICPeer(transport string, roots []ExternalDesktopPhysicalRoot, peer netip.AddrPort) bool {
+	if !peer.IsValid() || !peer.Addr().IsGlobalUnicast() || peer.Addr().Is4In6() || peer.Addr().Zone() != "" ||
+		peer.Port() == 0 || peer.Port() == 53 || peer.Port() == 853 {
+		return false
+	}
+	want := "hysteria2"
+	switch transport {
+	case "naive-h3":
+		want = "naive"
+	case "hysteria2", "max-quic-wg", "max-quic-awg", "max", "split", "ss-v2ray":
+	default:
+		return false
+	}
+	found := false
+	for _, root := range roots {
+		if root.Family != "outbounds" || root.Tag == "" || root.DynamicSOCKSUDP || root.SOCKSControl != nil || len(root.Destinations) == 0 {
+			return false
+		}
+		for _, dst := range root.Destinations {
+			if dst.Network == "tcp" {
+				continue
+			}
+			if found || root.Type != want || dst.Network != "udp" || dst.Port != int(peer.Port()) || dst.Host != peer.Addr().String() {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func linuxLayerFeedback(config, first string) LinuxLayerFeedback {

@@ -4,6 +4,7 @@ package tun
 
 import (
 	"bytes"
+	"encoding/binary"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"net/netip"
 	"testing"
@@ -85,5 +86,103 @@ func TestDesktopFlowTranslation(t *testing.T) {
 				t.Fatal("unexpected shortcut")
 			}
 		}
+	}
+}
+
+// Closing a TLS download while a reply is still in flight can produce a
+// FIN at 791, followed by a bare reset at 767 for a delayed ACK. A peer
+// which has accepted the FIN now expects sequence 792. Its response must
+// still reach the client TCP stack, which issues the in-window reset.
+func TestDesktopResetAfterFIN(t *testing.T) {
+	client := netip.MustParseAddrPort("172.29.94.1:33201")
+	endpoint := netip.MustParseAddrPort("10.0.0.2:49985")
+	for _, base := range []uint32{791, 0xfffffff0, 0xffffffff, 8} {
+		flow := &forwardFlow{protocol: 6, clientAddress: client.Addr(), clientSelector: client.Port(), reverseKey: flowKey{destination: endpoint}, nat: &portNAT{}}
+		flow.routervpnPrepareTCP()
+		d := new(ForwardDispatcher)
+		entry := &flowEntry{action: ActionFlow, flow: flow}
+		deliver := func(seq uint32, flags byte, when int64) {
+			t.Helper()
+			raw := tcpFlowFrame(client, false)[:40]
+			raw[3] = 40
+			raw[33] = flags
+			binary.BigEndian.PutUint32(raw[24:], seq)
+			p, ok := parseForwardPacket(raw)
+			if !ok || !d.handleHit(p.flowKey(), entry, &p, raw, when) {
+				t.Fatal("packet rejected")
+			}
+		}
+		deliver(base, 0x11, 1)
+		deliver(base-24, 4, 2)
+		if flow.closed.Load() || entry.action != ActionFlow || len(flow.nat.pending) != 2 {
+			t.Fatal("older reset retired the only mapping for the peer's reply")
+		}
+		deliver(base-24, 4, 3)
+		if flow.closed.Load() || entry.action != ActionFlow || len(flow.nat.pending) != 3 {
+			t.Fatal("second old reset lost")
+		}
+		deliver(base+1, 4, 4)
+		if !flow.closed.Load() || entry.action != ActionDrop || len(flow.nat.pending) != 4 {
+			t.Fatal("in-window reset did not close the same flow")
+		}
+		reset := flow.nat.pending[3]
+		if binary.BigEndian.Uint32(reset[24:]) != base+1 || reset[33] != 4 || header.TCP(reset[20:]).SourcePort() != endpoint.Port() {
+			t.Fatal("wire reset changed")
+		}
+	}
+}
+
+func TestDesktopResetLimits(t *testing.T) {
+	client := netip.MustParseAddrPort("172.29.94.1:40342")
+	makePacket := func(flags byte, seq uint32, size int) forwardPacket {
+		t.Helper()
+		raw := tcpFlowFrame(client, false)[:size]
+		raw[3] = byte(size)
+		raw[33] = flags
+		binary.BigEndian.PutUint32(raw[24:], seq)
+		p, ok := parseForwardPacket(raw)
+		if !ok {
+			t.Fatal("invalid test frame")
+		}
+		return p
+	}
+	fin := makePacket(17, 200, 60)
+	stale := makePacket(4, 200, 40)
+	var s routervpnTCPFinish
+	if s.earlierReset(&stale, 1) {
+		t.Fatal("reset without FIN")
+	}
+	s.observe(&fin, 11)
+	if s.end != 221 || !s.earlierReset(&stale, 12) {
+		t.Fatal("FIN data not counted")
+	}
+	deadline := s.until
+	s.observe(&fin, 999999)
+	if s.until != deadline || s.earlierReset(&stale, deadline) {
+		t.Fatal("late reset prolonged deadline")
+	}
+	for _, p := range []forwardPacket{makePacket(4, 221, 40), makePacket(4, 223, 40), makePacket(4, 0xfff00000, 40), makePacket(20, 219, 40), makePacket(4, 220, 60), makePacket(16, 220, 40)} {
+		if s.earlierReset(&p, 13) {
+			t.Fatal("accepted a non-stale or non-bare reset")
+		}
+	}
+	ackReset := makePacket(20, 221, 40)
+	dataReset := makePacket(4, 220, 60)
+	if !routervpnResetOnly(&ackReset) || routervpnResetOnly(&dataReset) {
+		t.Fatal("only a terminal reset is allowed while closing")
+	}
+	stale.fragment = true
+	if s.earlierReset(&stale, 13) {
+		t.Fatal("accepted a fragment")
+	}
+	e := &flowEntry{action: ActionFlow, flow: &forwardFlow{}, routervpnFinish: s, deadline: deadline + 5000}
+	e.routervpnFinish.waiting = true
+	d := new(ForwardDispatcher)
+	if d.entryExpired(e, deadline-1) || !d.entryExpired(e, deadline) {
+		t.Fatal("incorrect retirement bound")
+	}
+	a := makePacket(16, 221, 40)
+	if !d.handleHit(a.flowKey(), e, &a, a.transport, 19) || e.deadline != deadline+5000 || len(d.activeNATs) > 0 {
+		t.Fatal("terminal mapping accepted a new write")
 	}
 }

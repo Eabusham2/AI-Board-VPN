@@ -81,3 +81,46 @@ func (d *routervpnTCPDelta) apply(p *forwardPacket, reverse bool) bool {
 	tcp.SetChecksum(^checksum.Combine(^tcp.Checksum(), d.tcp))
 	return true
 }
+
+// Linux can issue a FIN for an orderly local shutdown, then a bare RST
+// in response to an older segment still in flight. That segment's ACK
+// precedes the FIN, so the reset may not be acceptable to the peer. Keep
+// the original translation for the peer's next reply and the kernel's
+// corresponding reset. Never synthesize a packet or change its sequence.
+// Like the entry deadline, only the forward dispatcher touches this state.
+type routervpnTCPFinish struct {
+	until   int64
+	end     uint32
+	waiting bool
+}
+
+func (s *routervpnTCPFinish) observe(p *forwardPacket, now int64) {
+	if s.until != 0 || p.fragment || p.ipVersion != 4 || p.protocol != uint8(header.TCPProtocolNumber) ||
+		p.tcpFlags&(header.TCPFlagFin|header.TCPFlagSyn|header.TCPFlagAck|header.TCPFlagRst) != header.TCPFlagFin|header.TCPFlagAck ||
+		len(p.transport) < header.TCPMinimumSize {
+		return
+	}
+	size := int(p.transport[12]>>4) * 4
+	if size < header.TCPMinimumSize || size > len(p.transport) {
+		return
+	}
+	s.end = binary.BigEndian.Uint32(p.transport[4:]) + uint32(len(p.transport)-size) + 1
+	s.until = now + int64(tcpClosingTimeout)
+}
+
+func routervpnResetOnly(p *forwardPacket) bool {
+	return p.ipVersion == 4 && !p.fragment && p.protocol == uint8(header.TCPProtocolNumber) &&
+		p.tcpFlags&^header.TCPFlagAck == header.TCPFlagRst && len(p.transport) >= header.TCPMinimumSize &&
+		int(p.transport[12]>>4)*4 == len(p.transport)
+}
+
+func (s *routervpnTCPFinish) earlierReset(p *forwardPacket, now int64) bool {
+	if s.until == 0 || now >= s.until || !routervpnResetOnly(p) || p.tcpFlags != header.TCPFlagRst ||
+		len(p.transport) != header.TCPMinimumSize || p.transport[12] != 0x50 || binary.BigEndian.Uint32(p.transport[8:]) != 0 {
+		return false
+	}
+	// A late ACK from the last TCP write can cross sequence zero. Bound
+	// the exception to one segment range and never renew the close timer.
+	behind := s.end - binary.BigEndian.Uint32(p.transport[4:])
+	return behind != 0 && behind <= 1<<16
+}

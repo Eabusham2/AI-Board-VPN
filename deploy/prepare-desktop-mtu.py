@@ -50,6 +50,28 @@ def desktop_flow_patch(raw):
     if hashlib.sha256(raw).hexdigest() != FLOW_SOURCE_SHA256:
         raise ValueError('Pinned desktop flow dispatcher changed')
     patches = (
+        (b'type flowEntry struct {', b'type flowEntry struct {\n\troutervpnFinish routervpnTCPFinish'),
+        (b"""			if packet.tcpFlags&header.TCPFlagRst != 0 {
+				d.forwardToPort(flow, packet, raw)
+				flow.close(FlowCloseReset)""", b"""			if entry.routervpnFinish.waiting && !routervpnResetOnly(packet) {
+				return true
+			}
+			if packet.tcpFlags&header.TCPFlagRst != 0 {
+				earlier := entry.routervpnFinish.earlierReset(packet, now)
+				d.forwardToPort(flow, packet, raw)
+				if earlier {
+					entry.routervpnFinish.waiting = true
+					return true
+				}
+				flow.close(FlowCloseReset)"""),
+        (b'\t\t\t\tflow.finForward.Store(true)', b"""				if flow.routervpnForward.port != 0 {
+					entry.routervpnFinish.observe(packet, now)
+				}
+				flow.finForward.Store(true)"""),
+        (b'func (d *ForwardDispatcher) entryExpired(entry *flowEntry, now int64) bool {', b"""func (d *ForwardDispatcher) entryExpired(entry *flowEntry, now int64) bool {
+	if entry.action == ActionFlow && entry.routervpnFinish.waiting {
+		return now >= entry.routervpnFinish.until
+	}"""),
         (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta'),
         (b'\tnat.insert(reverseKey, flow)', b"""	if d.returnPath.routervpnSynchronous() {
 		flow.routervpnPrepareTCP()

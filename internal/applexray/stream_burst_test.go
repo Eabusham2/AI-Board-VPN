@@ -280,3 +280,81 @@ func TestStreamCloseBeforeFirstBatch(t *testing.T) {
 		t.Fatal("undelivered batch leaked")
 	}
 }
+
+type pairedBatchReader struct{ *batchTestTransport }
+
+func (*pairedBatchReader) IndependentStreamBatches() bool { return true }
+
+func TestStreamIndependentBatchOrder(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		wire, peer := net.Pipe()
+		source := &pairedBatchReader{&batchTestTransport{Conn: wire, input: make(chan *ownedTestChunk), reads: make(chan struct{}, 4), quit: make(chan struct{})}}
+		c := NewStreamConn(t.Context(), source, wire.RemoteAddr())
+		chunks := [3]*ownedTestChunk{}
+		for i := range chunks {
+			chunks[i] = &ownedTestChunk{data: bytes.Repeat([]byte{byte('a' + i)}, 65535+i), released: make(chan struct{})}
+		}
+		wait := func(ch <-chan struct{}) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-time.After(time.Second):
+				t.Fatal("stalled native transfer")
+			}
+		}
+		offer := func(i int) {
+			t.Helper()
+			wait(source.reads)
+			select {
+			case source.input <- chunks[i]:
+			case <-time.After(time.Second):
+				t.Fatal("blocked prefetch")
+			}
+		}
+		offer(0)
+		buf := make([]byte, 1)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if n, e := c.Read(buf); n != 1 || e != nil || buf[0] != 'a' {
+			t.Fatal(n, e)
+		}
+		// A one-byte consumer has not released the first loan, but the
+		// second native read must be possible. A third must still be blocked.
+		offer(1)
+		select {
+		case <-source.reads:
+			t.Fatal("more than one pending batch")
+		default:
+		}
+		c.SetReadDeadline(time.Now().Add(-time.Second))
+		if n, e := c.Read(buf); n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+			t.Fatal(n, e)
+		}
+		if abort {
+			c.Close()
+			wait(chunks[0].released)
+			wait(chunks[1].released)
+		} else {
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			for i := 0; i < len(chunks); i++ {
+				if i == 2 {
+					offer(2)
+					close(source.input)
+				}
+				n := 65535 + i
+				if i == 0 {
+					n--
+				}
+				b := make([]byte, n)
+				if _, e := io.ReadFull(c, b); e != nil || !bytes.Equal(b, bytes.Repeat([]byte{byte('a' + i)}, n)) {
+					t.Fatalf("batch %d: %v", i, e)
+				}
+				wait(chunks[i].released)
+			}
+			if n, e := c.Read(buf); n != 0 || !errors.Is(e, io.EOF) {
+				t.Fatal(n, e)
+			}
+		}
+		c.Close()
+		peer.Close()
+	}
+}
