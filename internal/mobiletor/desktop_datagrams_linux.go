@@ -12,7 +12,6 @@ import (
 	"os"
 	"runtime"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -40,16 +39,33 @@ type desktopFixedReader struct {
 	head, end, limit int
 	errno            syscall.Errno
 	fallback         bool
+	gro              *desktopUDPGRO
 }
 
 // Reuse the UDPConn's poller, so its read deadline and closure still wake
 // an empty read. MSG_DONTWAIT also prevents waiting for any suffix.
 func (r *desktopFixedReader) poll(fd uintptr) bool {
 	for {
+		if r.gro != nil && r.gro.scalar {
+			n, _, errno := unix.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&r.frames[0].header)), unix.MSG_DONTWAIT)
+			runtime.KeepAlive(r)
+			if errno == unix.EINTR {
+				continue
+			}
+			r.frames[0].size = uint32(n)
+			r.end, r.errno = 1, errno
+			return errno != unix.EAGAIN
+		}
 		n, _, errno := unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&r.frames[0])),
 			uintptr(r.limit), unix.MSG_DONTWAIT, 0, 0)
 		runtime.KeepAlive(r)
 		if errno == unix.EINTR {
+			continue
+		}
+		if r.gro != nil && errno != 0 && (errno == unix.ENOSYS || errno == unix.EPERM || errno == unix.EOPNOTSUPP) {
+			// Never use ReadFrom on a GRO socket. recvmsg preserves
+			// the segment metadata even if recvmmsg isn't available.
+			r.gro.scalar = true
 			continue
 		}
 		r.end, r.errno = int(n), errno
@@ -64,6 +80,11 @@ func (r *desktopFixedReader) fill(limit int) error {
 		r.frames[i] = desktopFixedMessage{header: unix.Msghdr{
 			Name: &r.names[i][0], Namelen: uint32(len(r.names[i])), Iov: &r.iov[i], Iovlen: 1,
 		}}
+		if r.gro != nil {
+			h := &r.frames[i].header
+			h.Control = &r.gro.control[i][0]
+			h.SetControllen(len(r.gro.control[i]))
+		}
 	}
 	if err := r.raw.Read(r.receive); err != nil {
 		return err
@@ -71,7 +92,7 @@ func (r *desktopFixedReader) fill(limit int) error {
 	if r.errno != 0 {
 		// Retry with the scalar reader ONLY when the kernel explicitly
 		// refused the system call without consuming a single datagram.
-		if r.end == -1 && (r.errno == unix.ENOSYS || r.errno == unix.EOPNOTSUPP || r.errno == unix.EPERM) {
+		if r.gro == nil && r.end == -1 && (r.errno == unix.ENOSYS || r.errno == unix.EOPNOTSUPP || r.errno == unix.EPERM) {
 			return errDesktopFixedUnsupported
 		}
 		return os.NewSyscallError("recvmmsg", r.errno)
@@ -83,6 +104,11 @@ func (r *desktopFixedReader) fill(limit int) error {
 		m := &r.frames[i]
 		if m.size > uint32(len(r.wire[i])) || m.header.Flags&unix.MSG_TRUNC != 0 {
 			return errors.New("invalid protected UDP receive length")
+		}
+		if r.gro != nil {
+			if err := r.gro.parse(i, m); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -106,16 +132,23 @@ func (r *desktopFixedReader) sender() netip.AddrPort {
 }
 
 // RouterVPNFixedDatagrams allows the current protected UDP owner to read
-// immediately available packets in one system call. It does not change the
-// physical socket, packet destinations, read ownership or traffic policy.
+// immediately available packets in one system call. Both readers share
+// one ordered quarantine and the original physical socket policy.
 func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, []int) (int, error) {
 	raw, udp := c.fixedSocket(ctx, exact, target)
 	if udp == nil {
 		return nil
 	}
 	p, s := c.packet, c.packet.socket
-	r := &desktopFixedReader{raw: raw, peer: target}
-	r.receive = r.poll
+	p.readMu.Lock()
+	r, ok := p.ready.(*desktopFixedReader)
+	if p.ready == nil {
+		r = p.installFixedReader(raw, target)
+	} else if !ok || r.peer != target {
+		p.readMu.Unlock()
+		return nil
+	}
+	p.readMu.Unlock()
 	return func(packets [][]byte, sizes []int) (int, error) {
 		if len(packets) == 0 || len(packets) > desktopFixedWidth || len(sizes) < len(packets) {
 			return 0, io.ErrShortBuffer
@@ -205,30 +238,40 @@ func (r *desktopFixedReader) erase() {
 		clear(r.wire[i][:r.frames[i].size])
 		clear(r.names[i][:])
 	}
+	if r.gro != nil {
+		r.gro.offset = 0
+	}
 	r.end, r.head = 0, 0
 }
 
 // The kernel-facing socket is unconnected. Quarantine every record, filter
 // each source, and sample queue pressure at the original packet cadence.
-// No decrypted or encrypted packet is kept pending between calls.
+// Only a GRO suffix may span calls. Each returned packet is authorized anew.
 func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int) (int, error) {
 	s := p.socket
 	if ctx.Err() != nil || !p.connected || s.remote != r.peer || s.packet != udp {
+		r.erase()
 		return 0, net.ErrClosed
 	}
 	if err := s.beginIO(); err != nil {
+		r.erase()
 		return 0, err
 	}
 	defer s.io.Done()
 	if !s.allowed(r.peer) {
+		r.erase()
 		return 0, net.ErrClosed
 	}
 	if r.fallback {
 		return 0, errDesktopFixedUnsupported
 	}
-	var eligible [desktopFixedWidth]int
+	var eligible [desktopFixedWidth][]byte
 	for left := DesktopSocketPeerLimit; left > 0; {
-		if e := r.fill(min(left, len(packets))); e != nil {
+		if r.head < r.end {
+			if err := r.checkReadDeadline(s); err != nil {
+				return 0, err
+			}
+		} else if e := r.fill(min(left, len(packets))); e != nil {
 			// A bad length or an interrupted read has no trusted prefix.
 			clear(r.wire[:])
 			clear(r.names[:])
@@ -242,9 +285,11 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			return 0, s.packetReadError(e)
 		}
 		count := 0
-		for r.head = 0; r.head < r.end; r.head++ {
+		for r.head < r.end && count < len(packets) && left > 0 {
 			left--
-			if r.sender() != r.peer {
+			peer, packet := r.take()
+			if peer != r.peer {
+				clear(packet)
 				continue
 			}
 			if ctx.Err() != nil || !s.allowed(r.peer) {
@@ -252,7 +297,7 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 				return 0, net.ErrClosed
 			}
 			p.samplePressure()
-			eligible[count] = r.head
+			eligible[count] = packet
 			count++
 		}
 		if count == 0 {
@@ -268,10 +313,13 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			r.erase()
 			return 0, net.ErrClosed
 		}
-		for i, slot := range eligible[:count] {
-			sizes[i] = copy(packets[i], r.wire[slot][:r.frames[slot].size])
+		for i, data := range eligible[:count] {
+			sizes[i] = copy(packets[i], data)
+			clear(data)
 		}
-		r.erase()
+		if r.head == r.end {
+			r.head, r.end = 0, 0
+		}
 		if ctx.Err() != nil || !s.allowed(r.peer) {
 			for i := range count {
 				clear(packets[i][:sizes[i]])
@@ -317,10 +365,16 @@ func (policy *DesktopLinuxSocketPolicy) prepareProxyReads(p *desktopSocketPacket
 	if !single {
 		return
 	}
+	p.installFixedReader(raw, target)
+}
+
+// Called before the socket is published or while holding readMu.
+func (p *desktopSocketPacket) installFixedReader(raw syscall.RawConn, target netip.AddrPort) *desktopFixedReader {
 	r := &desktopFixedReader{raw: raw, peer: target}
 	r.receive = r.poll
+	r.enableGRO()
 	p.ready = r
-	context.AfterFunc(s.ctx, func() {
+	context.AfterFunc(p.socket.ctx, func() {
 		p.readMu.Lock()
 		if p.ready != nil {
 			p.ready.erase()
@@ -328,6 +382,7 @@ func (policy *DesktopLinuxSocketPolicy) prepareProxyReads(p *desktopSocketPacket
 		}
 		p.readMu.Unlock()
 	})
+	return r
 }
 
 // Called under the original socket read lock and I/O lease. A deadline
@@ -352,17 +407,10 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 				return 0, none, s.packetReadError(err)
 			}
 		}
-		s.mu.Lock()
-		deadline := s.readUntil
-		s.mu.Unlock()
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
-			return 0, none, os.ErrDeadlineExceeded
+		if e := r.checkReadDeadline(s); e != nil {
+			return 0, none, e
 		}
-		i := r.head
-		peer := r.sender()
-		r.head++
-		data := r.wire[i][:r.frames[i].size]
-		clear(r.names[i][:])
+		peer, data := r.take()
 		if peer != r.peer {
 			clear(data)
 			continue
