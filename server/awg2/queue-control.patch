@@ -419,7 +419,7 @@
  	}
 --- /dev/null
 +++ b/device/queue_control.go
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,163 @@
 +// SPDX-License-Identifier: MIT
 +// Outbound controlled-delay queue, following RFC 8289 sections 5.5-5.6.
 +package device
@@ -565,6 +565,19 @@
 +		if p.aqmFlows.signalOrPending(elem.ecnTag, now, p.aqmState.period()) {
 +			return false
 +		}
++		// CoDel can have several overdue decisions during one stalled
++		// dequeue. The sender uses one timestamp for this entire batch. A
++		// notification for this exact flow has already been reserved and has
++		// not reached the next plaintext segment yet. Do not discard other
++		// eligible data from the same batch in place of that pending mark.
++		// Keep separate relay feedback, later decisions and non-ECT traffic
++		// on their existing paths.
++		if processed > 0 && elem.ecnTag != 0 && p.aqmFlows.loop.Load() == nil {
++			pending := p.aqmFlows.marks[uint8(elem.ecnTag)].Load()
++			if pending != nil && pending.tag == elem.ecnTag && pending.until == now+p.aqmState.period() {
++				return false
++			}
++		}
 +		p.device.aqmDrops.Add(1)
 +		return true
 +	}
@@ -572,7 +585,18 @@
 +}
 --- a/device/receive.go
 +++ b/device/receive.go
-@@ -516,9 +516,7 @@
+@@ -507,6 +507,10 @@
+ 				continue
+ 			}
+ 
++			// Read the receive metadata before publishing the endpoint to
++			// the sender. Use this hint only after validating the inner address.
++			sameHost := device.aqmEnabled && device.aqmTarget == time.Millisecond && elem.endpoint != nil &&
++				localRelayPair(elem.endpoint.DstIP(), elem.endpoint.SrcIP())
+ 			validTailPacket = i
+ 			if peer.ReceivedWithKeypair(elem.keypair) {
+ 				peer.SetEndpointFromPacket(elem.endpoint)
+@@ -516,9 +520,7 @@
  			rxBytesLen += uint64(len(elem.packet) + MinMessageSize)
  
  			udpWindow := elem.padding + MessageTransportHeaderSize + uint32(len(elem.packet))
@@ -583,12 +607,12 @@
  
  			if len(elem.packet) == 0 || elem.packet[0] == 0 {
  				device.log.Verbosef("%v - Receiving keepalive packet", peer)
-@@ -568,6 +566,9 @@
+@@ -568,6 +570,9 @@
  				continue
  			}
  
 +			if device.aqmEnabled && device.aqmTarget == time.Millisecond && elem.endpoint != nil {
-+				peer.aqmFlows.acknowledgeEndpoint(elem.packet, elem.endpoint.DstIP(), time.Since(device.aqmEpoch))
++				peer.aqmFlows.acknowledgePath(elem.packet, elem.endpoint.DstIP(), time.Since(device.aqmEpoch), sameHost)
 +			}
  			bufs = append(bufs, elem.buffer[int(elem.padding):int(elem.padding)+MessageTransportHeaderSize+len(elem.packet)])
  		}
@@ -1065,7 +1089,7 @@
 +}
 --- /dev/null
 +++ b/device/ecn_queue_test.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,388 @@
 +package device
 +
 +import (
@@ -1318,6 +1342,142 @@
 +		}
 +	}
 +}
++
++// Replayed congestion decisions in the ordered writer share one dequeue
++// timestamp. A single request reaches the next unsealed TCP segment. Never
++// let a different tick, flow or peer borrow that request.
++func TestECNDequeueBurst(t *testing.T) {
++	for _, v := range []byte{4, 6} {
++		for _, enable := range []bool{true, false} {
++			d := new(Device)
++			d.aqmEnabled = true
++			d.aqmEpoch = time.Now().Add(-2 * time.Second)
++			d.tun.mtu.Store(1400)
++			p := &Peer{device: d, aqmBytes: new(atomic.Int64), aqmFlows: newQueuedFlows()}
++			q := p.aqmFlows
++			c := new(QueueOutboundElementsContainer)
++			ect := byte(0)
++			if enable {
++				ect = 2
++			}
++			for range 24 {
++				c.elems = append(c.elems, &QueueOutboundElement{packet: ecnFrame(v, ect)})
++			}
++			p.trackAQM(c)
++			d.finishAQM(c)
++			now := c.aqmAt + 30*time.Millisecond
++			p.aqmState = outboundCoDel{target: time.Millisecond, interval: 20 * time.Millisecond, firstAbove: now - time.Millisecond, dropping: true, next: now - 9*time.Millisecond, count: 400}
++			var bytesDone int64
++			for _, e := range c.elems {
++				before := bytes.Clone(e.packet)
++				p.dropAQM(c, e, now, bytesDone)
++				if !bytes.Equal(before, e.packet) {
++					t.Fatal("mutated sealed segment")
++				}
++				bytesDone += int64(len(e.packet))
++			}
++			want := uint64(10)
++			if enable {
++				want = 0
++			}
++			if got := d.aqmDrops.Load(); got != want {
++				t.Errorf("IP%d ECT=%t repeated queue drops %d want %d", v, enable, got, want)
++			}
++			if p.aqmState.count != 410 || p.aqmState.next <= now {
++				t.Fatal("stalled queue clock")
++			}
++			if enable {
++				first := c.elems[0].ecnTag
++				if first == 0 || q.signalOrPending(first^256, now, p.aqmState.period()) {
++					t.Fatal("borrowed another flow's signal")
++				}
++				if q.signalOrPending(first, now+time.Nanosecond, p.aqmState.period()) {
++					t.Fatal("different dequeue was excused")
++				}
++			}
++			for _, e := range c.elems {
++				e.clearPointers()
++			}
++			c.releaseAQM()
++			if p.aqmBytes.Load() != 0 {
++				t.Fatal("leaked accounting")
++			}
++			for i := 0; i < 2; i++ {
++				e := &QueueOutboundElement{packet: ecnFrame(v, 2)}
++				q.register(e, now+time.Millisecond)
++				e.lastInFlow()
++				if e.carriesECN != (enable && i == 0) {
++					t.Fatal("feedback count", enable, i)
++				}
++			}
++		}
++	}
++}
++
++func TestECNDequeueBoundaries(t *testing.T) {
++	for _, tc := range []struct {
++		name                string
++		earlier             time.Duration
++		other, first, local bool
++		wantDrop            bool
++	}{
++		{"another tick", time.Nanosecond, false, false, false, true},
++		{"different flow", 0, true, false, false, true},
++		{"first eligible frame", 0, false, true, false, true},
++		{"current batch", 0, false, false, false, false},
++		{"separate relay feedback", 0, false, false, true, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			d := new(Device)
++			d.aqmEnabled = true
++			d.aqmEpoch = time.Now().Add(-2 * time.Second)
++			d.tun.mtu.Store(1400)
++			p := &Peer{device: d, aqmBytes: new(atomic.Int64), aqmFlows: newQueuedFlows()}
++			q := p.aqmFlows
++			c := new(QueueOutboundElementsContainer)
++			for range 12 {
++				c.elems = append(c.elems, &QueueOutboundElement{packet: ecnFrame(4, 2)})
++			}
++			p.trackAQM(c)
++			d.finishAQM(c)
++			now := c.aqmAt + 30*time.Millisecond
++			p.aqmState = outboundCoDel{target: time.Millisecond, interval: 20 * time.Millisecond, firstAbove: now - time.Millisecond}
++			index := 1
++			if tc.first {
++				index = 0
++			}
++			item := c.elems[index]
++			tag := item.ecnTag
++			if tc.other {
++				tag ^= 256
++			}
++			if !q.signal(tag, now-tc.earlier, p.aqmState.period()) {
++				t.Fatal("missing request")
++			}
++			if tc.local {
++				q.loop.Store(&returnDelay{})
++				// The existing, independent one-time sharing rule still applies.
++				if !q.signalOrPending(tag, now, p.aqmState.period()) {
++					t.Fatal("original relay policy changed")
++				}
++			}
++			original := q.marks[uint8(tag)].Load()
++			if result := p.dropAQM(c, item, now, int64(index*len(item.packet))); result != tc.wantDrop {
++				t.Errorf("discard %t want %t", result, tc.wantDrop)
++			}
++			if q.marks[uint8(tag)].Load() != original || original.until != now-tc.earlier+p.aqmState.period() {
++				t.Fatal("extended or consumed a pending notification")
++			}
++			for _, e := range c.elems {
++				e.clearPointers()
++			}
++			c.releaseAQM()
++			if p.aqmBytes.Load() != 0 {
++				t.Fatal("charge survived retirement")
++			}
++		})
++	}
++}
 --- /dev/null
 +++ b/device/idle_encryption_test.go
 @@ -0,0 +1,87 @@
@@ -1506,7 +1666,7 @@
 +}
 --- /dev/null
 +++ b/device/return_delay.go
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,218 @@
 +package device
 +
 +import (
@@ -1523,8 +1683,9 @@
 +// flow. Acknowledgments are observed only after authentication, replay and
 +// allowed-IP checks. Nothing waits or retains packet data here.
 +type returnDelay struct {
-+	slots [16]returnBucket
-+	next  atomic.Int64
++	compact bool
++	slots   [16]returnBucket
++	next    atomic.Int64
 +}
 +
 +// Keep 64 samples per peer. Permit four flows to share a bucket and
@@ -1569,7 +1730,14 @@
 +		return
 +	}
 +	b := e.packet
-+	if len(b) < 1024 || b[0] != 0x45 || b[33]&0x17 != 0x10 {
++	// A nested, same-host UDP carrier may negotiate a smaller
++	// segment to keep the complete tunnel envelope in one datagram.
++	// Use the supported packet floor only on that measured path.
++	minimum := 1024
++	if tab.compact {
++		minimum = 768
++	}
++	if len(b) < minimum || b[0] != 0x45 || b[33]&0x17 != 0x10 {
 +		return
 +	}
 +	size := len(b) - 20 - int(b[32]>>4)*4
@@ -1591,22 +1759,37 @@
 +	}
 +}
 +
-+// Only Direct AES uses this local source. Treat it as a scheduling hint
-+// after peer authentication, never as a grant or a destination. The
-+// normal MAX and other local transports keep their tighter signal floor.
++// The kernel reports the packet destination on the receiving interface.
++// A private relay on a different device cannot opt in by subnet.
++func localRelayPair(remote, local netip.Addr) bool {
++	remote = remote.Unmap()
++	return remote.IsPrivate() && remote == local.Unmap()
++}
++
 +func (q *queuedFlows) acknowledgeEndpoint(b []byte, endpoint netip.Addr, now time.Duration) {
++	q.acknowledgePath(b, endpoint, now, false)
++}
++
++func (q *queuedFlows) acknowledgePath(b []byte, endpoint netip.Addr, now time.Duration, sameHost bool) {
++	// Only consider a same-host return when the authenticated peer's
++	// private address is identical to the local packet destination.
++	// This changes no endpoint, permission, transport or packet header.
++	if sameHost && endpoint.Unmap().IsPrivate() {
++		q.observeReturn(b, true, now, false, true)
++		return
++	}
 +	if endpoint.Unmap() == netip.AddrFrom4([4]byte{127, 0, 0, 2}) {
-+		q.observeReturn(b, true, now, true)
++		q.observeReturn(b, true, now, true, false)
 +		return
 +	}
 +	q.acknowledgeRelay(b, endpoint.IsLoopback(), now)
 +}
 +
 +func (q *queuedFlows) acknowledgeRelay(b []byte, local bool, now time.Duration) {
-+	q.observeReturn(b, local, now, false)
++	q.observeReturn(b, local, now, false, false)
 +}
 +
-+func (q *queuedFlows) observeReturn(b []byte, local bool, now time.Duration, direct bool) {
++func (q *queuedFlows) observeReturn(b []byte, local bool, now time.Duration, direct, compact bool) {
 +	tab := q.loop.Load()
 +	if !local {
 +		if tab != nil {
@@ -1618,8 +1801,8 @@
 +		int(binary.BigEndian.Uint16(b[2:])) != len(b) || b[32]>>4 < 5 || int(b[32]>>4)*4+20 != len(b) {
 +		return
 +	}
-+	if tab == nil {
-+		q.loop.CompareAndSwap(nil, &returnDelay{})
++	if tab == nil || tab.compact != compact {
++		q.loop.CompareAndSwap(tab, &returnDelay{compact: compact})
 +		return
 +	}
 +	var key [12]byte
@@ -1656,7 +1839,11 @@
 +	// two successive samples above its low-water delay. Respect active ECN
 +	// recovery and leave at least one control interval between signals.
 +	threshold := min(s.min+2*time.Millisecond, 8*time.Millisecond)
-+	if direct {
++	if compact {
++		// A measured self-route has a short local leg and another carrier.
++		// Respond to a persistent rise without treating the idle RTT as load.
++		threshold = max(s.min+2*time.Millisecond, min(s.min+4*time.Millisecond, 7*time.Millisecond))
++	} else if direct {
 +		// A high idle RTT alone is not a queue. Allow the local datagram
 +		// path to absorb short bursts, then reserve 3 ms of the 15 ms
 +		// latency budget for the application. Never signal on the idle floor.
@@ -1700,7 +1887,7 @@
 +}
 --- /dev/null
 +++ b/device/return_delay_test.go
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,298 @@
 +package device
 +
 +import (
@@ -1943,6 +2130,59 @@
 +		}
 +		if q.feedback.Load() != r.want {
 +			t.Errorf("source %s minimum %v elapsed %v signals %d want %d", r.from, r.minimum, r.observed, q.feedback.Load(), r.want)
++		}
++	}
++}
++
++// This covers the normal 956-byte AWG TCP payload with a 52-byte
++// header and the corresponding WG packet. No IPv4 fragmentation.
++func TestInnerNamedUDPRelay(t *testing.T) {
++	const ms = time.Millisecond
++	for _, tc := range []struct {
++		src, dst string
++		width    int
++		delay    time.Duration
++		want     bool
++	}{
++		{"10.42.0.2", "10.42.0.2", 1008, 18 * ms, true},
++		{"10.42.0.2", "10.42.0.2", 1040, 18 * ms, true},
++		{"10.42.0.2", "::ffff:10.42.0.2", 768, 18 * ms, true},
++		{"fd00::2", "fd00::2", 1008, 18 * ms, true},
++		{"10.42.0.2", "10.42.0.2", 767, 18 * ms, false},
++		{"10.42.0.2", "10.42.0.2", 1008, 2 * ms, false},
++		{"10.42.0.2", "10.42.0.3", 1280, 18 * ms, false},
++		{"10.42.0.2", "10.42.0.2", 1008, 6 * ms, true},
++		{"10.42.0.2", "10.42.0.2", 1008, 3 * ms, false},
++		{"10.42.0.2", "10.42.0.2", 1008, ms, false},
++		{"192.168.3.7", "192.168.3.8", 1008, 20 * ms, false},
++		{"10.42.0.2", "0.0.0.0", 1280, 18 * ms, false},
++		{"192.0.2.1", "192.0.2.1", 1280, 18 * ms, false},
++		{"127.0.0.2", "127.0.0.2", 1008, 18 * ms, false},
++	} {
++		flow := newQueuedFlows()
++		data, ack := relayVectors()
++		data = data[:tc.width]
++		binary.BigEndian.PutUint16(data[2:], uint16(len(data)))
++		data[32] = 8 << 4
++		binary.BigEndian.PutUint32(ack[28:], binary.BigEndian.Uint32(data[24:])+uint32(tc.width-52))
++		remote, local := netip.MustParseAddr(tc.src), netip.MustParseAddr(tc.dst)
++		observe := func(at time.Duration) { flow.acknowledgePath(ack, remote, at, localRelayPair(remote, local)) }
++		observe(ms)
++		at := 2 * ms
++		for _, rtt := range []time.Duration{ms, tc.delay, tc.delay} {
++			seg := &QueueOutboundElement{packet: append([]byte{}, data...)}
++			flow.register(seg, at)
++			flow.sentToRelay(seg, at)
++			seg.lastInFlow()
++			at += rtt
++			observe(at)
++			at += ms
++		}
++		next := &QueueOutboundElement{packet: append([]byte{}, data...)}
++		flow.register(next, at)
++		next.lastInFlow()
++		if (flow.feedback.Load() == 1) != tc.want || next.carriesECN != tc.want {
++			t.Errorf("nested width=%d got feedback=%d expected=%t", tc.width, flow.feedback.Load(), tc.want)
 +		}
 +	}
 +}
