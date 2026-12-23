@@ -24,10 +24,16 @@
  
  		hostPort := r.URL.Host
  		if hostPort == "" {
-@@ -333,6 +331,12 @@
+@@ -333,6 +331,18 @@
  			fallthrough
  		case 3:
  			defer r.Body.Close()
++			if h.authRequired && authErr == nil && r.ProtoMajor == 2 {
++				caddyhttp.RouterVPNAdmitHTTP2(r)
++				if target, ok := targetConn.(*net.TCPConn); ok && caddyhttp.RouterVPNPrivateHTTP2(r) {
++					targetConn = &routerVPNDownstream{target, r.Context()}
++				}
++			}
 +			if packet, ok := targetConn.(*uot.ServerConn); ok {
 +				// Cancellation may arrive while a partial UoT frame blocks a
 +				// pipe writer. Unblock both halves of just this UDP exchange.
@@ -37,7 +43,7 @@
  			return dualStream(targetConn, r.Body, w, r.Header.Get("Padding") != "")
  		}
  
-@@ -472,13 +476,17 @@
+@@ -472,13 +482,17 @@
  		return nil, caddyhttp.Error(http.StatusBadRequest, err)
  	}
  
@@ -57,7 +63,7 @@
  	}
  
  	if h.upstream != nil {
-@@ -584,12 +592,7 @@
+@@ -584,12 +598,7 @@
  // Hijacks the connection from ResponseWriter, writes the response and proxies data between targetConn
  // and hijacked connection.
  func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
@@ -71,7 +77,7 @@
  	if err != nil {
  		return caddyhttp.Error(http.StatusInternalServerError,
  			fmt.Errorf("hijack failed: %v", err))
-@@ -644,6 +647,10 @@
+@@ -644,6 +653,10 @@
  		bufferPool.Put(buf)
  		if cw, ok := w.(closeWriter); ok {
  			cw.CloseWrite()
@@ -82,7 +88,7 @@
  		}
  		return _err
  	}
-@@ -661,10 +668,13 @@
+@@ -661,14 +674,28 @@
  }
  
  // flushingIoCopy is analogous to buffering io.Copy(), but also attempts to flush on each iteration.
@@ -98,7 +104,22 @@
  	var numPadding int
  	for {
  		var nr int
-@@ -700,9 +710,6 @@
+ 		var er error
++		if written >= 128<<10 && (paddingType == NoPadding || paddingType == AddPadding && numPadding >= NumFirstPaddings) && controller != nil {
++			if q, ok := src.(*routerVPNDownstream); ok {
++				select {
++				case routerVPNReadAhead <- struct{}{}:
++					defer func() { <-routerVPNReadAhead }()
++					added, err := routerVPNReadAndFlush(dst, q, controller, buf)
++					return written + added, err
++				default:
++				}
++			}
++		}
+ 		if paddingType == AddPadding && numPadding < NumFirstPaddings {
+ 			numPadding++
+ 			paddingSize := rand.Intn(256)
+@@ -700,9 +727,6 @@
  		}
  		if nr > 0 {
  			nw, ew := dst.Write(buf[0:nr])
@@ -108,7 +129,7 @@
  			if nw > 0 {
  				written += int64(nw)
  			}
-@@ -713,6 +720,12 @@
+@@ -713,6 +737,12 @@
  			if nr != nw {
  				err = io.ErrShortWrite
  				break
@@ -121,3 +142,104 @@
  			}
  		}
  		if er != nil {
+@@ -819,3 +849,100 @@
+ 	_ caddyhttp.MiddlewareHandler = (*Handler)(nil)
+ 	_ caddyfile.Unmarshaler       = (*Handler)(nil)
+ )
++
++// Only the authenticated HTTP/2 handler marks a TCP target. Duplex copying
++// retains its TCP half-close. A UDP-over-TCP stream cannot match.
++type routerVPNDownstream struct {
++	*net.TCPConn
++	ctx context.Context
++}
++
++// Each active large download can overlap one source read with a response
++// write. The reader cannot get ahead by more than one 64 KiB block. The
++// caller remains the sole owner of HTTP/2 writes and flushes.
++var routerVPNReadAhead = make(chan struct{}, 16)
++
++func routerVPNReadAndFlush(dst io.Writer, s *routerVPNDownstream, controller *http.ResponseController, buf []byte) (written int64, err error) {
++	type chunk struct {
++		bytes []byte
++		n     int
++		e     error
++	}
++	buffers := make(chan []byte, 2)
++	ready := make(chan chunk, 1)
++	quit := make(chan struct{})
++	joined := make(chan struct{})
++	spare := make([]byte, len(buf))
++	buffers <- buf
++	buffers <- spare
++	go func() {
++		defer close(joined)
++		defer close(ready)
++		for {
++			var b []byte
++			select {
++			case b = <-buffers:
++			case <-quit:
++				return
++			}
++			n, e := s.Read(b)
++			select {
++			case ready <- chunk{b, n, e}:
++			case <-quit:
++				return
++			}
++			if e != nil {
++				return
++			}
++		}
++	}()
++	closed := make(chan struct{})
++	interrupt := context.AfterFunc(s.ctx, func() { defer close(closed); _ = s.CloseRead() })
++	defer func() {
++		if !interrupt() {
++			<-closed
++		}
++		close(quit)
++		select {
++		case <-joined:
++		default:
++			_ = s.CloseRead()
++			<-joined
++		}
++		for i := range spare {
++			spare[i] = 0
++		}
++		for i := range buf {
++			buf[i] = 0
++		}
++	}()
++	for x := range ready {
++		if s.ctx.Err() != nil {
++			return written, s.ctx.Err()
++		}
++		if x.n > 0 {
++			n, e := dst.Write(x.bytes[:x.n])
++			written += int64(n)
++			if e != nil {
++				return written, e
++			}
++			if n != x.n {
++				return written, io.ErrShortWrite
++			}
++			if e = controller.Flush(); e != nil {
++				return written, e
++			}
++		}
++		if x.e == io.EOF {
++			return written, nil
++		}
++		if x.e != nil {
++			return written, x.e
++		}
++		if x.n == 0 {
++			return written, io.ErrNoProgress
++		}
++		buffers <- x.bytes
++	}
++	return written, nil
++}

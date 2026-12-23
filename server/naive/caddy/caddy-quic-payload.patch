@@ -157,7 +157,15 @@
  // Destruct closes the underlying QUIC listener and its associated net.PacketConn.
 --- a/modules/caddyhttp/server.go
 +++ b/modules/caddyhttp/server.go
-@@ -360,6 +360,12 @@
+@@ -36,6 +36,7 @@
+ 	"go.uber.org/zap"
+ 	"go.uber.org/zap/zapcore"
+ 	"golang.org/x/net/http/httpguts"
++	"golang.org/x/sys/unix"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ 	"github.com/caddyserver/caddy/v2/modules/caddyevents"
+@@ -360,6 +361,12 @@
  	// response is written in that case, but some clients misbehave and
  	// don't perform a retry, so disabling 0-RTT can smooth it out.
  	Allow0RTT *bool `json:"allow_0rtt,omitempty"`
@@ -170,7 +178,7 @@
  
  	// If set, metrics observations will be enabled.
  	// This setting is EXPERIMENTAL and subject to change.
-@@ -1075,7 +1081,7 @@
+@@ -1075,7 +1082,7 @@
  		return fmt.Errorf("starting HTTP/3 QUIC listener: %v", err)
  	}
  	addr.Network = h3net
@@ -179,6 +187,83 @@
  	if err != nil {
  		return fmt.Errorf("starting HTTP/3 QUIC listener: %v", err)
  	}
+@@ -1127,6 +1134,13 @@
+ 		}
+ 	}
+ 
++	previousContext := server.ConnContext
++	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
++		if previousContext != nil {
++			ctx = previousContext(ctx, c)
++		}
++		return routerVPNHTTP2Context(ctx, c)
++	}
+ 	for _, f := range s.onShutdownFuncs {
+ 		server.RegisterOnShutdown(f)
+ 	}
+@@ -1669,3 +1683,62 @@
+ 	}
+ 	return h3Network, nil
+ }
++
++// The forward proxy has authenticated this CONNECT. A long download
++// can otherwise leave megabytes of unsent TCP data ahead of a second
++// stream on the same HTTP/2 connection. Use Linux write readiness to
++// limit only unsent data. Do not shrink the sender or receiver buffers.
++type routerVPNHTTP2Key struct{}
++type routerVPNHTTP2Socket struct {
++	tcp     *net.TCPConn
++	applied atomic.Bool
++}
++
++func routerVPNHTTP2Context(ctx context.Context, c net.Conn) context.Context {
++	if runtime.GOOS != "linux" {
++		return ctx
++	}
++	if enc, ok := c.(*tls.Conn); ok {
++		c = enc.NetConn()
++	}
++	tcp, ok := c.(*net.TCPConn)
++	if !ok || tcp == nil {
++		return ctx
++	}
++	peer, ok := tcp.RemoteAddr().(*net.TCPAddr)
++	if !ok || peer == nil || !(peer.IP.IsPrivate() || peer.IP.IsLoopback()) {
++		return ctx
++	}
++	return context.WithValue(ctx, routerVPNHTTP2Key{}, &routerVPNHTTP2Socket{tcp: tcp})
++}
++
++// RouterVPNAdmitHTTP2 applies only to an already accepted, authenticated
++// HTTP/2 tunnel on this server. The caller owns authentication and ACLs.
++func RouterVPNAdmitHTTP2(r *http.Request) {
++	if r == nil || r.Method != http.MethodConnect || r.TLS == nil || r.ProtoMajor != 2 || r.TLS.NegotiatedProtocol != "h2" {
++		return
++	}
++	s, ok := r.Context().Value(routerVPNHTTP2Key{}).(*routerVPNHTTP2Socket)
++	if !ok || s == nil || !s.applied.CompareAndSwap(false, true) {
++		return
++	}
++	raw, err := s.tcp.SyscallConn()
++	if err != nil {
++		return
++	}
++	_ = raw.Control(func(fd uintptr) {
++		const unsent = 128 << 10
++		before, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
++		if err == nil && (before == 0 || before > unsent) {
++			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, unsent)
++		}
++	})
++}
++
++func RouterVPNPrivateHTTP2(r *http.Request) bool {
++	if r == nil || r.Method != http.MethodConnect || r.ProtoMajor != 2 || r.TLS == nil || r.TLS.NegotiatedProtocol != "h2" {
++		return false
++	}
++	s, ok := r.Context().Value(routerVPNHTTP2Key{}).(*routerVPNHTTP2Socket)
++	return ok && s != nil && s.tcp != nil && s.applied.Load()
++}
 --- a/caddyconfig/httpcaddyfile/serveroptions.go
 +++ b/caddyconfig/httpcaddyfile/serveroptions.go
 @@ -39,6 +39,7 @@
