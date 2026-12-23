@@ -1193,9 +1193,269 @@ def patch_endpoint(source):
         raise ValueError("Partial WireGuard endpoint startup correction")
     return result
 
+# The receive queue has one producer per encrypted container, one
+# completion and one owner at a time. As in the AWG adapter, the TUN can
+# take already decrypted neighbours without growing the socket read.
+PRE_RETURN = GRO_MODULE
+RECEIVE_PATH = 'device/receive.go'
+GRO_MODULE = MODULE_OWNER.previous_module_copy(PRE_RETURN)
+GRO_MODULE['upgrade_from'] = (PRE_RETURN, RECEIVE_PATH)
+GRO_MODULE['guards'][RECEIVE_PATH] = 'aa66125dbedb8162844e1388a82d88b68ffcafe6'
+GRO_MODULE['patches'][RECEIVE_PATH] = ((
+'''type QueueInboundElementsContainer struct {
+	// filling is a one-shot barrier signaling decryption→receive
+	// handoff. RoutineReceiveIncoming calls Add(1) before sending the
+	// container down the decryption and inbound queues; RoutineDecryption
+	// calls Done after decrypting; RoutineSequentialReceiver calls Wait
+	// before reading the decrypted packets.
+	filling sync.WaitGroup''',
+'''// The producer locks before publishing. One decryption worker unlocks.
+// A nonblocking check can only acquire a completed container. The normal
+// consumer and the independent retirement drain both retain Wait.
+type routerVPNInboundGate struct{ sync.Mutex }
+
+func (g *routerVPNInboundGate) Wait() {
+	g.Lock()
+	g.Unlock()
+}
+
+type QueueInboundElementsContainer struct {
+	filling routerVPNInboundGate'''),
+('elemsContainer.filling.Add(1)', 'elemsContainer.filling.Lock()'),
+('elemsContainer.filling.Done()', 'elemsContainer.filling.Unlock()'),
+('''	bufs := make([][]byte, 0, maxBatchSize)
+
+	for elemsContainer := range peer.queue.inbound.c {
+		if elemsContainer == nil {
+			return
+		}
+		peer.processInboundContainer(elemsContainer, bufs[:0])
+	}
+}
+
+// processInboundContainer waits for the decryption routine to finish
+// filling elemsContainer, then writes the valid packets to the TUN
+// device and returns the container to the pool.
+//
+// scratch is a length-0 slice used to assemble the per-packet buffers
+// passed to tun.device.Write; its backing array is reused across calls.
+func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsContainer, scratch [][]byte) {
+	// Invariants from RoutineSequentialReceiver; all should be unreachable.
+	if len(scratch) != 0 || cap(scratch) == 0 {
+		panic(fmt.Sprintf("processInboundContainer: scratch must be empty with non-zero cap; got len=%d cap=%d",
+			len(scratch), cap(scratch)))
+	}
+	if cap(scratch) < len(elemsContainer.elems) {
+		panic(fmt.Sprintf("processInboundContainer: scratch cap %d < elems %d",
+			cap(scratch), len(elemsContainer.elems)))
+	}
+
+	device := peer.device
+	defer device.PutInboundElementsContainer(elemsContainer)
+
+	// Wait for RoutineDecryption to finish filling the container. After
+	// Wait returns we have happens-before with that goroutine and are the
+	// sole owner of the container until Put hands it back to the pool.
+	elemsContainer.filling.Wait()
+	elems := elemsContainer.elems''',
+'''	sink, _ := device.tun.device.(interface{ RouterVPNReadyReturnLimit() int })
+	bufs := make([][]byte, 0, max(maxBatchSize, 8))
+	var slots [8]*QueueInboundElementsContainer
+	var carry *QueueInboundElementsContainer
+	for {
+		first := carry
+		carry = nil
+		if first == nil {
+			first = <-peer.queue.inbound.c
+		}
+		if first == nil {
+			return
+		}
+		first.filling.Wait()
+		limit := 1
+		if sink != nil {
+			limit = min(len(slots), sink.RouterVPNReadyReturnLimit())
+		}
+		n, pending, end := routerVPNReadyInbound(first, peer.queue.inbound.c, limit, &slots)
+		carry = pending
+		for _, container := range slots[:n] {
+			bufs = peer.routerVPNAppendInbound(container, bufs)
+		}
+		if len(bufs) != 0 {
+			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
+			if err != nil && !device.isClosed() {
+				device.log.Errorf("Failed to write packets to TUN device: %v", err)
+			}
+		}
+		clear(bufs)
+		bufs = bufs[:0]
+		for i, container := range slots[:n] {
+			for _, elem := range container.elems {
+				device.PutMessageBuffer(elem.buffer)
+				device.PutInboundElement(elem)
+			}
+			device.PutInboundElementsContainer(container)
+			slots[i] = nil
+		}
+		if end {
+			return
+		}
+	}
+}
+
+// Never wait on, reorder or skip a busy head. The next ordinary cycle
+// owns it even when it wouldn't fit in the remaining space this time.
+func routerVPNReadyInbound(first *QueueInboundElementsContainer, q <-chan *QueueInboundElementsContainer, limit int, slots *[8]*QueueInboundElementsContainer) (int, *QueueInboundElementsContainer, bool) {
+	slots[0] = first
+	n := 1
+	free := limit - len(first.elems)
+	for n < len(slots) && free > 0 {
+		select {
+		case next := <-q:
+			if next == nil {
+				return n, nil, true
+			}
+			if !next.filling.TryLock() {
+				return n, next, false
+			}
+			next.filling.Unlock()
+			if len(next.elems) > free {
+				return n, next, false
+			}
+			slots[n] = next
+			n++
+			free -= len(next.elems)
+		default:
+			return n, nil, false
+		}
+	}
+	return n, nil, false
+}
+
+// Keep replay, source authorization, timer and accounting decisions
+// scoped to each original container before joining the TUN write.
+func (peer *Peer) routerVPNAppendInbound(elemsContainer *QueueInboundElementsContainer, scratch [][]byte) [][]byte {
+	if cap(scratch)-len(scratch) < len(elemsContainer.elems) {
+		panic(fmt.Sprintf("inbound buffer budget %d < elems %d", cap(scratch)-len(scratch), len(elemsContainer.elems)))
+	}
+	device := peer.device
+	elems := elemsContainer.elems'''),
+('''	if len(scratch) > 0 {
+		_, err := device.tun.device.Write(scratch, MessageTransportOffsetContent)
+		if err != nil && !device.isClosed() {
+			device.log.Errorf("Failed to write packets to TUN device: %v", err)
+		}
+	}
+	for _, elem := range elems {
+		device.PutMessageBuffer(elem.buffer)
+		device.PutInboundElement(elem)
+	}
+}''','''	return scratch
+}'''),
+)
+
+PORT_SHA = 'f410bad52c699e0108297dfb5122309889239d64'
+PORT_EDITS = (
+('''	"sync/atomic"''','''	"sync"
+	"sync/atomic"'''),
+('''func (e *Endpoint) WritePackets(packets [][]byte) error {''',
+'''// InputPackets copies every routed payload before it returns. Hold the
+// descriptors through any unmatched-packet processing and clear references
+// before returning the short vector to its pool.
+type routerVPNPortInput struct {
+	items [16]device.InputPacketRef
+	refs  [16]*device.InputPacketRef
+}
+
+var routerVPNPortInputs = sync.Pool{New: func() any { return new(routerVPNPortInput) }}
+
+func (b *routerVPNPortInput) release(n int) {
+	clear(b.items[:n])
+	clear(b.refs[:n])
+	routerVPNPortInputs.Put(b)
+}
+
+func (e *Endpoint) WritePackets(packets [][]byte) error {'''),
+('''	packetRefs := make([]*device.InputPacketRef, 0, len(packets))
+	refs := make([]device.InputPacketRef, len(packets))
+	packetSlices := make([][]byte, len(packets))''','''	var packetRefs []*device.InputPacketRef
+	var refs []device.InputPacketRef
+	if n := len(packets); n > 0 && n <= 16 && e.returnDevice != nil && e.returnDevice.RouterVPNReadyReturnLimit() > 1 {
+		group := routerVPNPortInputs.Get().(*routerVPNPortInput)
+		defer group.release(n)
+		packetRefs, refs = group.refs[:0:n], group.items[:n:n]
+	} else {
+		packetRefs = make([]*device.InputPacketRef, 0, n)
+		refs = make([]device.InputPacketRef, n)
+	}'''),
+('''		packetSlices[i] = packet
+		refs[i] = device.InputPacketRef{
+			Destination:  destination,
+			PacketSlices: packetSlices[i : i+1],''','''		refs[i] = device.InputPacketRef{
+			Destination:  destination,
+			PacketSlices: packets[i : i+1 : i+1],'''),
+('''func (d *returnDeviceWrapper) Write(bufs [][]byte, offset int) (int, error) {''',
+'''// Only the protected Linux TUN implementation finishes its entire
+// authenticated return synchronously and confirms the same writer.
+func (d *returnDeviceWrapper) RouterVPNReadyReturnLimit() int {
+	if s := d.state.Load(); s != nil && s.headroom == 10 {
+		if owner, ok := s.returnPath.(interface{ RouterVPNImmediateReturn(tun.Return) bool }); ok && owner.RouterVPNImmediateReturn(s.returnPath) {
+			return 8
+		}
+	}
+	return 1
+}
+
+type routerVPNPortBatch [8][]byte
+
+var routerVPNPortBatches = sync.Pool{New: func() any { return new(routerVPNPortBatch) }}
+
+func (b *routerVPNPortBatch) release(n int) {
+	clear(b[:n])
+	routerVPNPortBatches.Put(b)
+}
+
+func (d *returnDeviceWrapper) Write(bufs [][]byte, offset int) (int, error) {'''),
+('''	packets := make([][]byte, len(bufs))
+	for i, packet := range bufs {''','''	var packets [][]byte
+	if n := len(bufs); n <= 8 && d.RouterVPNReadyReturnLimit() > 1 && d.state.Load() == state {
+		group := routerVPNPortBatches.Get().(*routerVPNPortBatch)
+		defer group.release(n)
+		packets = group[:n:n]
+	} else {
+		packets = make([][]byte, n)
+	}
+	for i, packet := range bufs {'''),
+)
+
+def patch_port(s):
+    w = s
+    for old, new in reversed(PORT_EDITS):
+        if w.count(new) == 1:
+            w = w.replace(new, old, 1)
+    if blobsha(w.encode()) != PORT_SHA:
+        raise ValueError('Unexpected native WireGuard return port')
+    original = w
+    for old, new in PORT_EDITS:
+        if w.count(old) != 1:
+            raise ValueError('WireGuard return ownership changed')
+        w = w.replace(old, new, 1)
+    if s not in (original, w):
+        raise ValueError('Incomplete WireGuard return patch')
+    return w
+
+
 def prepare(vendor):
-    # The module owner verifies the vendor identity and the complete old
-    # dependency before replacing the sole changed file in its private copy.
+    # An existing exact pre-handshake copy must take its earlier verified
+    # timer upgrade before the separately verified receive-file update.
+    directory = Path(vendor) / PRE_RETURN['copy']
+    if directory.is_dir() and not directory.is_symlink() and directory.resolve() == directory:
+        try:
+            MODULE_OWNER.verify_tree(PRE_HANDSHAKE, directory)
+        except ValueError:
+            pass
+        else:
+            MODULE_OWNER.prepare(vendor, modules=(PRE_RETURN,))
     MODULE_OWNER.prepare(vendor, modules=(GRO_MODULE,))
     STACK.prepare(vendor)
     file=Path(vendor)/"transport/wireguard/client_bind.go"
@@ -1203,10 +1463,19 @@ def prepare(vendor):
     endpoint=file.with_name("endpoint.go")
     if endpoint.is_symlink():raise ValueError("WireGuard endpoint source is a symlink")
     endpoint_result=patch_endpoint(endpoint.read_text())
+    port=file.with_name("port.go")
+    if port.is_symlink() or not port.is_file() or not port.resolve().is_relative_to(Path(vendor).resolve()):
+        raise ValueError("Unsafe WireGuard return port")
+    port_result=patch_port(port.read_text())
     result=patch(file.read_text())
     file.write_text(result)
     endpoint.write_text(endpoint_result)
+    port.write_text(port_result)
     print("Verified WireGuard original bind lifecycle and connection publication")
 
 def verify(vendor):
     MODULE_OWNER.verify(vendor, modules=(GRO_MODULE,))
+    port=Path(vendor)/"transport/wireguard/port.go"
+    if (port.is_symlink() or not port.is_file() or not port.resolve().is_relative_to(Path(vendor).resolve())
+            or patch_port(port.read_text()) != port.read_text()):
+        raise ValueError("WireGuard return port is not the complete prepared source")

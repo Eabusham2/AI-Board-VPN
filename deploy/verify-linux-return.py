@@ -14,6 +14,10 @@ SUITES = [
      '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits)$', 7),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
      '^TestRouterVPNLoan', 4),
+    ('./transport/wireguard', 'transport/wireguard', ('port',),
+     '^TestDesktopPortReady', 2),
+    ('github.com/sagernet/wireguard-go/device', 'routervpn-patched-wireguard/device', ('queue',),
+     '^TestRouterVPNReadyReturn', 3),
 ]
 
 

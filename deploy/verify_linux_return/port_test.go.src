@@ -1,0 +1,87 @@
+package wireguard
+
+import (
+	"testing"
+
+	"github.com/sagernet/sing-tun"
+)
+
+type routerVPNReturnProbe struct {
+	enabled bool
+	got     int
+	order   []byte
+}
+
+func (x *routerVPNReturnProbe) ReturnHeadroom() int { return 10 }
+func (x *routerVPNReturnProbe) RouterVPNImmediateReturn(p tun.Return) bool {
+	return x.enabled && p == x
+}
+func (x *routerVPNReturnProbe) ReturnPackets(v [][]byte) [][]byte {
+	x.got++
+	for _, b := range v {
+		x.order = append(x.order, b[10])
+	}
+	return nil
+}
+func TestDesktopPortReadyBudget(t *testing.T) {
+	d := new(returnDeviceWrapper)
+	if d.RouterVPNReadyReturnLimit() != 1 {
+		t.Fatal("unowned endpoint widened")
+	}
+	probe := &routerVPNReturnProbe{}
+	state := &returnPathState{returnPath: probe, headroom: 10}
+	d.state.Store(state)
+	if d.RouterVPNReadyReturnLimit() != 1 {
+		t.Fatal("non-synchronous endpoint widened")
+	}
+	probe.enabled = true
+	if d.RouterVPNReadyReturnLimit() != 8 {
+		t.Fatal("ready pair disabled")
+	}
+	original := make([][]byte, 8)
+	for i := range original {
+		original[i] = make([]byte, 100)
+		original[i][16] = byte(i + 1)
+	}
+	if _, err := d.Write(original, 16); err != nil {
+		t.Fatal(err)
+	}
+	if probe.got != 1 || len(probe.order) != len(original) {
+		t.Fatal("incomplete batch")
+	}
+	for i, x := range probe.order {
+		if int(x) != i+1 || original[i][16] != x {
+			t.Fatal("mutated packet or order")
+		}
+	}
+	d.state.Store(nil)
+	if d.RouterVPNReadyReturnLimit() != 1 {
+		t.Fatal("stale owner")
+	}
+}
+
+type routerVPNDiscardReturn struct{}
+
+func (*routerVPNDiscardReturn) ReturnHeadroom() int                          { return 10 }
+func (x *routerVPNDiscardReturn) RouterVPNImmediateReturn(p tun.Return) bool { return x == p }
+func (*routerVPNDiscardReturn) ReturnPackets(v [][]byte) [][]byte            { return nil }
+func TestDesktopPortReadyReuse(t *testing.T) {
+	d := new(returnDeviceWrapper)
+	d.state.Store(&returnPathState{returnPath: &routerVPNDiscardReturn{}, headroom: 10})
+	frames := make([][]byte, 4)
+	for i := range frames {
+		frames[i] = make([]byte, 1440)
+	}
+	before := testing.AllocsPerRun(500, func() {
+		_, e := d.Write(frames, 16)
+		if e != nil {
+			panic(e)
+		}
+	})
+	t.Logf("four-frame vector allocations %.3f", before)
+	// Race builds can deliberately discard pool entries. The old
+	// path allocated at least one entire vector on every call.
+	if before >= 1 {
+		t.Fatalf("still allocating an entire vector on each return: %v", before)
+	}
+}

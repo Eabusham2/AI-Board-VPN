@@ -1,0 +1,122 @@
+package device
+
+import (
+	"testing"
+	"time"
+)
+
+func readyGroup(n int) *QueueInboundElementsContainer {
+	return &QueueInboundElementsContainer{elems: make([]*QueueInboundElement, n)}
+}
+
+func TestRouterVPNReadyReturnHead(t *testing.T) {
+	first, second, busy, after := readyGroup(2), readyGroup(1), readyGroup(3), readyGroup(1)
+	ch := make(chan *QueueInboundElementsContainer, 4)
+	busy.filling.Lock()
+	ch <- second
+	ch <- busy
+	ch <- after
+	ch <- nil
+	done := make(chan struct{})
+	var slots [8]*QueueInboundElementsContainer
+	go func() {
+		defer close(done)
+		n, next, end := routerVPNReadyInbound(first, ch, 8, &slots)
+		if end || next != busy || n != 2 || slots[0] != first || slots[1] != second || len(ch) != 2 {
+			t.Error("pending head was waited on, skipped or consumed")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		busy.filling.Unlock()
+		<-done
+		t.Fatal("waited for unrelated work")
+	}
+	busy.filling.Unlock()
+	busy.filling.Wait()
+	n, next, end := routerVPNReadyInbound(busy, ch, 8, &slots)
+	if n != 2 || next != nil || !end || slots[0] != busy || slots[1] != after || len(ch) != 0 {
+		t.Fatal("lost pending head or stop")
+	}
+}
+func TestRouterVPNReadyReturnCapacity(t *testing.T) {
+	for _, limit := range []int{0, 1, 4, 6, 7, 8, 32} {
+		first, second, third := readyGroup(4), readyGroup(4), readyGroup(1)
+		ch := make(chan *QueueInboundElementsContainer, 4)
+		ch <- second
+		ch <- third
+		var slots [8]*QueueInboundElementsContainer
+		n, next, stop := routerVPNReadyInbound(first, ch, limit, &slots)
+		if stop || slots[0] != first {
+			t.Fatal("first record missing")
+		}
+		if limit <= 4 && (n != 1 || next != nil || len(ch) != 2) {
+			t.Fatal("consumed a full queue")
+		}
+		if limit > 4 && limit < 8 && (n != 1 || next != second || len(ch) != 1) {
+			t.Fatal("split a container")
+		}
+		if limit == 8 && (n != 2 || next != nil || slots[1] != second || len(ch) != 1) {
+			t.Fatal("ready pair unavailable")
+		}
+		if limit == 32 && (n != 3 || next != nil || slots[2] != third || len(ch) != 0) {
+			t.Fatal("lost final container")
+		}
+	}
+}
+func TestRouterVPNReadyReturnOrdering(t *testing.T) {
+	// Exercise the concurrent producer, completion and receiver, including
+	// completion of later containers while the front one is still busy.
+	ch := make(chan *QueueInboundElementsContainer, 8)
+	list := make([]*QueueInboundElementsContainer, 512)
+	for i := range list {
+		list[i] = readyGroup(1 + i%4)
+		list[i].filling.Lock()
+	}
+	go func() {
+		for i := range list {
+			ch <- list[i]
+		}
+		ch <- nil
+	}()
+	go func() {
+		for i := len(list) - 1; i >= 0; i-- {
+			v := list[i]
+			v.elems[0] = &QueueInboundElement{counter: uint64(i + 1)}
+			v.filling.Unlock()
+		}
+	}()
+	var slots [8]*QueueInboundElementsContainer
+	var carry *QueueInboundElementsContainer
+	observed := 0
+	for {
+		first := carry
+		if first == nil {
+			first = <-ch
+		}
+		if first == nil {
+			break
+		}
+		first.filling.Wait()
+		n, next, stop := routerVPNReadyInbound(first, ch, 8, &slots)
+		carry = next
+		total := 0
+		for _, v := range slots[:n] {
+			if v != list[observed] || v.elems[0].counter != uint64(observed+1) {
+				t.Fatal("unpublished or reordered data")
+			}
+			total += len(v.elems)
+			observed++
+		}
+		if total > 8 || n == 0 {
+			t.Fatal("handoff size", total)
+		}
+		if stop {
+			break
+		}
+	}
+	if observed != len(list) {
+		t.Fatal("missing data")
+	}
+}
