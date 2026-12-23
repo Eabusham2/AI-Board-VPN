@@ -238,6 +238,30 @@ PATCHES = ((NAME_OLD, NAME_NEW), (OLD, NEW), (DIAL_OLD, DIAL_NEW),
            (DNS_UDP_OLD, DNS_UDP_NEW),
            (DIAL_CANCEL_OLD, DIAL_CANCEL_NEW),
            (STREAM_CONTEXT_OLD, STREAM_CONTEXT_NEW))
+PREVIOUS_NAIVE_SOURCE = 'c574dfdef9797aa2f89776538455d2ab340c3ec5f2e8a26759e5f3d8ddcb15db'
+PREVIOUS_PATCHES = PATCHES
+PATCHES += (
+    (b'\tN "github.com/sagernet/sing/common/network"\n', b'\tN "github.com/sagernet/sing/common/network"\n\t"github.com/sagernet/sing/common/task"\n'),
+    (b'\t\t\t_ = bufio.CopyPacketConn(relayContext, packetConn, pipePacketConn)\n', b'''			if reader, ok := conn.(interface {
+				RouterVPNNaiveReceive(context.Context, net.Conn, net.Conn) func() error
+			}); ok {
+				if receive := reader.RouterVPNNaiveReceive(relayContext, conn, pipeConn.(net.Conn)); receive != nil {
+					// Match CopyPacketConn's two workers, fail-fast, and
+					// endpoint retirement. Keep the upload path unchanged.
+					var group task.Group
+					group.Append("upload", func(context.Context) error { return receive() })
+					group.Append("download", func(context.Context) error {
+						return common.Error(bufio.CopyPacket(packetConn, pipePacketConn))
+					})
+					group.Cleanup(func() { common.Close(packetConn, pipePacketConn) })
+					group.FastFail()
+					_ = group.Run(relayContext)
+					return
+				}
+			}
+			_ = bufio.CopyPacketConn(relayContext, packetConn, pipePacketConn)
+'''),
+)
 STREAM_PATCHES = (
     (b'\tvar headerArrayPtr uintptr\n\tvar cStringBacking [][]byte // Keep C string backing slices alive\n\n\theaderLen := len(headers)\n',
      b'\theaderLen := len(headers)\n'),
@@ -287,9 +311,9 @@ def inputs():
     return [Path(__file__).resolve(), *(ROOT / 'mobile/naive' / name for name in TEMPLATES)]
 
 
-def transform(relative, raw, *, reverse=False):
+def transform(relative, raw, *, reverse=False, prior=False):
     if relative == SOURCE:
-        digest, patches = SOURCE_SHA256, PATCHES
+        digest, patches = SOURCE_SHA256, PREVIOUS_PATCHES if prior else PATCHES
     elif relative == STREAM_SOURCE:
         digest, patches = STREAM_SHA256, STREAM_PATCHES
     elif relative == COMPLETION_SOURCE:
@@ -350,7 +374,9 @@ def verify_tree(directory, *, allow_previous_completion=False):
             if raw != generated[name]:
                 raise ValueError('Prepared Cronet literal helper differs from its exact source')
         else:
-            if allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == COMPLETION_SHA256:
+            if allow_previous_completion and name == SOURCE and hashlib.sha256(raw).hexdigest() == PREVIOUS_NAIVE_SOURCE:
+                original = transform(name, raw, reverse=True, prior=True)
+            elif allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == COMPLETION_SHA256:
                 original = raw
             else:
                 original = transform(name, raw, reverse=True)
@@ -427,13 +453,30 @@ def prepare(vendor):
     module_plan(vendor)
     target = vendor/COPY
     if target.exists() or target.is_symlink():
-        # Admit only the exact previous whole-module copy before this one-file upgrade.
-        verify_tree(target, allow_previous_completion=True)
-        completion = target/COMPLETION_SOURCE
-        previous = completion.read_bytes()
-        if hashlib.sha256(previous).hexdigest() == COMPLETION_SHA256:
-            completion.write_bytes(transform(COMPLETION_SOURCE, previous))
-        verify_tree(target)
+        records = verify_tree(target, allow_previous_completion=True)
+        edits = {}
+        for name, prior in ((SOURCE, PREVIOUS_NAIVE_SOURCE), (COMPLETION_SOURCE, COMPLETION_SHA256)):
+            if records[name] == prior:
+                path = target / name
+                old = path.read_bytes()
+                if hashlib.sha256(old).hexdigest() != prior:
+                    raise ValueError('Cronet input changed during preparation')
+                origin = transform(name, old, reverse=True, prior=True) if name == SOURCE else old
+                edits[path] = (old, transform(name, origin))
+        written = []
+        try:
+            for path, (old, new) in edits.items():
+                if path.is_symlink() or path.stat().st_nlink != 1 or path.read_bytes() != old:
+                    raise ValueError('Cronet upgrade lost its original input')
+                path.write_bytes(new)
+                written.append(path)
+            verify_tree(target)
+        except BaseException:
+            for path in reversed(written):
+                old, new = edits[path]
+                if not path.is_symlink() and path.stat().st_nlink == 1 and path.read_bytes() == new:
+                    path.write_bytes(old)
+            raise
     else:
         info = json.loads(subprocess.check_output(['go', 'mod', 'download', '-json', MODULE+'@'+VERSION], cwd=vendor, text=True))
         if info.get('Path') != MODULE or info.get('Version') != VERSION or info.get('Sum') != SUM or info.get('Error'):

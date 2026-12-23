@@ -15,8 +15,8 @@ import (
 // Keep segment metadata in the same quarantine as the payload, never on a
 // DNS socket or an adapter that could switch back to plain ReadFrom.
 type desktopUDPGRO struct {
-	control [desktopFixedWidth][128]byte
-	stride  [desktopFixedWidth]int
+	control [desktopKernelReadWidth][128]byte
+	stride  [desktopKernelReadWidth]int
 	offset  int
 	scalar  bool
 }
@@ -79,7 +79,7 @@ func (r *desktopFixedReader) checkReadDeadline(s *desktopSocket) error {
 func (r *desktopFixedReader) take() (netip.AddrPort, []byte) {
 	i := r.head
 	source := r.sender()
-	data := r.wire[i][:r.frames[i].size]
+	data := r.record(i)[:r.frames[i].size]
 	if g := r.gro; g != nil {
 		data = data[g.offset:]
 		if stride := g.stride[i]; source == r.peer && stride > 0 && len(data) > stride {

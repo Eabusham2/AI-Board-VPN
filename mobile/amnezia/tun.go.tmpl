@@ -2,6 +2,7 @@ package routervpnamnezia
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
 	"runtime"
@@ -185,40 +186,75 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 // read size and the ordinary non-Linux handoff stay unchanged.
 const readyReturnLimit = 8 * peerReceiveLimit
 
-// sing-tun v0.9.3 coalesces only into an existing buffer. Reserve space
-// on the first TCP frame of each flow, never on a lone frame. The pinned
-// writer subtracts the virtio prefix again from a post-prefix slice.
-// This is storage planning only. sing-tun still checks every header,
-// checksum, segment boundary and ECN bit before joining anything.
+// sing-tun can merge into an existing packet only when its backing store
+// has room. One connection can supply several independent runs in the
+// same write. Plan space for each run, even after a push or a CE mark.
+// This is only a storage estimate. sing-tun retains all its actual packet,
+// checksum, segment, ordering and ECN checks.
 func tcpReturnTailroom(buffers [][]byte, offset, headroom int) (extra [readyReturnLimit]int) {
-	if runtime.GOOS != "linux" || headroom != 10 || offset < 0 ||
-		len(buffers) < 2 || len(buffers) > readyReturnLimit {
+	if runtime.GOOS != "linux" || headroom != 10 || offset < 0 || len(buffers) < 2 || len(buffers) > readyReturnLimit {
 		return
 	}
-	var keys [readyReturnLimit][]byte
+	type part struct {
+		addresses, options []byte
+		next               uint32
+		ack                uint32
+		class              uint16
+		ttl                byte
+		head               int
+		canAppend          bool
+	}
+	var prior [readyReturnLimit]part
 	for i, frame := range buffers {
 		if offset > len(frame) || len(frame)-offset > 1500 {
 			return [readyReturnLimit]int{}
 		}
 		p := frame[offset:]
-		var key []byte
+		current := &prior[i]
+		current.head = i
+		var tcp []byte
 		switch {
 		case len(p) > 40 && p[0] == 0x45 && p[9] == 6:
-			key = p[12:24] // IPv4 addresses and both ports
+			current.addresses = p[12:24]
+			current.class = uint16(p[1]) | uint16(p[6]&0xe0)<<8
+			current.ttl = p[8]
+			tcp = p[20:]
 		case len(p) > 60 && p[0]>>4 == 6 && p[6] == 6:
-			key = p[8:44] // IPv6 without extension headers
+			current.addresses = p[8:44]
+			current.class = binary.BigEndian.Uint16(p[:2]) >> 4
+			current.ttl = p[7]
+			tcp = p[40:]
 		default:
 			continue
 		}
-		keys[i] = key
-		for j, first := range keys[:i] {
-			if bytes.Equal(first, key) {
-				if extra[j] == 0 {
-					extra[j] = headroom
-				}
-				extra[j] += len(p)
-				break
+		h := int(tcp[12]>>4) * 4
+		if h < 20 || h >= len(tcp) || (tcp[13] != 0x10 && tcp[13] != 0x18) {
+			continue
+		}
+		current.options = tcp[20:h]
+		current.ack = binary.BigEndian.Uint32(tcp[8:12])
+		seq := binary.BigEndian.Uint32(tcp[4:8])
+		current.next = seq + uint32(len(tcp)-h)
+		current.canAppend = tcp[13] == 0x10
+		for j := i - 1; j >= 0; j-- {
+			prev := &prior[j]
+			if !bytes.Equal(current.addresses, prev.addresses) {
+				continue
 			}
+			if prev.canAppend && prev.next == seq && prev.ack == current.ack &&
+				prev.class == current.class && prev.ttl == current.ttl &&
+				len(frame) <= len(buffers[j]) && bytes.Equal(prev.options, current.options) {
+				first := prev.head
+				current.head = first
+				if extra[first] == 0 {
+					extra[first] = headroom
+				}
+				extra[first] += len(p)
+				if len(frame) < len(buffers[j]) {
+					current.canAppend = false
+				}
+			}
+			break
 		}
 	}
 	return

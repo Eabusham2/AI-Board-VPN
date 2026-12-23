@@ -1,0 +1,249 @@
+//go:build linux && !android && (arm64 || amd64)
+
+package mobiletor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func naiveLocalPair(t *testing.T, kind int) (*net.UnixConn, *net.UnixConn) {
+	t.Helper()
+	fd, e := unix.Socketpair(unix.AF_UNIX, kind|unix.SOCK_CLOEXEC, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	open := func(n int) *net.UnixConn {
+		f := os.NewFile(uintptr(n), "local")
+		conn, e := net.FileConn(f)
+		_ = f.Close()
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return conn.(*net.UnixConn)
+	}
+	return open(fd[0]), open(fd[1])
+}
+func naiveTestSocket(t *testing.T) *net.UDPConn {
+	t.Helper()
+	s, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if e = s.SetDeadline(time.Now().Add(3 * time.Second)); e != nil {
+		t.Fatal(e)
+	}
+	return s
+}
+func naiveTestReceiver(t *testing.T, up *net.UDPConn, peer netip.AddrPort) (*desktopConnectedPacket, *DesktopLinuxSocketPolicy) {
+	t.Helper()
+	policy := new(DesktopLinuxSocketPolicy)
+	c := fixedBurstSocket(t.Context(), policy, up, up.LocalAddr().(*net.UDPAddr).AddrPort(), peer)
+	s := c.packet.socket
+	t.Cleanup(s.cancel)
+	policy.owner, policy.capture = s.broker.owner, s.broker.capture
+	s.broker.source = policy
+	policy.current.Store(true)
+	policy.observed.Store(time.Now().UnixMilli())
+	policy.options = DesktopLinuxSocketOptions{BufferTunnelUDP: true, UnwrappedTunnelUDP: true, NaiveH3UDP: true, PressurePeer: peer, ProxyBatchPeer: peer}
+	raw, e := up.SyscallConn()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if peer.Addr().IsLoopback() {
+		// Socket-pair traffic stays on loopback. The production installer
+		// rejects loopback peers, checked separately with a literal test peer.
+		c.packet.installFixedReader(raw, peer)
+	} else {
+		policy.prepareProxyReads(c.packet, raw)
+	}
+	return c, policy
+}
+
+func TestNaiveReceiveOwner(t *testing.T) {
+	up := naiveTestSocket(t)
+	peer := netip.MustParseAddrPort("192.0.2.47:443")
+	c, policy := naiveTestReceiver(t, up, peer)
+	pipe, _ := naiveLocalPair(t, unix.SOCK_DGRAM)
+	tcp, _ := naiveLocalPair(t, unix.SOCK_STREAM)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	accept := func() bool { return c.RouterVPNNaiveReceive(ctx, c, pipe) != nil }
+	if !accept() {
+		t.Fatal("eligible protected socket pair rejected")
+	}
+	if c.RouterVPNNaiveReceive(ctx, c, tcp) != nil || c.RouterVPNNaiveReceive(ctx, c, up) != nil || c.RouterVPNNaiveReceive(ctx, up, pipe) != nil {
+		t.Fatal("other owner")
+	}
+	o := policy.options
+	for _, change := range []func(*DesktopLinuxSocketOptions){
+		func(p *DesktopLinuxSocketOptions) { p.NaiveH3UDP = false },
+		func(p *DesktopLinuxSocketOptions) { p.HostProtectionOff = true },
+		func(p *DesktopLinuxSocketOptions) { p.UnwrappedTunnelUDP = false },
+		func(p *DesktopLinuxSocketOptions) { p.PressurePeer = netip.AddrPort{} },
+		func(p *DesktopLinuxSocketOptions) { p.ProxyBatchPeer = netip.AddrPort{} },
+		func(p *DesktopLinuxSocketOptions) { p.PhysicalBatchPeer = peer },
+	} {
+		policy.options = o
+		change(&policy.options)
+		if accept() {
+			t.Fatal("wrong peer or policy admitted")
+		}
+	}
+	policy.options = o
+	policy.current.Store(false)
+	if accept() {
+		t.Fatal("retired owner")
+	}
+	policy.current.Store(true)
+	cancel()
+	if accept() {
+		t.Fatal("cancelled context")
+	}
+}
+
+func TestNaiveReceivePacketOrder(t *testing.T) {
+	up, server, other := naiveTestSocket(t), naiveTestSocket(t), naiveTestSocket(t)
+	pipe, engine := naiveLocalPair(t, unix.SOCK_DGRAM)
+	c, _ := naiveTestReceiver(t, up, server.LocalAddr().(*net.UDPAddr).AddrPort())
+	pump := c.RouterVPNNaiveReceive(t.Context(), c, pipe)
+	if pump == nil {
+		t.Fatal("missing pair")
+	}
+	dst := up.LocalAddr().(*net.UDPAddr)
+	quit := make(chan error, 1)
+	write := func(s *net.UDPConn, data []byte) {
+		n, e := s.WriteToUDP(data, dst)
+		if e != nil || n != len(data) {
+			t.Fatal(n, e)
+		}
+	}
+	payload := func(i int) []byte {
+		return bytes.Repeat([]byte{byte(i)}, []int{1, 3, 32, 1376, 1452, 8, 4119, 119}[i%8])
+	}
+	for start := 0; start < 96; start += 8 {
+		write(other, []byte("foreign"))
+		for i := start; i < start+8; i++ {
+			write(server, payload(i))
+		}
+		if start == 0 {
+			go func() { quit <- pump() }()
+		}
+		for i := start; i < start+8; i++ {
+			var data [65535]byte
+			n, e := engine.Read(data[:])
+			if e != nil || !bytes.Equal(data[:n], payload(i)) {
+				t.Fatalf("datagram %d, %d bytes, %v", i, n, e)
+			}
+		}
+	}
+	c.packet.socket.cancel()
+	_ = up.SetReadDeadline(time.Now())
+	select {
+	case err := <-quit:
+		if err == nil {
+			t.Fatal("missing closure")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("receiver did not retire")
+	}
+}
+
+type naiveWriteSteps struct{ syscall.RawConn }
+
+func (naiveWriteSteps) Write(f func(uintptr) bool) error {
+	for range 12 {
+		if f(0) {
+			return nil
+		}
+	}
+	return errors.New("writer did not yield")
+}
+func TestNaiveReceivePartial(t *testing.T) {
+	for _, name := range []string{"again", "declined", "revoked", "short", "error", "zero"} {
+		pipe, rx := naiveLocalPair(t, unix.SOCK_DGRAM)
+		packets := [][]byte{[]byte("a"), []byte("bc"), []byte("def"), []byte("ghij")}
+		sizes := []int{1, 2, 3, 4}
+		live := true
+		calls := 0
+		send := func(_ uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+			calls++
+			if calls == 1 {
+				m[0].size = 1
+				if name == "revoked" {
+					live = false
+				}
+				return 1, 0
+			}
+			if len(m) != 3 || m[0].header.Iov.Base != &packets[1][0] {
+				t.Fatal("prefix replayed")
+			}
+			switch name {
+			case "again":
+				if calls == 2 {
+					return -1, unix.EAGAIN
+				}
+				if calls == 3 {
+					return -1, unix.EINTR
+				}
+			case "declined":
+				return -1, unix.ENOSYS
+			case "error":
+				return -1, unix.EIO
+			case "short":
+				return 1, 0
+			case "zero":
+				return 0, 0
+			}
+			for i := range m {
+				m[i].size = uint32(i + 2)
+			}
+			return len(m), 0
+		}
+		e := sendNaiveReady(naiveWriteSteps{}, pipe, packets, sizes, func() bool { return live }, send)
+		switch name {
+		case "revoked":
+			if !errors.Is(e, net.ErrClosed) || calls != 1 {
+				t.Fatal(e, calls)
+			}
+		case "error":
+			if !errors.Is(e, unix.EIO) {
+				t.Fatal(e)
+			}
+		case "short", "zero":
+			if !errors.Is(e, io.ErrShortWrite) {
+				t.Fatal(e)
+			}
+		case "again":
+			if e != nil || calls != 4 {
+				t.Fatal(e, calls)
+			}
+		case "declined":
+			if e != nil {
+				t.Fatal(e)
+			}
+			for i := 1; i < 4; i++ {
+				var b [64]byte
+				n, err := rx.Read(b[:])
+				if err != nil || !bytes.Equal(b[:n], packets[i]) {
+					t.Fatal(err, n, i)
+				}
+			}
+		}
+	}
+}

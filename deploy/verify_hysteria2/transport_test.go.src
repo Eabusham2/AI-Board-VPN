@@ -97,6 +97,34 @@ func TestRouterVPNDesktopDrainedCredit(t *testing.T) {
 }
 
 func TestRouterVPNDesktopEarlyRefill(t *testing.T) {
+	// A 256 KiB grant drained at 256 KiB per 6 ms has only 224 KiB left
+	// when a refill is first requested. Preserve that throughput without
+	// admitting an unbounded stream or overriding the connection budget.
+	for _, mode := range []string{"drain", "queued", "denied", "slow"} {
+		stats := &utils.RTTStats{}
+		stats.UpdateRTT(3*time.Millisecond, 0)
+		stats.UpdateRTT(23*time.Millisecond, 0)
+		start := monotime.Now()
+		flag := new(atomic.Bool)
+		flag.Store(true)
+		ctrl := &receiveFlowController{rttStats: stats, epochStartTime: start, bytesRead: 192 << 10, highestReceived: 192 << 10, receiveWindow: 256 << 10, receiveWindowSize: 256 << 10, maxReceiveWindowSize: 8 << 20, routerVPNAdaptive: true, routerVPNShared: flag}
+		if mode == "queued" {
+			ctrl.highestReceived = 240 << 10
+		}
+		if mode == "slow" {
+			stats.UpdateRTT(180*time.Millisecond, 0)
+		}
+		ctrl.allowWindowIncrease = func(n protocol.ByteCount) bool { return mode != "denied" }
+		end := ctrl.getWindowUpdate(start.Add(4500 * time.Microsecond))
+		expect := protocol.ByteCount(256 << 10)
+		if mode == "drain" {
+			expect += (expect + 6) / 7
+		}
+		if ctrl.receiveWindowSize != expect || end != ctrl.bytesRead+expect {
+			t.Fatal(mode, ctrl.receiveWindowSize, expect)
+		}
+	}
+
 	const initial = 256 << 10
 	for _, name := range []string{"drained", "single", "plain", "connection", "pending", "no-sample", "long", "small", "large"} {
 		stats := &utils.RTTStats{}

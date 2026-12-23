@@ -13,7 +13,7 @@ SUITES = [
     ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),
      '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits)$', 7),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
-     '^TestRouterVPNLoan', 4),
+     '^TestRouterVPNLoan', 5),
     ('./transport/wireguard', 'transport/wireguard', ('port',),
      '^TestDesktopPortReady', 2),
     ('github.com/sagernet/wireguard-go/device', 'routervpn-patched-wireguard/device', ('queue',),

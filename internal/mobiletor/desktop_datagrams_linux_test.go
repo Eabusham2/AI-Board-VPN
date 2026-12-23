@@ -89,15 +89,18 @@ func (r *desktopFixedReader) group(good bool) {
 		copy(a[4:8], addr[:])
 		r.frames[i].header.Namelen = unix.SizeofSockaddrInet4
 		r.frames[i].size = 3
-		copy(r.wire[i][:], []byte{0xff, byte(i), 0x81})
+		copy(r.record(i), []byte{0xff, byte(i), 0x81})
 	}
 }
 func fixedCheckClean(t *testing.T, r *desktopFixedReader) {
 	if r.head != 0 || r.end != 0 {
 		t.Fatal("unclaimed")
 	}
-	for i := range r.wire {
-		if r.names[i] != [unix.SizeofSockaddrInet6]byte{} || r.wire[i] != [65535]byte{} {
+	for i := range r.frames {
+		if i >= desktopFixedWidth && r.overflow == nil {
+			continue
+		}
+		if r.names[i] != [unix.SizeofSockaddrInet6]byte{} || *(*[65535]byte)(r.record(i)) != [65535]byte{} {
 			t.Fatal("retained private bytes")
 		}
 	}
@@ -502,5 +505,59 @@ func TestFixedSendRealLinux(t *testing.T) {
 			t.Fatal(err)
 		}
 		rx.Close()
+	}
+}
+
+func TestFixedModelKernelBurst(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		c, r, udp, raw := fixedTransfer(t)
+		packets, sizes := fixedOutputSlots()
+		calls := 0
+		raw.load = func() error {
+			calls++
+			if calls <= 2 && r.limit != 4 || calls == 3 && r.limit != 8 {
+				t.Fatal("incorrect kernel width", calls, r.limit)
+			}
+			r.group(true)
+			if calls == 4 {
+				r.end = 1
+				for i := 1; i < r.limit; i++ {
+					clear(r.record(i))
+					clear(r.names[i][:])
+				}
+			}
+			return nil
+		}
+		for step := 0; step < 3; step++ {
+			if n, e := r.read(t.Context(), c.packet, udp, packets, sizes); n != 4 || e != nil {
+				t.Fatal(n, e)
+			}
+		}
+		if calls != 3 || r.head != 4 || r.end != 8 {
+			t.Fatal("ready suffix was discarded or waited on")
+		}
+		if revoke {
+			c.packet.socket.mu.Lock()
+			c.packet.socket.closing = true
+			c.packet.socket.mu.Unlock()
+			n, e := r.read(t.Context(), c.packet, udp, packets, sizes)
+			if n != 0 || !errors.Is(e, net.ErrClosed) {
+				t.Fatal("revocation ignored", n, e)
+			}
+		} else {
+			n, e := r.read(t.Context(), c.packet, udp, packets, sizes)
+			if n != 4 || e != nil || calls != 3 {
+				t.Fatal("unnecessary read", n, e, calls)
+			}
+			for i := range n {
+				if sizes[i] != 3 || packets[i][1] != byte(4+i) {
+					t.Fatal("duplicate or reordered suffix")
+				}
+			}
+			if n, e := r.read(t.Context(), c.packet, udp, packets, sizes); n != 1 || e != nil || r.readWidth(32, 4) != 4 {
+				t.Fatal("sparse traffic still using wider vector")
+			}
+		}
+		fixedCheckClean(t, r)
 	}
 }

@@ -27,14 +27,21 @@ type desktopFixedMessage struct {
 
 const desktopFixedWidth = 4
 
+// A routed Linux interface may deliver one encrypted record per receive
+// instead of a GRO group. Drain only immediately available kernel records.
+// The consumer still owns at most four records per call.
+const desktopKernelReadWidth = 2 * desktopFixedWidth
+
 type desktopFixedReader struct {
-	peer    netip.AddrPort
-	raw     syscall.RawConn
-	receive func(uintptr) bool
-	frames  [desktopFixedWidth]desktopFixedMessage
-	iov     [desktopFixedWidth]unix.Iovec
-	names   [desktopFixedWidth][unix.SizeofSockaddrInet6]byte
-	wire    [desktopFixedWidth][65535]byte
+	peer      netip.AddrPort
+	raw       syscall.RawConn
+	receive   func(uintptr) bool
+	frames    [desktopKernelReadWidth]desktopFixedMessage
+	iov       [desktopKernelReadWidth]unix.Iovec
+	names     [desktopKernelReadWidth][unix.SizeofSockaddrInet6]byte
+	wire      [desktopFixedWidth][65535]byte
+	overflow  *[desktopFixedWidth][65535]byte
+	fullReads uint8
 
 	head, end, limit int
 	errno            syscall.Errno
@@ -73,10 +80,41 @@ func (r *desktopFixedReader) poll(fd uintptr) bool {
 	}
 }
 
+func (r *desktopFixedReader) record(i int) []byte {
+	if i < desktopFixedWidth {
+		return r.wire[i][:]
+	}
+	return r.overflow[i-desktopFixedWidth][:]
+}
+
+func (r *desktopFixedReader) wipe() {
+	clear(r.wire[:])
+	if r.overflow != nil {
+		clear(r.overflow[:])
+	}
+	clear(r.names[:])
+	r.fullReads = 0
+	r.end, r.head = 0, 0
+	if r.gro != nil {
+		r.gro.offset = 0
+	}
+}
+
+func (r *desktopFixedReader) readWidth(left, width int) int {
+	if width == desktopFixedWidth && r.fullReads >= 2 && left > width {
+		if r.overflow == nil {
+			r.overflow = new([desktopFixedWidth][65535]byte)
+		}
+		return min(left, desktopKernelReadWidth)
+	}
+	return min(left, width)
+}
+
 func (r *desktopFixedReader) fill(limit int) error {
 	r.head, r.end, r.limit, r.errno = 0, 0, min(limit, len(r.frames)), 0
 	for i := range r.limit {
-		r.iov[i] = unix.Iovec{Base: &r.wire[i][0], Len: uint64(len(r.wire[i]))}
+		storage := r.record(i)
+		r.iov[i] = unix.Iovec{Base: &storage[0], Len: uint64(len(storage))}
 		r.frames[i] = desktopFixedMessage{header: unix.Msghdr{
 			Name: &r.names[i][0], Namelen: uint32(len(r.names[i])), Iov: &r.iov[i], Iovlen: 1,
 		}}
@@ -102,7 +140,7 @@ func (r *desktopFixedReader) fill(limit int) error {
 	}
 	for i := range r.end {
 		m := &r.frames[i]
-		if m.size > uint32(len(r.wire[i])) || m.header.Flags&unix.MSG_TRUNC != 0 {
+		if m.size > uint32(len(r.record(i))) || m.header.Flags&unix.MSG_TRUNC != 0 {
 			return errors.New("invalid protected UDP receive length")
 		}
 		if r.gro != nil {
@@ -110,6 +148,22 @@ func (r *desktopFixedReader) fill(limit int) error {
 				return err
 			}
 		}
+	}
+	// Return to the original width on a short read or when the kernel
+	// is already supplying coalesced datagrams.
+	full := r.limit >= desktopFixedWidth && r.end == r.limit
+	if r.gro != nil {
+		for _, stride := range r.gro.stride[:r.end] {
+			if stride != 0 {
+				full = false
+				break
+			}
+		}
+	}
+	if full {
+		r.fullReads = min(r.fullReads+1, 2)
+	} else {
+		r.fullReads = 0
 	}
 	return nil
 }
@@ -235,7 +289,7 @@ func (c *desktopConnectedPacket) fixedSocket(ctx context.Context, exact net.Conn
 
 func (r *desktopFixedReader) erase() {
 	for i := 0; i < r.end; i++ {
-		clear(r.wire[i][:r.frames[i].size])
+		clear(r.record(i)[:r.frames[i].size])
 		clear(r.names[i][:])
 	}
 	if r.gro != nil {
@@ -246,7 +300,7 @@ func (r *desktopFixedReader) erase() {
 
 // The kernel-facing socket is unconnected. Quarantine every record, filter
 // each source, and sample queue pressure at the original packet cadence.
-// Only a GRO suffix may span calls. Each returned packet is authorized anew.
+// A ready suffix stays quarantined. Each returned packet is authorized anew.
 func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int) (int, error) {
 	s := p.socket
 	if ctx.Err() != nil || !p.connected || s.remote != r.peer || s.packet != udp {
@@ -271,11 +325,9 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			if err := r.checkReadDeadline(s); err != nil {
 				return 0, err
 			}
-		} else if e := r.fill(min(left, len(packets))); e != nil {
+		} else if e := r.fill(r.readWidth(left, len(packets))); e != nil {
 			// A bad length or an interrupted read has no trusted prefix.
-			clear(r.wire[:])
-			clear(r.names[:])
-			r.end, r.head = 0, 0
+			r.wipe()
 			if e == errDesktopFixedUnsupported {
 				if left != DesktopSocketPeerLimit {
 					return 0, os.NewSyscallError("recvmmsg", r.errno)
@@ -289,6 +341,7 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			left--
 			peer, packet := r.take()
 			if peer != r.peer {
+				r.fullReads = 0
 				clear(packet)
 				continue
 			}
@@ -397,10 +450,8 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 			return 0, none, net.ErrClosed
 		}
 		if r.head == r.end {
-			if err := r.fill(min(left, desktopFixedWidth)); err != nil {
-				clear(r.wire[:])
-				clear(r.names[:])
-				r.head, r.end = 0, 0
+			if err := r.fill(r.readWidth(left, desktopFixedWidth)); err != nil {
+				r.wipe()
 				if err == errDesktopFixedUnsupported && left != DesktopSocketPeerLimit {
 					return 0, none, os.NewSyscallError("recvmmsg", r.errno)
 				}
@@ -412,6 +463,7 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 		}
 		peer, data := r.take()
 		if peer != r.peer {
+			r.fullReads = 0
 			clear(data)
 			continue
 		}
