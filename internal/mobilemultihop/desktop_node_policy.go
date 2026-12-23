@@ -265,7 +265,7 @@ func deriveDesktopNodePolicyCapture(original *NodeProfile, inputs desktopNodePol
 			return nil, err
 		}
 	}
-	original.desktopPacketStreams(targetOS, graph)
+	original.clientPacketStreams(targetOS, graph)
 	for index, root := range physical {
 		root["detour"] = DesktopNodePhysicalTag
 		meta.Roots[index].DerivedSHA256 = desktopExternalObjectDigest(root)

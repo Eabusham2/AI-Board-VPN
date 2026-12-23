@@ -408,6 +408,20 @@ def candidate_mtus(ceiling: int) -> list[int]:
     return values[:MAX_CANDIDATES]
 
 
+def captured_auto_sizes(raw: str, original: int, ceiling: int) -> list[int]:
+    parts = raw.split(",")
+    if not 1 <= len(parts) <= 5 or any(
+        len(s) != 4 or not s.isascii() or not s.isdecimal() for s in parts
+    ):
+        raise RuntimeError("invalid Auto MTU candidate list")
+    values = list(map(int, parts))
+    if (values[0] != original or len(set(values)) != len(values)
+            or min(values) < max(1280, minimum_mtu(captured=True))
+            or max(values) != ceiling or ceiling > MAX_OPT_MTU):
+        raise RuntimeError("Auto MTU candidates outside the captured path")
+    return values
+
+
 def packet_payload_size(mtu: int, family: int) -> int:
     overhead = 48 if family == 6 else 28
     return max(64, mtu - overhead)
@@ -642,7 +656,12 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
             raise RuntimeError("invalid best MTU test ceiling")
         ceiling = int(limit)
     candidates = candidate_mtus(ceiling)
-    if limit is not None and max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= original <= ceiling:
+    auto = os.environ.get("HOMEVPN_MTU_AUTO_SIZES")
+    if auto is not None:
+        if limit is None or not defer_adopt:
+            raise RuntimeError("Auto MTU requires a captured test ceiling")
+        candidates = captured_auto_sizes(auto, original, ceiling)
+    elif limit is not None and max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= original <= ceiling:
         candidates = [original] + [m for m in candidates if m != original][:MAX_CANDIDATES - 1]
     results: list[dict[str, Any]] = []
     winner: dict[str, Any] | None = None

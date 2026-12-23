@@ -1,0 +1,275 @@
+//go:build linux && !android && (arm64 || amd64)
+
+package mobiletor
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// mmsghdr is 64 bytes on these two Linux targets. A full UDP quarantine
+// for each slot preserves the existing small-caller truncation behavior.
+type desktopFixedMessage struct {
+	header unix.Msghdr
+	size   uint32
+	_      uint32
+}
+
+const desktopFixedWidth = 4
+
+type desktopFixedReader struct {
+	peer    netip.AddrPort
+	raw     syscall.RawConn
+	receive func(uintptr) bool
+	frames  [desktopFixedWidth]desktopFixedMessage
+	iov     [desktopFixedWidth]unix.Iovec
+	names   [desktopFixedWidth][unix.SizeofSockaddrInet6]byte
+	wire    [desktopFixedWidth][65535]byte
+
+	head, end, limit int
+	errno            syscall.Errno
+	fallback         bool
+}
+
+// Reuse the UDPConn's poller, so its read deadline and closure still wake
+// an empty read. MSG_DONTWAIT also prevents waiting for any suffix.
+func (r *desktopFixedReader) poll(fd uintptr) bool {
+	for {
+		n, _, errno := unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&r.frames[0])),
+			uintptr(r.limit), unix.MSG_DONTWAIT, 0, 0)
+		runtime.KeepAlive(r)
+		if errno == unix.EINTR {
+			continue
+		}
+		r.end, r.errno = int(n), errno
+		return errno != unix.EAGAIN
+	}
+}
+
+func (r *desktopFixedReader) fill(limit int) error {
+	r.head, r.end, r.limit, r.errno = 0, 0, min(limit, len(r.frames)), 0
+	for i := range r.limit {
+		r.iov[i] = unix.Iovec{Base: &r.wire[i][0], Len: uint64(len(r.wire[i]))}
+		r.frames[i] = desktopFixedMessage{header: unix.Msghdr{
+			Name: &r.names[i][0], Namelen: uint32(len(r.names[i])), Iov: &r.iov[i], Iovlen: 1,
+		}}
+	}
+	if err := r.raw.Read(r.receive); err != nil {
+		return err
+	}
+	if r.errno != 0 {
+		// Retry with the scalar reader ONLY when the kernel explicitly
+		// refused the system call without consuming a single datagram.
+		if r.end == -1 && (r.errno == unix.ENOSYS || r.errno == unix.EOPNOTSUPP || r.errno == unix.EPERM) {
+			return errDesktopFixedUnsupported
+		}
+		return os.NewSyscallError("recvmmsg", r.errno)
+	}
+	if r.end < 1 || r.end > r.limit {
+		return errors.New("invalid protected UDP receive count")
+	}
+	for i := range r.end {
+		m := &r.frames[i]
+		if m.size > uint32(len(r.wire[i])) || m.header.Flags&unix.MSG_TRUNC != 0 {
+			return errors.New("invalid protected UDP receive length")
+		}
+	}
+	return nil
+}
+
+func (r *desktopFixedReader) sender() netip.AddrPort {
+	h := &r.frames[r.head].header
+	a := &r.names[r.head]
+	port := binary.BigEndian.Uint16(a[2:4])
+	switch binary.NativeEndian.Uint16(a[:2]) {
+	case unix.AF_INET:
+		if h.Namelen == unix.SizeofSockaddrInet4 {
+			return netip.AddrPortFrom(netip.AddrFrom4([4]byte(a[4:8])), port)
+		}
+	case unix.AF_INET6:
+		if h.Namelen == unix.SizeofSockaddrInet6 && binary.NativeEndian.Uint32(a[24:28]) == 0 {
+			return netip.AddrPortFrom(netip.AddrFrom16([16]byte(a[8:24])), port)
+		}
+	}
+	return netip.AddrPort{}
+}
+
+// RouterVPNFixedDatagrams allows the current protected UDP owner to read
+// immediately available packets in one system call. It does not change the
+// physical socket, packet destinations, read ownership or traffic policy.
+func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, []int) (int, error) {
+	if ctx == nil || ctx.Err() != nil || c == nil || exact != c || c.packet == nil || c.remote == nil ||
+		!target.IsValid() || !target.Addr().IsGlobalUnicast() || target.Addr().Is4In6() || target.Addr().Zone() != "" ||
+		target.Port() == 0 || target.Port() == 53 || target.Port() == 853 ||
+		c.remote.Port != int(target.Port()) || c.remote.AddrPort() != target {
+		return nil
+	}
+	p, s := c.packet, c.packet.socket
+	if !p.connected || s == nil || s.remote != target || s.network != "udp" || s.parent != nil || s.scopedPolicy != nil ||
+		s.applicationCurrent != nil || s.ctx == nil || s.ctx.Err() != nil || s.broker == nil {
+		return nil
+	}
+	policy, ok := s.broker.policy.(*DesktopLinuxSocketPolicy)
+	if !ok || policy == nil || s.broker.source != policy || s.binding.Owner != policy.owner ||
+		s.broker.owner != policy.owner || s.broker.capture != policy.capture {
+		return nil
+	}
+	o := &policy.options
+	if !o.BufferTunnelUDP || !o.UnwrappedTunnelUDP || o.HostProtectionOff || o.PressurePeer != target ||
+		o.NaiveH3UDP || o.PhysicalBatchPeer != target {
+		return nil
+	}
+	udp, ok := s.packet.(*net.UDPConn)
+	if !ok || udp == nil || udp.RemoteAddr() != nil {
+		return nil
+	}
+	local, ok := udp.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil || local.AddrPort() != s.local || s.local.Addr() != s.binding.LocalAddress ||
+		s.local.Port() == 0 || s.local.Addr().Is4() != target.Addr().Is4() || !s.allowed(target) {
+		return nil
+	}
+	s.mu.Lock()
+	eligible := !s.closing && len(s.peers) == 1 && s.peers[target] != nil
+	s.mu.Unlock()
+	if !eligible {
+		return nil
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	r := &desktopFixedReader{raw: raw, peer: target}
+	r.receive = r.poll
+	return func(packets [][]byte, sizes []int) (int, error) {
+		if len(packets) == 0 || len(packets) > desktopFixedWidth || len(sizes) < len(packets) {
+			return 0, io.ErrShortBuffer
+		}
+		// The admitted readers each offer full-size frames.
+		// Refuse short callers before consuming even the first datagram.
+		for _, packet := range packets {
+			if len(packet) < len(r.wire[0]) {
+				return 0, io.ErrShortBuffer
+			}
+		}
+		if ctx.Err() != nil {
+			return 0, net.ErrClosed
+		}
+		p.readMu.Lock()
+		n, e := r.read(ctx, p, udp, packets, sizes)
+		p.readMu.Unlock()
+		if e == errDesktopFixedUnsupported {
+			if ctx.Err() != nil {
+				return 0, net.ErrClosed
+			}
+			// No packet consumed. Resume the regular receive path on an
+			// older kernel with identical grant checks and read deadline.
+			m, err := c.Read(packets[0])
+			if err != nil {
+				return 0, err
+			}
+			if ctx.Err() != nil || !s.allowed(target) {
+				clear(packets[0][:m])
+				return 0, net.ErrClosed
+			}
+			sizes[0] = m
+			return 1, nil
+		}
+		return n, e
+	}
+}
+
+var errDesktopFixedUnsupported = errors.New("protected UDP group read unsupported")
+
+func (r *desktopFixedReader) erase() {
+	for i := 0; i < r.end; i++ {
+		clear(r.wire[i][:r.frames[i].size])
+		clear(r.names[i][:])
+	}
+	r.end, r.head = 0, 0
+}
+
+// The kernel-facing socket is unconnected. Quarantine every record, filter
+// each source, and sample queue pressure at the original packet cadence.
+// No decrypted or encrypted packet is kept pending between calls.
+func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int) (int, error) {
+	s := p.socket
+	if ctx.Err() != nil || !p.connected || s.remote != r.peer || s.packet != udp {
+		return 0, net.ErrClosed
+	}
+	if err := s.beginIO(); err != nil {
+		return 0, err
+	}
+	defer s.io.Done()
+	if !s.allowed(r.peer) {
+		return 0, net.ErrClosed
+	}
+	if r.fallback {
+		return 0, errDesktopFixedUnsupported
+	}
+	var eligible [desktopFixedWidth]int
+	for left := DesktopSocketPeerLimit; left > 0; {
+		if e := r.fill(min(left, len(packets))); e != nil {
+			// A bad length or an interrupted read has no trusted prefix.
+			clear(r.wire[:])
+			clear(r.names[:])
+			r.end, r.head = 0, 0
+			if e == errDesktopFixedUnsupported {
+				if left != DesktopSocketPeerLimit {
+					return 0, os.NewSyscallError("recvmmsg", r.errno)
+				}
+				r.fallback = true
+			}
+			return 0, s.packetReadError(e)
+		}
+		count := 0
+		for r.head = 0; r.head < r.end; r.head++ {
+			left--
+			if r.sender() != r.peer {
+				continue
+			}
+			if ctx.Err() != nil || !s.allowed(r.peer) {
+				r.erase()
+				return 0, net.ErrClosed
+			}
+			p.samplePressure()
+			eligible[count] = r.head
+			count++
+		}
+		if count == 0 {
+			r.erase()
+			if ctx.Err() != nil || !s.allowed(r.peer) {
+				return 0, net.ErrClosed
+			}
+			continue
+		}
+		// Finish all ownership checks before writing to consumer memory.
+		// A cancelled reader cannot publish a partial group.
+		if ctx.Err() != nil || !s.allowed(r.peer) {
+			r.erase()
+			return 0, net.ErrClosed
+		}
+		for i, slot := range eligible[:count] {
+			sizes[i] = copy(packets[i], r.wire[slot][:r.frames[slot].size])
+		}
+		r.erase()
+		if ctx.Err() != nil || !s.allowed(r.peer) {
+			for i := range count {
+				clear(packets[i][:sizes[i]])
+				sizes[i] = 0
+			}
+			return 0, net.ErrClosed
+		}
+		return count, nil
+	}
+	return 0, errors.New("desktop physical socket rejected ungranted UDP peers")
+}

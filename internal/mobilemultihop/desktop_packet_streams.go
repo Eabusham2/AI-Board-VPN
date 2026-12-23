@@ -9,8 +9,13 @@ import (
 // connected v2 datagram stream. Apply this only inside a second encrypted
 // carrier on the same node. The physical peer, each layer's key, and each
 // relay's destination are unchanged. No preference comes from graph tags.
-func (n *NodeProfile) desktopPacketStreams(target string, graph map[string]any) bool {
-	if n == nil || n.mode != "custom" || n.inputs.Mode != n.mode || (target != "darwin" && target != "linux") || n.profile == nil {
+func (n *NodeProfile) clientPacketStreams(target string, graph map[string]any) bool {
+	switch target {
+	case "darwin", "linux", "windows", "android", "ios":
+	default:
+		return false
+	}
+	if n == nil || n.mode != "custom" || n.inputs.Mode != n.mode || n.profile == nil {
 		return false
 	}
 	if split := predecessorText(n.profile, "split_tunnel_mode"); split != "" && split != "off" {
@@ -108,13 +113,34 @@ func (n *NodeProfile) desktopPacketStreams(target string, graph map[string]any) 
 	return applied
 }
 
+// MobileCustomLaunchConfig projects the same verified packet path as the
+// desktop launchers. Keep the captured source byte-for-byte unchanged when
+// this node has no eligible transition.
+func (n *NodeProfile) MobileCustomLaunchConfig(target string) (string, error) {
+	if n == nil || n.mode != "custom" || (target != "android" && target != "ios") {
+		return "", desktopNodePolicyError
+	}
+	var graph map[string]any
+	if exactJSON([]byte(n.config), &graph, 4<<20) != nil || graph == nil {
+		return "", desktopNodePolicyError
+	}
+	if !n.clientPacketStreams(target, graph) {
+		return n.config, nil
+	}
+	projected, err := json.Marshal(graph)
+	if err != nil {
+		return "", err
+	}
+	return string(projected), nil
+}
+
 // Derive packet sizing and bounded batch eligibility from the same edge as
 // the launch, without modifying the saved transport source or policy.
 func (n *NodeProfile) desktopLaunchFeedback(first, target string, fixed int) LinuxLayerFeedback {
 	projected := n.config
 	if n.mode == "custom" {
 		var graph map[string]any
-		if exactJSON([]byte(n.config), &graph, 4<<20) == nil && n.desktopPacketStreams(target, graph) {
+		if exactJSON([]byte(n.config), &graph, 4<<20) == nil && n.clientPacketStreams(target, graph) {
 			data, err := json.Marshal(graph)
 			if err != nil {
 				return LinuxLayerFeedback{}

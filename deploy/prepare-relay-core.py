@@ -208,7 +208,7 @@ def prepare_desktop_hy2(vendor):
         # roll back if any other input differs from the complete projection.
         helper = HY2.owned(vendor, BURST_HY2['copy'] + '/' + HY2.HELPER)
         old = helper.read_bytes()
-        if hashlib.sha256(old).hexdigest() == HY2.FOUR_SLOT_HELPER_SHA256:
+        if hashlib.sha256(old).hexdigest() in (HY2.PRIMARY_HELPER_SHA256, HY2.FOUR_SLOT_HELPER_SHA256):
             _, _, _, template, prepared, _ = HY2.plan(vendor)
             if not prepared:
                 raise ValueError('Unexpected desktop Hysteria2 version')

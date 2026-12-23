@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/routervpnamnezia"
+	"github.com/sagernet/sing-box/protocol/shadowsocks"
 	"github.com/sagernet/sing-box/transport/wireguard"
 	tun "github.com/sagernet/sing-tun"
 	SJ "github.com/sagernet/sing/common/json"
@@ -427,6 +428,18 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 			// Route feedback follows the application-facing endpoint.
 			if hints.PacketExit {
 				graph = tun.RouterVPNWithRouteECN(graph)
+				if (meta.StartLayer == "" || meta.StartLayer == "off") && len(capture.PhysicalRoots) == 1 &&
+					!capture.PhysicalRoots[0].DynamicSOCKSUDP {
+					root := capture.PhysicalRoots[0]
+					if root.Tag == meta.FinalTag && root.Family == "endpoints" ||
+						hints.DatagramRoot != "" && hints.DatagramRoot == root.Tag && root.Type == "shadowsocks" {
+						if root.Tag == hints.DatagramRoot {
+							graph = shadowsocks.RouterVPNWithBoundServer(graph, root.Tag)
+						}
+						graph = wireguard.RouterVPNWithPhysicalPackets(graph)
+						graph = routervpnamnezia.WithPhysicalReceive(graph)
+					}
+				}
 				// Apply pressure feedback only when the packet exit directly owns
 				// the protected physical carrier. A nested gateway cannot opt in.
 				if hints.DirectPacketMode != "" && meta.StartLayer == "direct-aes-256-gcm" && len(capture.PhysicalRoots) == 1 && capture.PhysicalRoots[0].Type == "routervpn-direct-aes" {

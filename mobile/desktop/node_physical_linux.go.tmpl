@@ -145,6 +145,20 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 			}
 		}
 	}
+	// The protected owner may only group frames for the single data peer
+	// selected above. A PQ handshake, auxiliary or DNS socket cannot opt in.
+	if options.UnwrappedTunnelUDP && meta.Kind == "node" && !meta.AppTCP &&
+		(meta.KillSwitchPolicy == "always" || meta.KillSwitchPolicy == "on-connect") &&
+		len(captured.PhysicalRoots) == 1 && !captured.PhysicalRoots[0].DynamicSOCKSUDP {
+		if node, ok := policy.(*mobilemultihop.DesktopNodePolicy); ok {
+			h := node.LinuxLayerFeedbackFor(config)
+			root := captured.PhysicalRoots[0]
+			if h.PacketExit && (root.Tag == "proxy" && root.Family == "endpoints" ||
+				h.DatagramRoot != "" && h.DatagramRoot == root.Tag && root.Type == "shadowsocks") {
+				options.PhysicalBatchPeer = options.PressurePeer
+			}
+		}
+	}
 	for _, destination := range captured.PrivateDestinations {
 		address, err := netip.ParseAddr(destination.Host)
 		if err != nil || address.String() != destination.Host || !(address.IsPrivate() || address.IsLinkLocalUnicast()) || destination.Port < 1 || destination.Port > 65535 ||

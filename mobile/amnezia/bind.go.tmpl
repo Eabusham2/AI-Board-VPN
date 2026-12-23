@@ -89,7 +89,8 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			readBatch = owner.RouterVPNReadyPackets(ctx, c, b.target.Port())
 		}
 	}
-	if runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true && b.BatchSize() > 1 {
+	if readBatch == nil && (runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true ||
+		runtime.GOOS == "linux" && b.ctx.Value(physicalReceiveKey{}) == true) && b.BatchSize() > 1 {
 		if grant, ok := c.(interface {
 			RouterVPNFixedDatagrams(context.Context, net.Conn, netip.AddrPort) func([][]byte, []int) (int, error)
 		}); ok {
@@ -163,7 +164,13 @@ func (b *peerBind) SetMark(mark uint32) error {
 }
 
 // Extra slots require a captured stream, a Linux Direct receiver or
-// a Darwin physical owner. Each must furnish its own bounded reader.
+// a protected physical owner. Each must furnish its own bounded reader.
+type physicalReceiveKey struct{}
+
+func WithPhysicalReceive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, physicalReceiveKey{}, true)
+}
+
 type readyReceiveKey struct{}
 
 func WithReadyReceive(ctx context.Context) context.Context {
@@ -173,7 +180,8 @@ func WithReadyReceive(ctx context.Context) context.Context {
 const peerReceiveLimit = 4
 
 func (b *peerBind) BatchSize() int {
-	if runtime.GOOS == "darwin" && b.ctx != nil && b.ctx.Value(readyReceiveKey{}) == true &&
+	if b.ctx != nil && (runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true ||
+		runtime.GOOS == "linux" && b.ctx.Value(physicalReceiveKey{}) == true) &&
 		b.target.IsValid() && b.target.Port() != 0 {
 		return peerReceiveLimit
 	}

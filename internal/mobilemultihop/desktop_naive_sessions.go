@@ -36,7 +36,7 @@ func (p *NodeProfile) DesktopLaunchGraph(target string) (map[string]any, error) 
 			return nil, err
 		}
 	}
-	p.desktopPacketStreams(target, graph)
+	p.clientPacketStreams(target, graph)
 	return graph, nil
 }
 

@@ -208,13 +208,26 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	baseEnv = append(baseEnv, liveSnapshot.Owner.Environment()...)
-	var ceiling int
-	if !operation.automatic {
-		ceiling = bestMTUCeiling(a, snapshot, liveSnapshot)
+	// The native interface starts conservatively at 1280. Treating that
+	// initial value as the path limit makes Auto a one-size test.
+	ceiling := bestMTUCeiling(a, snapshot, liveSnapshot)
+	var automaticSizes []int
+	if operation.automatic {
+		automaticSizes = automaticMTUSizes(liveSnapshot, ceiling, snapshot.Profile.EffectiveMTU)
+	}
+	compare := !operation.automatic || len(automaticSizes) != 0
+	if compare {
 		liveSnapshot.Owner.mu.Lock()
 		liveSnapshot.Owner.testCeiling = ceiling
 		liveSnapshot.Owner.mu.Unlock()
 		baseEnv = append(baseEnv, "HOMEVPN_MTU_BEST_MAX="+strconv.Itoa(ceiling))
+		if len(automaticSizes) != 0 {
+			values := make([]string, len(automaticSizes))
+			for i, size := range automaticSizes {
+				values[i] = strconv.Itoa(size)
+			}
+			baseEnv = append(baseEnv, "HOMEVPN_MTU_AUTO_SIZES="+strings.Join(values, ","))
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), mtuRetestTimeout)
@@ -245,7 +258,11 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 		failMTURetestWithLiveRollback(w, http.StatusConflict, err.Error(), liveSnapshot)
 		return
 	}
-	if !operation.automatic {
+	if compare {
+		if len(automaticSizes) != 0 && !measurement.matchesSizes(automaticSizes) {
+			failMTURetestWithLiveRollback(w, http.StatusBadGateway, "Auto MTU did not test the captured sizes", liveSnapshot)
+			return
+		}
 		rows, selectErr := measurement.selectBest(ceiling)
 		if selectErr != nil {
 			failMTURetestWithLiveRollback(w, http.StatusBadGateway, selectErr.Error(), liveSnapshot)
@@ -561,6 +578,13 @@ func bestMTUCeiling(a *app, snapshot mtuRetestSnapshot, live mtuLiveSnapshot) in
 }
 
 func bestMTUGraphCeiling(config string, fallback int) int {
+	if plan := capturedMTUPlan(config); plan != nil {
+		return min(plan.Ceiling, mobilemtu.AutoPacketCeiling)
+	}
+	return fallback
+}
+
+func capturedMTUPlan(config string) *mobilemtu.Plan {
 	var graph struct {
 		Inbounds []struct {
 			Type string `json:"type"`
@@ -571,13 +595,42 @@ func bestMTUGraphCeiling(config string, fallback int) int {
 		for _, in := range graph.Inbounds {
 			if in.Type == "tun" {
 				if plan, err := mobilemtu.NewPlan(config, in.MTU); err == nil {
-					return min(plan.Ceiling, mobilemtu.AutoPacketCeiling)
+					return plan
 				}
 				break
 			}
 		}
 	}
-	return fallback
+	return nil
+}
+
+// Use the same short list as the native clients. The graph constrains
+// every probe, including any cached value. It never enlarges a peer.
+func automaticMTUSizes(live mtuLiveSnapshot, ceiling, cached int) []int {
+	if live.OriginalMTU < mobilemtu.MinMTU || live.OriginalMTU > ceiling || ceiling > mobilemtu.AutoPacketCeiling {
+		return nil
+	}
+	plan := &mobilemtu.Plan{Original: live.OriginalMTU, Ceiling: ceiling}
+	if live.nodePolicy != nil {
+		if captured := capturedMTUPlan(live.nodePolicy.Config()); captured != nil {
+			plan = captured
+			plan.Original = live.OriginalMTU
+			plan.Ceiling = min(plan.Ceiling, ceiling)
+		}
+	}
+	return plan.Candidates(cached)
+}
+
+func (m *mtuMeasurementResult) matchesSizes(expected []int) bool {
+	if len(expected) != len(m.Results) || len(expected) > mobilemtu.MaxCandidates {
+		return false
+	}
+	for i, size := range expected {
+		if m.Results[i].MTU != size {
+			return false
+		}
+	}
+	return len(expected) > 0
 }
 
 func (m *mtuMeasurementResult) selectBest(ceiling int) ([]mobilemtu.Candidate, error) {

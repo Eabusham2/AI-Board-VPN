@@ -3,7 +3,6 @@ package hysteria2
 import (
 	"context"
 	"encoding/binary"
-	"runtime"
 	"testing"
 	"time"
 
@@ -11,21 +10,12 @@ import (
 )
 
 func TestRouterVPNDesktopPrimarySessions(t *testing.T) {
-	base := context.Background()
-	direct := RouterVPNPrimaryPair(base)
-	if got := routerVPNTCPSlots(direct, true); got != 2 {
-		t.Fatalf("direct session count = %d", got)
-	}
-	normal := 2
-	if runtime.GOOS == "darwin" {
-		normal = 4
-	}
-	if routerVPNTCPSlots(base, true) != normal || routerVPNTCPSlots(direct, false) != normal {
-		t.Fatal("direct hint escaped its isolated TCP pool")
+	if routerVPNMaxTCPSlots != 2 {
+		t.Fatal("expected two independent TCP sessions")
 	}
 	var epoch routerVPNFlowEpoch
 	for i := 0; i < 8; i++ {
-		got := epoch.nextSlot(routerVPNTCPSlots(direct, true))
+		got := epoch.nextSlot(routerVPNMaxTCPSlots)
 		if got != i%2 {
 			t.Fatalf("stream %d selected session %d", i, got)
 		}

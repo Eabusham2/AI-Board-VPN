@@ -204,6 +204,16 @@ func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
 	return n, net.UDPAddrFromAddrPort(remote), nil
 }
 
+// Called under readMu for each authorized datagram, including grouped reads.
+func (p *desktopSocketPacket) samplePressure() {
+	if p.pressure != nil && p.countdown == 0 {
+		p.pressure()
+		p.countdown = 63
+	} else if p.countdown != 0 {
+		p.countdown--
+	}
+}
+
 func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error) {
 	p.readMu.Lock()
 	defer p.readMu.Unlock()
@@ -249,12 +259,7 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 			return 0, netip.AddrPort{}, s.packetReadError(err)
 		}
 		if remote.IsValid() && s.allowed(remote) && (!p.connected || remote == s.remote) {
-			if p.pressure != nil && p.countdown == 0 {
-				p.pressure()
-				p.countdown = 63
-			} else if p.countdown != 0 {
-				p.countdown--
-			}
+			p.samplePressure()
 			// Both socket control and the final owner observation can outlast
 			// a grant. Check the exact receipt again before exposing any bytes.
 			if !s.allowed(remote) {

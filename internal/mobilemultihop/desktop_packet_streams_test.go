@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestDesktopPacketStreamRequiresEnrolledReceiver(t *testing.T) {
+func TestClientPacketStreamRequiresEnrolledReceiver(t *testing.T) {
 	const public = "192.0.2.15"
 	const host = "192.168.0.20"
 	const method = "2022-blake3-aes-256-gcm"
@@ -83,24 +83,39 @@ func TestDesktopPacketStreamRequiresEnrolledReceiver(t *testing.T) {
 				custom := customTransportSource{Schema: 1, Units: []customTransportUnit{{Mode: shape, Files: "{}"}, {Mode: "shadowsocks", Files: string(encode(files))}, {Mode: carrier, Files: "{}"}}}
 				n := NodeProfile{mode: "custom", profile: profile, inputs: nodeProfileInputs{Mode: "custom", Files: string(encode(map[string][]byte{"custom.json": encode(custom)}))}}
 				before := string(encode(graph))
-				if n.desktopPacketStreams("android", graph) || string(encode(graph)) != before {
-					t.Fatal("changed a different platform")
+				n.config = before
+				if n.clientPacketStreams("unknown", graph) || string(encode(graph)) != before {
+					t.Fatal("changed an unsupported client")
 				}
-				if n.desktopPacketStreams("darwin", graph) != (fault == "") {
-					t.Fatal("unexpected result", shape, carrier, fault)
-				}
-				if fault == "" {
-					v, _ := middle["udp_over_tcp"].(map[string]any)
-					if v["version"] != float64(2) || v["enabled"] != true {
-						t.Fatal("missing connected framing")
+				for _, target := range []string{"darwin", "linux", "windows", "android", "ios"} {
+					if n.clientPacketStreams(target, graph) != (fault == "") {
+						t.Fatal("unexpected result", target, shape, carrier, fault)
 					}
-					if n.desktopPacketStreams("darwin", graph) {
-						t.Fatal("replaced a stream policy")
+					launch := string(encode(graph))
+					if target == "android" || target == "ios" {
+						got, err := n.MobileCustomLaunchConfig(target)
+						if err != nil || got != launch || n.config != before {
+							t.Fatal("mobile launch diverged from captured transport", target, shape, carrier, fault, err)
+						}
+					} else {
+						got, err := n.DesktopLaunchGraph(target)
+						if err != nil || string(encode(got)) != launch || n.config != before {
+							t.Fatal("desktop launch diverged from captured transport", target, shape, carrier, fault, err)
+						}
 					}
-					delete(middle, "udp_over_tcp")
-				}
-				if string(encode(graph)) != before {
-					t.Fatal("changed other graph fields", shape, carrier, fault)
+					if fault == "" {
+						v, _ := middle["udp_over_tcp"].(map[string]any)
+						if v["version"] != float64(2) || v["enabled"] != true {
+							t.Fatal("missing connected framing")
+						}
+						if n.clientPacketStreams(target, graph) {
+							t.Fatal("replaced a stream policy")
+						}
+						delete(middle, "udp_over_tcp")
+					}
+					if string(encode(graph)) != before {
+						t.Fatal("changed other graph fields", target, shape, carrier, fault)
+					}
 				}
 			}
 		}

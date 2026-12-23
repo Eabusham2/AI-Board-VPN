@@ -19,7 +19,6 @@ import (
 	"github.com/sagernet/sing-box/routervpn/desktoppt"
 	"github.com/sagernet/sing-box/routervpn/macosprocess"
 	"github.com/sagernet/sing-box/transport/wireguard"
-	hy2client "github.com/sagernet/sing-quic/hysteria2"
 	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
@@ -28,16 +27,6 @@ import (
 // and original owners reachable for this process's remaining lifetime. Neither
 // another command nor a later name lookup can replace that retained authority.
 var routerVPNDarwinNodeProcessOwner atomic.Pointer[routerVPNDarwinNodeControl]
-
-// Both the full desktop launch and Speed Lab call this after validating
-// the physical owner. Direct Hysteria2 reads the protected socket itself.
-// Only a nested carrier keeps the extra queue for groups of datagrams.
-func routerVPNMacHysteriaReader(ctx context.Context, root string) (context.Context, bool) {
-	if root == "proxy" {
-		return hy2client.RouterVPNPrimaryPair(ctx), false
-	}
-	return ctx, root != ""
-}
 
 func routerVPNRunDarwinNodeControlled(parent context.Context, directory, session, source, config string) (failure error) {
 	if parent == nil || parent.Err() != nil || !routerVPNExternalSession.MatchString(session) ||
@@ -166,12 +155,11 @@ func routerVPNRunDarwinNode(parent context.Context, control *routerVPNDarwinNode
 		return routerVPNExternalFailure
 	}
 	hints := policy.DarwinLayerFeedbackFor(sealed)
-	if len(meta.Roots) == 1 && meta.Roots[0].Type == "hysteria2" && (meta.StartLayer == "" || meta.StartLayer == "off") {
-		var burst bool
-		graph, burst = routerVPNMacHysteriaReader(graph, meta.Roots[0].Tag)
-		if burst {
-			graph = routervpndesktoppt.WithNodeQUICReader(graph)
-		}
+	// A direct Hysteria2 client reads its own protected socket. Only a
+	// nested carrier needs the extra queue for groups of datagrams.
+	if len(meta.Roots) == 1 && meta.Roots[0].Tag != "proxy" && meta.Roots[0].Type == "hysteria2" &&
+		(meta.StartLayer == "" || meta.StartLayer == "off") {
+		graph = routervpndesktoppt.WithNodeQUICReader(graph)
 	}
 	if hints.DatagramRoot != "" && len(meta.Roots) == 1 && hints.DatagramRoot == meta.Roots[0].Tag &&
 		(meta.StartLayer == "" || meta.StartLayer == "off") {

@@ -358,12 +358,8 @@ func routerVPNTransportRun(m mobilemultihop.TransportMeasurement) (r routerVPNTr
 		return
 	}
 	for _, row := range parsed.Outbounds {
-		if plan.Root != "" && row.Tag == plan.Root && row.Type == "hysteria2" {
-			var burst bool
-			graph, burst = routerVPNMacHysteriaReader(graph, plan.Root)
-			if burst {
-				u.burst = ctx
-			}
+		if plan.Root != "" && plan.Root != "proxy" && row.Tag == plan.Root && row.Type == "hysteria2" {
+			u.burst = ctx
 		}
 	}
 	if h := plan.Feedback; h.DatagramRoot != "" && h.DatagramRoot == plan.Root {

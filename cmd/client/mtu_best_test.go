@@ -1,6 +1,49 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	"router-vpn/internal/mobilemtu"
+)
+
+func TestAutomaticMTUUsesPathBudgetInsteadOfStartupFloor(t *testing.T) {
+	start := mtuLiveSnapshot{OriginalMTU: 1280}
+	for _, test := range []struct {
+		transport string
+		ceiling   int
+	}{
+		{`"endpoints":[{"type":"wireguard","tag":"proxy","mtu":1420,"peers":[{"address":"192.0.2.1"}]}],"outbounds":[]`, 1420},
+		{`"outbounds":[{"type":"shadowsocks","tag":"proxy"}]`, 1500},
+		{`"outbounds":[{"type":"hysteria2","tag":"proxy"}]`, 1500},
+	} {
+		cfg := `{"inbounds":[{"type":"tun","tag":"tun-in","mtu":1280,"auto_route":true,"strict_route":true}],` + test.transport + `,"route":{"final":"proxy"}}`
+		limit := bestMTUGraphCeiling(cfg, start.OriginalMTU)
+		sizes := automaticMTUSizes(start, limit, 9000)
+		if limit != test.ceiling || len(sizes) < 2 || len(sizes) > mobilemtu.MaxCandidates || sizes[0] != 1280 ||
+			slices.Max(sizes) != limit || slices.Min(sizes) != 1280 {
+			t.Fatalf("controller lost its path budget: %d, %v", limit, sizes)
+		}
+		var result mtuMeasurementResult
+		for _, n := range sizes {
+			result.Results = append(result.Results, mtuWinner{MTU: n})
+		}
+		if !result.matchesSizes(sizes) {
+			t.Fatal("complete measurements rejected")
+		}
+		result.Results[1].MTU = sizes[0]
+		if result.matchesSizes(sizes) {
+			t.Fatal("substituted measurements accepted")
+		}
+		result.Results = result.Results[:1]
+		if result.matchesSizes(sizes) {
+			t.Fatal("truncated measurements accepted")
+		}
+	}
+	if sizes := automaticMTUSizes(start, 1280, 1440); !slices.Equal(sizes, []int{1280}) {
+		t.Fatal("escaped the confirmed ceiling", sizes)
+	}
+}
 
 func TestBestMTUBurstEvidence(t *testing.T) {
 	row := func(size int, rate, idle, loaded float64) mtuWinner {

@@ -1,12 +1,11 @@
 package mobilemtu
 
 import (
-	"runtime"
 	"slices"
 	"testing"
 )
 
-func TestDesktopAlignedProbeStaysInEnvelope(t *testing.T) {
+func TestClientAlignedProbeStaysInEnvelope(t *testing.T) {
 	for _, test := range []struct {
 		peer      string
 		mtu, goal int
@@ -27,20 +26,18 @@ func TestDesktopAlignedProbeStaysInEnvelope(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-			if plan.packetProbe != test.goal || !slices.Contains(plan.Candidates(0), test.goal) {
-				t.Fatalf("absent probe %d with ceiling %d", test.goal, test.mtu)
-			}
-			if len(plan.Candidates(0)) > MaxCandidates {
-				t.Fatal("candidate budget grew")
-			}
+		if plan.packetProbe != test.goal || !slices.Contains(plan.Candidates(0), test.goal) {
+			t.Fatalf("absent probe %d with ceiling %d", test.goal, test.mtu)
+		}
+		if len(plan.Candidates(0)) > MaxCandidates {
+			t.Fatal("candidate budget grew")
 		}
 		fixed, err := NewDeviceFixedPlan(config, 1280)
 		if err != nil || fixed.packetProbe != 0 {
 			t.Fatal("fixed path changed")
 		}
 		endpoint["detour"] = "another-hop"
-		if desktopAlignedProbe(endpoint, 1500) != 0 {
+		if packetAlignedProbe(endpoint, 1500) != 0 {
 			t.Fatal("probed across unidentified carrier")
 		}
 	}
