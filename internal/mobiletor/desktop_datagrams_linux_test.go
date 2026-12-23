@@ -251,3 +251,137 @@ func TestProtectedLinuxImmediateReceive(t *testing.T) {
 	}
 	fixedCheckClean(t, r)
 }
+
+func TestProxyDatagramsOrderAndRevocation(t *testing.T) {
+	c, r, _, raw := fixedTransfer(t)
+	p := c.packet
+	// fixedTransfer supplies a model reader without an OS descriptor.
+	defer p.socket.cancel()
+	p.ready = r
+	reads := 0
+	raw.load = func() error {
+		reads++
+		r.group(true)
+		// A foreign middle record cannot discard the valid suffix.
+		r.names[1][3] ^= 1
+		return nil
+	}
+	var buf [5]byte
+	for i, want := range []byte{0, 2, 3} {
+		if i == 1 {
+			p.socket.readUntil = time.Now().Add(-time.Second)
+			if n, err := c.Read(buf[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("pending deadline", n, err)
+			}
+			p.socket.readUntil = time.Time{}
+		}
+		n, err := c.Read(buf[:])
+		if n != 3 || err != nil || buf[1] != want || reads != 1 {
+			t.Fatal(n, err, buf, want, reads)
+		}
+	}
+	fixedCheckClean(t, r)
+	if n, err := c.Read(buf[:1]); n != 1 || err != nil || reads != 2 {
+		t.Fatal("short receive", n, err)
+	}
+	s := p.socket
+	peer := s.peers[s.remote]
+	peer.mu.Lock()
+	peer.valid = false
+	peer.mu.Unlock()
+	before := buf
+	if n, err := c.Read(buf[:]); n != 0 || !errors.Is(err, net.ErrClosed) || buf != before {
+		t.Fatal("released stale bytes", n, err)
+	}
+	fixedCheckClean(t, r)
+}
+
+func TestProxyDatagramsRealSocket(t *testing.T) {
+	listen := func() *net.UDPConn {
+		u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { u.Close() })
+		return u
+	}
+	rx, tx, other := listen(), listen(), listen()
+	local := rx.LocalAddr().(*net.UDPAddr)
+	peer := tx.LocalAddr().(*net.UDPAddr).AddrPort()
+	c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), rx, local.AddrPort(), peer)
+	defer c.Close()
+	raw, err := rx.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &desktopFixedReader{peer: peer, raw: raw}
+	r.receive = r.poll
+	c.packet.ready = r
+	if err := rx.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for i, u := range []*net.UDPConn{tx, other, tx, tx} {
+		if n, e := u.WriteToUDP([]byte{byte(i)}, local); n != 1 || e != nil {
+			t.Fatal(n, e)
+		}
+	}
+	for _, want := range []byte{0, 2, 3} {
+		var b [8]byte
+		if n, e := c.Read(b[:]); n != 1 || b[0] != want || e != nil {
+			t.Fatal(n, b[0], e)
+		}
+	}
+	fixedCheckClean(t, r)
+	if _, e := tx.WriteToUDP(nil, local); e != nil {
+		t.Fatal(e)
+	}
+	var temp [1]byte
+	if n, e := c.Read(temp[:]); n != 0 || e != nil {
+		t.Fatal("empty packet lost", n, e)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fixedCheckClean(t, r)
+}
+
+func TestProxyDatagramsAdmission(t *testing.T) {
+	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	raw, err := u.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := netip.MustParseAddrPort("192.0.2.47:443")
+	policy := &DesktopLinuxSocketPolicy{}
+	owner := fixedBurstSocket(t.Context(), policy, u, u.LocalAddr().(*net.UDPAddr).AddrPort(), peer)
+	p, s := owner.packet, owner.packet.socket
+	defer s.cancel()
+	policy.owner, policy.capture = s.broker.owner, s.broker.capture
+	s.broker.source = policy
+	policy.current.Store(true)
+	policy.observed.Store(time.Now().UnixMilli())
+	base := DesktopLinuxSocketOptions{BufferTunnelUDP: true, UnwrappedTunnelUDP: true, PressurePeer: peer, ProxyBatchPeer: peer}
+	for _, alter := range []func(*DesktopLinuxSocketOptions){
+		func(o *DesktopLinuxSocketOptions) { o.ProxyBatchPeer = netip.AddrPort{} },
+		func(o *DesktopLinuxSocketOptions) { o.HostProtectionOff = true },
+		func(o *DesktopLinuxSocketOptions) { o.UnwrappedTunnelUDP = false },
+		func(o *DesktopLinuxSocketOptions) { o.PhysicalBatchPeer = peer },
+		func(o *DesktopLinuxSocketOptions) { o.PressurePeer = netip.MustParseAddrPort("192.0.2.47:53") },
+	} {
+		policy.options = base
+		alter(&policy.options)
+		policy.prepareProxyReads(p, raw)
+		if p.ready != nil {
+			t.Fatal("unexpected authority")
+		}
+	}
+	policy.options = base
+	policy.prepareProxyReads(p, raw)
+	if p.ready == nil {
+		t.Fatal("eligible dedicated UDP reader missing")
+	}
+}

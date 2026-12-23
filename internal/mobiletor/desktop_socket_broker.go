@@ -658,6 +658,11 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 	out := &desktopSocketPacket{socket: s, connected: connected}
 	if _, ok := packet.(*net.UDPConn); ok && connected && parent == nil && current == nil {
 		if policy, ok := s.policy().(interface {
+			prepareProxyReads(*desktopSocketPacket, syscall.RawConn)
+		}); ok {
+			policy.prepareProxyReads(out, control)
+		}
+		if policy, ok := s.policy().(interface {
 			receivePressure(netip.AddrPort, syscall.RawConn) func()
 		}); ok {
 			out.pressure = policy.receivePressure(remote, control)

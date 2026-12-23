@@ -3,7 +3,43 @@ package tun
 import (
 	"context"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestDesktopProxyTCP(t *testing.T) {
+	base := RouterVPNWithLocalWindow(t.Context())
+	for _, mode := range []string{"ss-v2ray", "split", "max", "naive-h2", "naive-h3", "shadowsocks", "reality-pq-vision", "custom", "max-tls-wg", "wg", "awg2-strong"} {
+		for _, stack := range []string{"", "mixed", "system", "gvisor", "foreign"} {
+			for _, start := range []string{"off", "direct-aes-256-gcm", "aes-256-gcm+xor-whitening"} {
+				composite := mode == "ss-v2ray" || mode == "split" || mode == "max"
+				packet := mode == "wg" || mode == "awg2-strong" || mode == "max-tls-wg"
+				want := !packet && (stack == "system" || composite && (stack == "" || stack == "mixed")) &&
+					(start == "off" || start == "direct-aes-256-gcm")
+				ctx := RouterVPNWithProxyTCP(base, mode, start, stack)
+				if (ctx.Value(routervpnNaiveTCPKey{}) == true) != want {
+					t.Fatal("wrong offload policy", mode, start, stack)
+				}
+			}
+		}
+	}
+	ctx := RouterVPNWithProxyTCP(base, "ss-v2ray", "off", "")
+	o := Options{Name: "router-vpn", MTU: 1280, AutoRoute: true, RouterVPNNetworkLifetime: ctx, RouterVPNNetworkContext: ctx}
+	count := 0
+	fd, active, err := routervpnOpenNaiveTCP(o, func(name string, wantVNET bool) (int, error) {
+		count++
+		if name != o.Name || wantVNET != (count == 1) {
+			t.Fatal("invalid TUN fallback request")
+		}
+		if wantVNET {
+			return -1, unix.EOPNOTSUPP
+		}
+		return 17, nil
+	})
+	if count != 2 || active || fd != 17 || err != nil {
+		t.Fatal("unsupported offload lost ordinary TCP and UDP", fd, active, err)
+	}
+}
 
 func TestDesktopAWGReturn(t *testing.T) {
 	life, cancel := context.WithCancel(RouterVPNWithRouteECN(context.Background()))

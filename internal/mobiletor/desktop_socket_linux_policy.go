@@ -40,6 +40,7 @@ type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
 	PeerOnlyBuffer     bool           `json:"-"`
 	PhysicalBatchPeer  netip.AddrPort `json:"-"`
+	ProxyBatchPeer     netip.AddrPort `json:"-"`
 	PressurePeer       netip.AddrPort `json:"-"`
 	BurstDataPeer      netip.AddrPort `json:"-"`
 	AWGStrongUDP       bool           `json:"-"`

@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -188,8 +189,6 @@ func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, ex
 	}
 }
 
-var errDesktopFixedUnsupported = errors.New("protected UDP group read unsupported")
-
 func (r *desktopFixedReader) erase() {
 	for i := 0; i < r.end; i++ {
 		clear(r.wire[i][:r.frames[i].size])
@@ -272,4 +271,107 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 		return count, nil
 	}
 	return 0, errors.New("desktop physical socket rejected ungranted UDP peers")
+}
+
+// A QUIC reader asks for one packet at a time. Collect only records that
+// are already readable, and keep every record quarantined until its own
+// read, peer, live authorization and deadline checks have passed.
+func (policy *DesktopLinuxSocketPolicy) prepareProxyReads(p *desktopSocketPacket, raw syscall.RawConn) {
+	if policy == nil || p == nil || !p.connected || p.socket == nil || raw == nil {
+		return
+	}
+	s, o := p.socket, &policy.options
+	target := s.remote
+	if !o.UnwrappedTunnelUDP || !o.BufferTunnelUDP || o.HostProtectionOff ||
+		o.PhysicalBatchPeer.IsValid() || !target.IsValid() || target != o.PressurePeer || target != o.ProxyBatchPeer ||
+		target.Port() == 0 || target.Port() == 53 || target.Port() == 853 || !target.Addr().IsGlobalUnicast() ||
+		target.Addr().Is4In6() || target.Addr().Zone() != "" || s.network != "udp" ||
+		s.parent != nil || s.scopedPolicy != nil || s.applicationCurrent != nil || s.ctx == nil || s.ctx.Err() != nil ||
+		s.broker == nil || s.broker.policy != policy || s.broker.source != policy ||
+		s.binding.Owner != policy.owner || s.broker.owner != policy.owner || s.broker.capture != policy.capture {
+		return
+	}
+	udp, ok := s.packet.(*net.UDPConn)
+	if !ok || udp == nil || udp.RemoteAddr() != nil || !s.allowed(target) {
+		return
+	}
+	local, ok := udp.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil || local.AddrPort() != s.local || s.local.Addr() != s.binding.LocalAddress ||
+		s.local.Port() == 0 || s.local.Addr().Is4() != target.Addr().Is4() {
+		return
+	}
+	s.mu.Lock()
+	single := !s.closing && len(s.peers) == 1 && s.peers[target] != nil
+	s.mu.Unlock()
+	if !single {
+		return
+	}
+	r := &desktopFixedReader{raw: raw, peer: target}
+	r.receive = r.poll
+	p.ready = r
+	context.AfterFunc(s.ctx, func() {
+		p.readMu.Lock()
+		if p.ready != nil {
+			p.ready.erase()
+			p.ready = nil
+		}
+		p.readMu.Unlock()
+	})
+}
+
+// Called under the original socket read lock and I/O lease. A deadline
+// may expire while an earlier packet is being consumed. Leave the next
+// packet for a renewed deadline just as the kernel queue would do.
+func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, netip.AddrPort, error) {
+	s := p.socket
+	var none netip.AddrPort
+	for left := DesktopSocketPeerLimit; left > 0; left-- {
+		if !p.connected || s.remote != r.peer || !s.allowed(r.peer) {
+			r.erase()
+			return 0, none, net.ErrClosed
+		}
+		if r.head == r.end {
+			if err := r.fill(min(left, desktopFixedWidth)); err != nil {
+				clear(r.wire[:])
+				clear(r.names[:])
+				r.head, r.end = 0, 0
+				if err == errDesktopFixedUnsupported && left != DesktopSocketPeerLimit {
+					return 0, none, os.NewSyscallError("recvmmsg", r.errno)
+				}
+				return 0, none, s.packetReadError(err)
+			}
+		}
+		s.mu.Lock()
+		deadline := s.readUntil
+		s.mu.Unlock()
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return 0, none, os.ErrDeadlineExceeded
+		}
+		i := r.head
+		peer := r.sender()
+		r.head++
+		data := r.wire[i][:r.frames[i].size]
+		clear(r.names[i][:])
+		if peer != r.peer {
+			clear(data)
+			continue
+		}
+		if !s.allowed(peer) {
+			r.erase()
+			return 0, none, net.ErrClosed
+		}
+		p.samplePressure()
+		if !s.allowed(peer) {
+			r.erase()
+			return 0, none, net.ErrClosed
+		}
+		n := copy(dst, data)
+		clear(data)
+		if r.head == r.end {
+			r.head, r.end = 0, 0
+		}
+		return n, peer, nil
+	}
+	r.erase()
+	return 0, none, errors.New("desktop physical socket rejected ungranted UDP peers")
 }

@@ -109,17 +109,26 @@ func (c *routervpnReplyCache) rewrite(ip header.IPv4, tcp header.TCP, session *T
 
 type routervpnNaiveTCPKey struct{}
 
-// RouterVPNWithNaiveTCP is bound to the validated node graph lifetime.
-// MTU replacement gets a new startup context but keeps that lifetime.
-func RouterVPNWithNaiveTCP(ctx context.Context, mode, start string) context.Context {
+// RouterVPNWithProxyTCP keeps the selected stack and both physical lanes.
+// Native composite profiles can leave stack unset. Their default mixed
+// stack hands TCP to System while keeping UDP on its own dispatcher.
+func RouterVPNWithProxyTCP(ctx context.Context, mode, start, stack string) context.Context {
 	if ctx.Value(routervpnLocalWindowKey{}) != true || (start != "" && start != "off" && start != "direct-aes-256-gcm") {
 		return ctx
 	}
 	switch mode {
-	case "naive-h2", "hysteria2", "naive-h3", "shadowsocks", "ss-v2ray", "split", "max", "reality-vision", "reality-pq-vision", "reality-xhttp", "custom":
-		return context.WithValue(ctx, routervpnNaiveTCPKey{}, true)
+	case "ss-v2ray", "split", "max":
+		if stack != "" && stack != "mixed" && stack != "system" {
+			return ctx
+		}
+	case "naive-h2", "hysteria2", "naive-h3", "shadowsocks", "reality-vision", "reality-pq-vision", "reality-xhttp", "custom":
+		if stack != "system" {
+			return ctx
+		}
+	default:
+		return ctx
 	}
-	return ctx
+	return context.WithValue(ctx, routervpnNaiveTCPKey{}, true)
 }
 
 func (t *NativeTun) routervpnNaiveTCPActive(s *System) bool {
@@ -204,16 +213,24 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 		(tcp[13] != 0x10 && tcp[13] != 0x18) || !ip.DestinationAddr().IsGlobalUnicast() {
 		return false, nil
 	}
-	// This is exactly the reverse branch of processIPv4TCP. Validate the
-	// original tuple there as usual. Do not save or manufacture mappings.
+	// The verified source above selects the reverse branch of processIPv4TCP.
+	// Reuse its live NAT mapping. The offload header needs a fresh partial
+	// checksum, so avoid computing the per-field updates it would replace.
+	if s.tcpNat4 == nil {
+		return false, nil
+	}
+	session := s.tcpNat4.LookupBack(tcp.DestinationPort())
+	if session == nil || !session.Source.Addr().Is4() || !session.Destination.Addr().Is4() {
+		return false, nil
+	}
 	var original [guardLen]byte
 	prefix := virtioNetHdrLen + int(o.HdrLen)
 	copy(original[:], frame[:prefix])
-	back, err := s.processIPv4TCP(ip, tcp)
-	if err != nil || !back {
-		copy(frame[:prefix], original[:])
-		return false, nil
-	}
+	src, dst := session.Destination.Addr().As4(), session.Source.Addr().As4()
+	copy(pkt[12:16], src[:])
+	copy(pkt[16:20], dst[:])
+	tcp.SetSourcePort(session.Destination.Port())
+	tcp.SetDestinationPort(session.Source.Port())
 	ip.SetChecksum(0)
 	ip.SetChecksum(^ip.CalculateChecksum())
 	tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))))

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -90,6 +91,74 @@ func TestIntactReverseMapping(t *testing.T) {
 			dest[i] = p
 		}
 		return dest[:count]
+	}
+	// The mixed reader must flush a preceding UDP packet before borrowing
+	// the next TCP frame. Exercise the actual pending-buffer swap in Linux.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, peer := os.NewFile(uintptr(fds[0]), "tun"), os.NewFile(uintptr(fds[1]), "peer")
+	defer link.Close()
+	defer peer.Close()
+	for _, file := range []*os.File{link, peer} {
+		if err := file.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := RouterVPNWithProxyTCP(RouterVPNWithLocalWindow(t.Context()), "split", "off", "")
+	options := Options{Name: "router-vpn", MTU: 1280, AutoRoute: true, RouterVPNNetworkLifetime: ctx,
+		RouterVPNNetworkContext: ctx, Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.29.94.1/30")}}
+	rawfd, err := link.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &NativeTun{tunFile: link, readRawConn: rawfd, options: options, routervpnOwnedIndex: 1,
+		routervpnNaiveVNET: true, vnetHdr: true, pendingBuffer: make([]byte, 65560), writeBuffer: make([]byte, 65560)}
+	device.options.GSO = true
+	device.gro.disableUDPGRO()
+	stack, err := NewStack("", StackOptions{Context: ctx, Tun: device, TunOptions: options})
+	mixed, ok := stack.(*Mixed)
+	if err != nil || !ok {
+		t.Fatalf("composite lost its original mixed stack: %T %v", stack, err)
+	}
+	mixed.tcpPort, mixed.tcpNat4, mixed.frontHeadroom = s.tcpPort, s.tcpNat4, device.FrontHeadroom()
+	read := device.routervpnReplyReader(mixed.System)
+	if read == nil {
+		t.Fatal("mixed TCP reader missing")
+	}
+	udp := make([]byte, virtioNetHdrLen+28)
+	d := udp[virtioNetHdrLen:]
+	d[0], d[3], d[8], d[9], d[25] = 0x45, 28, 64, unix.IPPROTO_UDP, 8
+	full, _ := makeFrame(1228, 32, 8, 503, 0x18)
+	for _, frame := range [][]byte{udp, full} {
+		if _, err := peer.Write(frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bufs, sizes := make([][]byte, 16), make([]int, 16)
+	for i := range bufs {
+		bufs[i] = make([]byte, virtioNetHdrLen+1280)
+	}
+	if n, err := read(bufs, virtioNetHdrLen, sizes); err != nil || n != 1 || sizes[0] != len(d) ||
+		!bytes.Equal(bufs[0][virtioNetHdrLen:virtioNetHdrLen+sizes[0]], d) || device.pendingLength != len(full) {
+		t.Fatalf("UDP was changed or overtaken: %d %v", n, err)
+	}
+	if n, err := read(bufs, virtioNetHdrLen, sizes); err != nil || n != 0 || device.pendingLength != 0 {
+		t.Fatalf("pending TCP frame not consumed once: %d %v", n, err)
+	}
+	reply := make([]byte, len(full)+1)
+	if n, err := peer.Read(reply); err != nil || n != len(full) {
+		t.Fatalf("TCP write failed: %d %v", n, err)
+	}
+	want, got := split(full, true), split(reply[:len(full)], false)
+	if len(got) != len(want) {
+		t.Fatal("wrong number of segments")
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatal("changed segment", i)
+		}
 	}
 	for _, mss := range []int{524, 1108, 1228} {
 		for _, tcpLen := range []int{20, 32} {

@@ -1,0 +1,83 @@
+package tun
+
+import (
+	"encoding/binary"
+	"net/netip"
+
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
+)
+
+// The Linux packet tunnel owns these vectors only during ReturnPackets.
+// A foreign writer may retain its input and must keep a separate vector.
+func (r *forwardReturn) routervpnSynchronous() bool {
+	owner, ok := any(r).(interface{ RouterVPNImmediateReturn(Return) bool })
+	return ok && owner.RouterVPNImmediateReturn(r)
+}
+
+// Each direction has a constant TCP address and port substitution for the
+// lifetime of a mapped flow. Compute its checksum contribution before the
+// flow is published. Neither direction caches a packet or a socket.
+type routervpnTCPDelta struct {
+	from, to     [4]byte
+	port, mapped uint16
+	ip, tcp      uint16
+}
+
+func routervpnDelta(from, to netip.AddrPort) routervpnTCPDelta {
+	p := routervpnTCPDelta{from: from.Addr().As4(), to: to.Addr().As4(), port: from.Port(), mapped: to.Port()}
+	update := func(sum, before, after uint16) uint16 {
+		if before == after {
+			return sum
+		}
+		return checksum.Combine(sum, checksum.Combine(after, ^before))
+	}
+	for i := 0; i < 4; i += 2 {
+		p.ip = update(p.ip, binary.BigEndian.Uint16(p.from[i:]), binary.BigEndian.Uint16(p.to[i:]))
+	}
+	p.tcp = update(p.ip, p.port, p.mapped)
+	return p
+}
+
+func (f *forwardFlow) routervpnPrepareTCP() {
+	if f.protocol != uint8(header.TCPProtocolNumber) || f.dnatAddress || f.dnatPort ||
+		!f.clientAddress.Is4() || !f.reverseKey.destination.Addr().Is4() ||
+		f.clientSelector == 0 || f.reverseKey.destination.Port() == 0 {
+		return
+	}
+	client := netip.AddrPortFrom(f.clientAddress, f.clientSelector)
+	peer := f.reverseKey.destination
+	f.routervpnForward = routervpnDelta(client, peer)
+	f.routervpnReverse = routervpnDelta(peer, client)
+}
+
+// Called only after the original forward or reverse flow lookup and its
+// lifetime, accounting, MTU and policy checks. The normal rewrite handles
+// every other packet including SYN, fragments, DNAT and IPv6.
+func (d *routervpnTCPDelta) apply(p *forwardPacket, reverse bool) bool {
+	if d.port == 0 || p.protocol != uint8(header.TCPProtocolNumber) || p.fragment || p.isTCPSyn() ||
+		p.ipVersion != 4 || len(p.transport) < header.TCPMinimumSize {
+		return false
+	}
+	ip, ok := p.network.(header.IPv4)
+	if !ok || len(ip) < header.IPv4MinimumSize || ip[0] != 0x45 {
+		return false
+	}
+	tcp := header.TCP(p.transport)
+	if reverse {
+		if tcp.DestinationPort() != d.port || [4]byte(ip[16:20]) != d.from {
+			return false
+		}
+		copy(ip[16:20], d.to[:])
+		tcp.SetDestinationPort(d.mapped)
+	} else {
+		if tcp.SourcePort() != d.port || [4]byte(ip[12:16]) != d.from {
+			return false
+		}
+		copy(ip[12:16], d.to[:])
+		tcp.SetSourcePort(d.mapped)
+	}
+	ip.SetChecksum(^checksum.Combine(^ip.Checksum(), d.ip))
+	tcp.SetChecksum(^checksum.Combine(^tcp.Checksum(), d.tcp))
+	return true
+}

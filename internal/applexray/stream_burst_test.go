@@ -170,3 +170,113 @@ func TestStreamSlowReaderBackPressure(t *testing.T) {
 		t.Fatal("stalled shutdown")
 	}
 }
+
+// Native batches must stay pinned across reads, deadlines and cancellation.
+type ownedTestChunk struct {
+	data     []byte
+	released chan struct{}
+}
+
+func (b *ownedTestChunk) Take(p []byte) (int, bool) {
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, len(b.data) == 0
+}
+func (b *ownedTestChunk) Release() { close(b.released) }
+
+type batchTestTransport struct {
+	net.Conn
+	input chan *ownedTestChunk
+	quit  chan struct{}
+	reads chan struct{}
+	taken chan struct{}
+}
+
+func (r *batchTestTransport) Read([]byte) (int, error) {
+	panic("native batch copied through a stream buffer")
+}
+func (r *batchTestTransport) ReadStreamBatch() (StreamBatch, error) {
+	select {
+	case r.reads <- struct{}{}:
+	case <-r.quit:
+		return nil, net.ErrClosed
+	}
+	select {
+	case b, ok := <-r.input:
+		if !ok {
+			return nil, io.EOF
+		}
+		if r.taken != nil {
+			close(r.taken)
+		}
+		return b, nil
+	case <-r.quit:
+		return nil, net.ErrClosed
+	}
+}
+func (r *batchTestTransport) Close() error { close(r.quit); return r.Conn.Close() }
+
+func TestStreamNativeBatchLifetime(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		wire, peer := net.Pipe()
+		transport := &batchTestTransport{Conn: wire, input: make(chan *ownedTestChunk, 1), quit: make(chan struct{}), reads: make(chan struct{}, 3)}
+		c := NewStreamConn(t.Context(), transport, wire.RemoteAddr())
+		data := bytes.Repeat([]byte("native batch"), 8192)
+		first := &ownedTestChunk{data: data, released: make(chan struct{})}
+		transport.input <- first
+		close(transport.input)
+		buf := make([]byte, len(data))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, e := io.ReadFull(c, buf[:3]); e != nil {
+			t.Fatal(e)
+		}
+		<-transport.reads
+		_ = c.SetReadDeadline(time.Now().Add(-time.Second))
+		if n, e := c.Read(buf[3:]); n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+			t.Fatal("deadline lost", n, e)
+		}
+		select {
+		case <-first.released:
+			t.Fatal("premature release")
+		case <-transport.reads:
+			t.Fatal("reader outran consumer")
+		default:
+		}
+		if !abort {
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.ReadFull(c, buf[3:]); err != nil || !bytes.Equal(buf, data) {
+				t.Fatal("wrong bytes", err)
+			}
+			if n, err := c.Read(buf[:2]); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatal("wrong terminal", n, err)
+			}
+		}
+		_ = c.Close()
+		_ = peer.Close()
+		select {
+		case <-first.released:
+		case <-time.After(time.Second):
+			t.Fatal("lost outstanding batch")
+		}
+	}
+}
+func TestStreamCloseBeforeFirstBatch(t *testing.T) {
+	wire, peer := net.Pipe()
+	defer peer.Close()
+	r := &batchTestTransport{Conn: wire, taken: make(chan struct{}), input: make(chan *ownedTestChunk, 1), quit: make(chan struct{}), reads: make(chan struct{}, 2)}
+	c := NewStreamConn(t.Context(), r, wire.RemoteAddr())
+	first := &ownedTestChunk{data: []byte("pending"), released: make(chan struct{})}
+	r.input <- first
+	<-r.reads
+	select {
+	case <-r.taken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker never took batch")
+	}
+	_ = c.Close()
+	select {
+	case <-first.released:
+	case <-time.After(time.Second):
+		t.Fatal("undelivered batch leaked")
+	}
+}

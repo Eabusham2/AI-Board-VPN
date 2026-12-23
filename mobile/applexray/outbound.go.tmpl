@@ -252,7 +252,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		request.Release()
 		return nil, err
 	}
-	stream := applexray.NewStreamConn(ctx, &rayConn{Conn: conn, cancel: request.Cancel, stop: stop, release: request.Release}, destination)
+	owner := &rayConn{Conn: conn, cancel: request.Cancel, stop: stop, release: request.Release}
+	var transport net.Conn = owner
+	if reader, ok := conn.(xbuf.Reader); ok {
+		transport = &streamRay{rayConn: owner, reader: reader}
+	}
+	stream := applexray.NewStreamConn(ctx, transport, destination)
 	if err = request.Publish(stream); err != nil {
 		return nil, err
 	}
@@ -334,6 +339,36 @@ func (c *rayConn) Close() error {
 	var err error
 	c.once.Do(func() { defer c.release(); c.stop(); c.cancel(); err = c.Conn.Close() })
 	return err
+}
+
+// Use the same buffered Xray reader as Conn.Read. The deadline worker
+// lends the batch to one consumer and waits for Release before reading
+// again. No underlying socket or replacement dialer is exposed.
+type streamRay struct {
+	*rayConn
+	reader  xbuf.Reader
+	pending xbuf.MultiBuffer
+}
+
+func (c *streamRay) ReadStreamBatch() (applexray.StreamBatch, error) {
+	batch, err := c.reader.ReadMultiBuffer()
+	if batch.IsEmpty() {
+		xbuf.ReleaseMulti(batch)
+		return nil, err
+	}
+	c.pending = batch
+	return c, err
+}
+
+func (c *streamRay) Take(p []byte) (int, bool) {
+	var n int
+	c.pending, n = xbuf.SplitBytes(c.pending, p)
+	return n, c.pending.IsEmpty()
+}
+
+func (c *streamRay) Release() {
+	xbuf.ReleaseMulti(c.pending)
+	c.pending = nil
 }
 
 type bindingKey struct{}

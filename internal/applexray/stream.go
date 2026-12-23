@@ -9,10 +9,25 @@ import (
 	"time"
 )
 
-// The upstream Xray connection has no working deadlines. Writes retain
-// their net.Pipe deadline and partial-write behavior. The read worker hands
-// over one buffer at a time. A TLS reader can take its header and body from
-// that same buffer without waking the worker for each short read.
+// StreamBatch holds one native read. Take copies directly into the caller's
+// buffer and reports when the entire batch has been consumed. Release also
+// disposes of any unread tail when the session closes.
+type StreamBatch interface {
+	Take([]byte) (int, bool)
+	Release()
+}
+
+type streamBatchReader interface {
+	ReadStreamBatch() (StreamBatch, error)
+}
+
+// The upstream Xray connection has no working deadlines. Keep the deadline
+// worker and a single outstanding read, including across short TLS reads.
+type streamRead struct {
+	data  []byte
+	batch StreamBatch
+}
+
 type StreamConn struct {
 	net.Conn
 	transport net.Conn
@@ -23,8 +38,8 @@ type StreamConn struct {
 	closeErr  error
 
 	readMu     sync.Mutex
-	pending    []byte
-	available  chan []byte
+	pending    streamRead
+	available  chan streamRead
 	consumed   chan struct{}
 	deadlineMu sync.Mutex
 	deadline   time.Time
@@ -35,7 +50,7 @@ type StreamConn struct {
 func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *StreamConn {
 	client, bridge := net.Pipe()
 	conn := &StreamConn{Conn: client, transport: transport, bridge: bridge, remote: remote, done: make(chan struct{}),
-		available: make(chan []byte), consumed: make(chan struct{}, 1), changed: make(chan struct{})}
+		available: make(chan streamRead), consumed: make(chan struct{}, 1), changed: make(chan struct{})}
 	go func() {
 		select {
 		case <-owner.Done():
@@ -49,19 +64,34 @@ func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *
 }
 
 func (c *StreamConn) receive() {
-	// Only this goroutine may refill the buffer. Do not start another read
-	// until the current chunk is consumed, even when Xray can run ahead.
-	data := make([]byte, 32<<10)
+	// Native Xray already owns a batch. Only ordinary net.Conn transports
+	// need the intermediate read buffer.
+	reader, _ := c.transport.(streamBatchReader)
+	var data []byte
+	if reader == nil {
+		data = make([]byte, 32<<10)
+	}
 	for {
-		n, err := c.transport.Read(data)
-		if n < 0 || n > len(data) {
-			n, err = 0, io.ErrUnexpectedEOF
+		var item streamRead
+		var err error
+		if reader != nil {
+			item.batch, err = reader.ReadStreamBatch()
+		} else {
+			var n int
+			n, err = c.transport.Read(data)
+			if n < 0 || n > len(data) {
+				n, err = 0, io.ErrUnexpectedEOF
+			}
+			item.data = data[:n:n]
 		}
-		if n != 0 {
+		if item.batch != nil || len(item.data) != 0 {
 			select {
 			case <-c.done:
+				if item.batch != nil {
+					item.batch.Release()
+				}
 				return
-			case c.available <- data[:n:n]:
+			case c.available <- item:
 			}
 			select {
 			case <-c.done:
@@ -99,11 +129,20 @@ func (c *StreamConn) Read(b []byte) (int, error) {
 		if len(b) == 0 {
 			return 0, nil
 		}
-		if len(c.pending) > 0 {
-			n := copy(b, c.pending)
-			c.pending = c.pending[n:]
-			if len(c.pending) == 0 {
-				c.pending = nil
+		if batch := c.pending.batch; batch != nil {
+			n, drained := batch.Take(b)
+			if drained {
+				batch.Release()
+				c.pending = streamRead{}
+				c.consumed <- struct{}{}
+			}
+			return n, nil
+		}
+		if len(c.pending.data) > 0 {
+			n := copy(b, c.pending.data)
+			c.pending.data = c.pending.data[n:]
+			if len(c.pending.data) == 0 {
+				c.pending = streamRead{}
 				c.consumed <- struct{}{}
 			}
 			return n, nil
@@ -144,6 +183,12 @@ func (c *StreamConn) closeWithReadError(err error) error {
 	c.once.Do(func() {
 		c.readErr = err
 		close(c.done)
+		c.readMu.Lock()
+		if c.pending.batch != nil {
+			c.pending.batch.Release()
+		}
+		c.pending = streamRead{}
+		c.readMu.Unlock()
 		_ = c.Conn.Close()
 		_ = c.bridge.Close()
 		c.closeErr = c.transport.Close()

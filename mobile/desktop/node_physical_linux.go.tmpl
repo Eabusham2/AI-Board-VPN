@@ -119,6 +119,14 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 				} else if options.UnwrappedTunnelUDP && outer.Type == mobilemultihop.PQType {
 					options.PressurePeer = linuxPQDataPeer(config, transport, outer)
 				}
+				// Only an enrolled QUIC carrier with one fixed, protected UDP
+				// destination may collect adjacent datagrams. This excludes
+				// DNS, packet tunnels, AES relays and additional roots.
+				if options.UnwrappedTunnelUDP && !meta.AppTCP && !outer.DynamicSOCKSUDP &&
+					(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
+					(h3 || transport == "hysteria2" && outer.Type == "hysteria2") {
+					options.ProxyBatchPeer = options.PressurePeer
+				}
 			}
 			fast := transport == "awg2-fast"
 			strong := transport == "awg2-strong"
@@ -188,12 +196,11 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 		}
 		index, name := selected.Index, selected.Name
 		addresses := append([]netip.Prefix(nil), selected.Addresses...)
-		unwrapped := options.UnwrappedTunnelUDP
 		physicalCurrent := func() bool {
 			if !current() {
 				return false
 			}
-			return nodeLinuxPhysicalInterfaceCurrent(manager, unwrapped, index, name, addresses)
+			return nodeLinuxPhysicalInterfaceCurrent(manager, index, name, addresses)
 		}
 		physicalCurrentContext := func(observeCtx context.Context) error {
 			if err := n.MatchesContext(observeCtx, capture.SessionID, capture.SourceSHA256); err != nil {
@@ -228,9 +235,9 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 // snapshot used by DefaultNetworkInterface. Read both afresh on every call,
 // in the same order, and keep the selected value local. Returning a pointer
 // to a range copy allocates in each per-packet ownership observation.
-func nodeLinuxPhysicalInterfaceCurrent(manager adapter.NetworkManager, unwrapped bool, index int, name string, addresses []netip.Prefix) bool {
+func nodeLinuxPhysicalInterfaceCurrent(manager adapter.NetworkManager, index int, name string, addresses []netip.Prefix) bool {
 	var selected adapter.NetworkInterface
-	if native, ok := manager.(*route.NetworkManager); ok && unwrapped {
+	if native, ok := manager.(*route.NetworkManager); ok {
 		monitor := native.InterfaceMonitor()
 		if monitor == nil {
 			return false

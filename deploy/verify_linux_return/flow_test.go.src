@@ -1,0 +1,89 @@
+//go:build linux && !android
+
+package tun
+
+import (
+	"bytes"
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"net/netip"
+	"testing"
+)
+
+func tcpFlowFrame(original netip.AddrPort, reverse bool) []byte {
+	buf := make([]byte, 60)
+	buf[0] = 0x45
+	buf[3] = 60
+	buf[8] = 64
+	buf[9] = 6
+	buf[32] = 0x50
+	buf[33] = 0x10
+	peer := netip.MustParseAddrPort("192.0.2.51:443")
+	a, b := original, peer
+	if reverse {
+		a, b = b, a
+	}
+	copy(buf[12:16], a.Addr().AsSlice())
+	copy(buf[16:20], b.Addr().AsSlice())
+	tcp := header.TCP(buf[20:])
+	tcp.SetSourcePort(a.Port())
+	tcp.SetDestinationPort(b.Port())
+	return buf
+}
+
+func TestDesktopFlowTranslation(t *testing.T) {
+	for _, casePair := range [][2]string{{"172.29.94.1:33201", "10.0.0.2:49985"}, {"10.1.0.2:65535", "10.1.0.2:65535"}, {"192.0.2.130:57321", "192.0.2.130:5322"}, {"192.0.2.82:443", "10.0.0.19:443"}} {
+		local, peer := netip.MustParseAddrPort(casePair[0]), netip.MustParseAddrPort(casePair[1])
+		flow := &forwardFlow{protocol: 6, clientAddress: local.Addr(), clientSelector: local.Port(), reverseKey: flowKey{destination: peer}}
+		flow.routervpnPrepareTCP()
+		for _, rev := range []bool{false, true} {
+			a, b, plan := local, peer, &flow.routervpnForward
+			rule := rewriteRule{sourceAddress: addrToTCPIP(b.Addr()), sourcePort: b.Port(), rewriteSourcePort: true}
+			if rev {
+				a, b, plan = peer, local, &flow.routervpnReverse
+				rule = rewriteRule{destinationAddress: addrToTCPIP(b.Addr()), destinationPort: b.Port(), rewriteDestinationPort: true}
+			}
+			raw := tcpFlowFrame(a, rev)
+			for i := 0; i <= 65535; i += 257 {
+				x, y := bytes.Clone(raw), bytes.Clone(raw)
+				for _, v := range [][]byte{x, y} {
+					header.IPv4(v).SetChecksum(uint16(i))
+					header.TCP(v[20:]).SetChecksum(^uint16(i))
+				}
+				parsed, ok := parseForwardPacket(x)
+				if !ok {
+					t.Fatal("parse")
+				}
+				ref, _ := parseForwardPacket(y)
+				applyRewrite(&ref, &rule)
+				if !plan.apply(&parsed, rev) || !bytes.Equal(x, y) {
+					t.Fatalf("different output %v, reverse %v, checksum %x", casePair, rev, i)
+				}
+			}
+			for _, ix := range []int{0, 9, 33, 12, 20} {
+				data := bytes.Clone(raw)
+				if rev && ix == 12 {
+					ix = 16
+				}
+				if rev && ix == 20 {
+					ix = 22
+				}
+				if ix == 33 {
+					data[ix] = 2
+				} else {
+					data[ix] ^= 1
+				}
+				expected := bytes.Clone(data)
+				if p, ok := parseForwardPacket(data); ok && (plan.apply(&p, rev) || !bytes.Equal(expected, data)) {
+					t.Fatal("unexpected rewrite", ix)
+				}
+			}
+		}
+		for _, test := range []*forwardFlow{{protocol: 17}, {protocol: 6, dnatPort: true}, {protocol: 6, dnatAddress: true}} {
+			test.clientAddress, test.clientSelector, test.reverseKey = local.Addr(), local.Port(), flow.reverseKey
+			test.routervpnPrepareTCP()
+			if test.routervpnForward.port != 0 || test.routervpnReverse.port != 0 {
+				t.Fatal("unexpected shortcut")
+			}
+		}
+	}
+}

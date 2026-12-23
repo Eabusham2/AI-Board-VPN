@@ -10,8 +10,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
-    ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun'),
-     '^(TestDesktopAWGReturn|TestIntactReverseMapping)$', 2),
+    ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),
+     '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation)$', 4),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
      '^TestRouterVPNLoan', 4),
 ]

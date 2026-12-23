@@ -194,6 +194,12 @@ type desktopSocketPacket struct {
 	pressure     func()
 	countdown    uint8
 	waitWritable func() error
+	ready        desktopReadyDatagrams
+}
+
+type desktopReadyDatagrams interface {
+	next(*desktopSocketPacket, []byte) (int, netip.AddrPort, error)
+	erase()
 }
 
 func (p *desktopSocketPacket) ReadFrom(data []byte) (int, net.Addr, error) {
@@ -219,9 +225,20 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 	defer p.readMu.Unlock()
 	s := p.socket
 	if err := s.beginIO(); err != nil {
+		if p.ready != nil {
+			p.ready.erase()
+		}
 		return 0, netip.AddrPort{}, err
 	}
 	defer s.io.Done()
+	if p.ready != nil {
+		n, peer, err := p.ready.next(p, data)
+		if err != errDesktopFixedUnsupported {
+			return n, peer, err
+		}
+		p.ready.erase()
+		p.ready = nil
+	}
 	// Never put an ungranted peer's datagram in application-owned memory.
 	// Keep one full-datagram quarantine per socket, including for small callers.
 	if p.readBuffer == nil {
@@ -333,11 +350,18 @@ func (p *desktopSocketPacket) Close() error {
 	// Interrupt and join the physical read before waiting for its quarantine.
 	err := p.socket.close()
 	p.readMu.Lock()
+	if p.ready != nil {
+		p.ready.erase()
+		p.ready = nil
+	}
 	clear(p.readBuffer)
 	p.readBuffer = nil
 	p.readMu.Unlock()
 	return err
 }
+
+var errDesktopFixedUnsupported = errors.New("protected UDP group read unsupported")
+
 func (p *desktopSocketPacket) LocalAddr() net.Addr           { return net.UDPAddrFromAddrPort(p.socket.local) }
 func (p *desktopSocketPacket) SetDeadline(t time.Time) error { return p.socket.deadline(t, true, true) }
 func (p *desktopSocketPacket) SetReadDeadline(t time.Time) error {

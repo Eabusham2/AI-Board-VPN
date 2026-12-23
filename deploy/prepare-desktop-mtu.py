@@ -40,6 +40,84 @@ DARWIN_ROUTE_REFUSAL = b'''				if err != nil {
 SYSTEM_SOURCE_SHA256 = 'c54e4eadbd7bda02716294591fb263e7a1fa55afa17c0901d8f75ce3f96fe800'
 
 
+MIXED_SOURCE_SHA256 = 'd817033cd394856bb1ee70c11d129135160c62702b959082b7785a9bebacdc24'
+
+
+FLOW_SOURCE_SHA256 = 'bdfc3bac4b20749310d9c61ce758fbd3c98ed2dff0fc613205f1d0319dded09e'
+
+
+def desktop_flow_patch(raw):
+    if hashlib.sha256(raw).hexdigest() != FLOW_SOURCE_SHA256:
+        raise ValueError('Pinned desktop flow dispatcher changed')
+    patches = (
+        (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta'),
+        (b'\tnat.insert(reverseKey, flow)', b"""	if d.returnPath.routervpnSynchronous() {
+		flow.routervpnPrepareTCP()
+	}
+	nat.insert(reverseKey, flow)"""),
+        (b'\t} else {\n\t\tapplyRewrite(packet, &flow.forwardRule)', b'\t} else if !flow.routervpnForward.apply(packet, false) {\n\t\tapplyRewrite(packet, &flow.forwardRule)'),
+        (b'\t} else {\n\t\tapplyRewrite(&parsed, &flow.reverseRule)', b'\t} else if !flow.routervpnReverse.apply(&parsed, true) {\n\t\tapplyRewrite(&parsed, &flow.reverseRule)'),
+        (b"""	var writeBatch [][]byte
+	for _, raw := range packets {
+		switch r.classifyReturn(raw, natList, revMap, headroom, now) {""", b"""	var writeBatch [][]byte
+	// A whole batch of mapped returns can use its original vector. On
+	// the first exception separate the prefix before compacting the input.
+	borrow := r.routervpnSynchronous()
+	if borrow {
+		writeBatch = packets[:0]
+	}
+	for i, raw := range packets {
+		decision := r.classifyReturn(raw, natList, revMap, headroom, now)
+		if borrow && decision != returnWrite {
+			borrow = false
+			writeBatch = nil
+			if i > 0 {
+				writeBatch = make([][]byte, i, len(packets))
+				copy(writeBatch, packets[:i])
+			}
+		}
+		switch decision {"""),
+    )
+    for before, after in patches:
+        if raw.count(before) != 1:
+            raise ValueError('Pinned packet mapping boundary changed')
+        raw = raw.replace(before, after, 1)
+    return raw
+
+
+def linux_batch_reader(raw, mixed):
+    """Share the kernel TCP return path without changing mixed UDP dispatch."""
+    receiver, system, slot = (('m', 'm.System', 'm.mtu+PacketOffset+m.frontHeadroom') if mixed else
+                              ('s', 's', 's.mtu+s.frontHeadroom'))
+    init = f'\tpacketSizes := make([]int, batchSize)\n\tfor i := range packetBuffers {{\n\t\tpacketBuffers[i] = make([]byte, {slot})'
+    batch = f'linuxTUN.BatchRead(packetBuffers, {receiver}.frontHeadroom, packetSizes)'
+    source = f"""	packetSizes := make([]int, batchSize)
+	readBatch := linuxTUN.BatchRead
+	if owner, ok := linuxTUN.(interface {{
+		routervpnReplyReader(*System) func([][]byte, int, []int) (int, error)
+	}}); ok {{
+		if read := owner.routervpnReplyReader({system}); read != nil {{
+			readBatch = read
+		}}
+	}}
+	slotLen := {slot}
+	slotCap := slotLen
+	if link, ok := linuxTUN.(interface{{ routervpnPairReturns(*System) bool }}); ok && link.routervpnPairReturns({system}) {{
+		slotCap += slotLen
+	}}
+	for i := range packetBuffers {{
+		packetBuffers[i] = make([]byte, slotLen, slotCap)"""
+    if raw.count(init.encode()) != 1 or raw.count(batch.encode()) != 1:
+        raise ValueError('Pinned Linux batched TUN reader changed')
+    return raw.replace(init.encode(), source.encode()).replace(batch.encode(), batch.replace('linuxTUN.BatchRead', 'readBatch').encode())
+
+
+def mixed_reader_patch(raw):
+    if hashlib.sha256(raw).hexdigest() != MIXED_SOURCE_SHA256:
+        raise ValueError('Pinned native mixed stack source changed')
+    return linux_batch_reader(raw, mixed=True)
+
+
 def system_reader_patch(raw):
     """Bound the local TUN sender only after the system stack resolves its NAT session."""
     if hashlib.sha256(raw).hexdigest() != SYSTEM_SOURCE_SHA256:
@@ -47,16 +125,8 @@ def system_reader_patch(raw):
     original = b'\t\tgo s.handler.NewConnectionEx(s.ctx, conn, M.SocksaddrFromNetIP(session.Source), M.SocksaddrFromNetIP(session.Destination), nil)'
     if raw.count(original) != 1:
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
+    raw = linux_batch_reader(raw, mixed=False)
     edits = (
-        (b'func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {', b'func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {\n readBatch := linuxTUN.BatchRead\n if owner,ok:=linuxTUN.(interface{routervpnReplyReader(*System) func([][]byte,int,[]int)(int,error)});ok{\n  if read:=owner.routervpnReplyReader(s);read!=nil{readBatch=read}\n }'),
-        (b'n, err := linuxTUN.BatchRead(packetBuffers, s.frontHeadroom, packetSizes)', b'n, err := readBatch(packetBuffers, s.frontHeadroom, packetSizes)'),
-        (b'\tfor i := range packetBuffers {\n\t\tpacketBuffers[i] = make([]byte, s.mtu+s.frontHeadroom)', b"""	slotLen := s.mtu + s.frontHeadroom
-	slotCap := slotLen
-	if link, ok := linuxTUN.(interface{ routervpnPairReturns(*System) bool }); ok && link.routervpnPairReturns(s) {
-		slotCap += slotLen
-	}
-	for i := range packetBuffers {
-		packetBuffers[i] = make([]byte, slotLen, slotCap)"""),
         (b'type System struct {', b'type System struct {\n\troutervpnReply4      func(header.IPv4, header.TCP, *TCPSession)'),
         (b'\tpacketBuffer := make([]byte, s.mtu+PacketOffset)', b"""	if link, ok := s.tun.(interface {
 		routervpnStreamReplies(*System) func(header.IPv4, header.TCP, *TCPSession)
@@ -227,9 +297,17 @@ def verify_linux_retirement_source(vendor, go='go'):
     if (system.is_symlink() or not system.is_file() or stack.is_symlink() or not stack.is_file()
             or stack.read_bytes() != system_reader_patch(system.read_bytes())):
         raise ValueError('Native system reader differs from the pinned desktop projection')
+    mixed, mixed_source = native / 'stack_mixed.go', pristine.with_name('stack_mixed.go')
+    if (mixed_source.is_symlink() or not mixed_source.is_file() or mixed.is_symlink() or not mixed.is_file()
+            or mixed.read_bytes() != mixed_reader_patch(mixed_source.read_bytes())):
+        raise ValueError('Native mixed reader differs from the pinned desktop projection')
+    dispatch, upstream = native / 'flow_dispatch.go', pristine.with_name('flow_dispatch.go')
+    if (upstream.is_symlink() or not upstream.is_file() or dispatch.is_symlink() or not dispatch.is_file()
+            or dispatch.read_bytes() != desktop_flow_patch(upstream.read_bytes())):
+        raise ValueError('Native flow dispatcher differs from the pinned desktop projection')
     # The address history is meaningful only with the exact constructor,
     # notification parser and shared receipt codec that produced it.
-    for name in ('sing_tun_local_window_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
+    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
         original = ROOT/'mobile/desktop'/name
         projected = native/('routervpn_'+name.removesuffix('.tmpl'))
         if original.is_symlink() or projected.is_symlink() or not projected.is_file() or projected.read_bytes() != original.read_bytes():
@@ -417,10 +495,14 @@ def prepare(vendor):
             raw = path.read_bytes()
             if relative.as_posix() == 'flow_nat.go':
                 raw = RETAINED.flow_nat_patch(raw)
+            elif relative.as_posix() == 'flow_dispatch.go':
+                raw = desktop_flow_patch(raw)
             elif relative.as_posix() == 'stack_gvisor.go':
                 raw = RETAINED.gvisor_stack_patch(raw)
             elif relative.as_posix() == 'stack_system.go':
                 raw = system_reader_patch(raw)
+            elif relative.as_posix() == 'stack_mixed.go':
+                raw = mixed_reader_patch(raw)
             if relative.as_posix() == 'tun.go':
                 before = b'return nil, E.New("no IPv4 server configured and no usable next address in ", o.Inet6Address[0], " for DNS")'
                 after = b'return nil, E.New("no IPv4 server configured and no usable next address in ", o.Inet4Address[0], " for DNS")'
@@ -496,7 +578,7 @@ def prepare(vendor):
     prepared = inbound_retirement_patch(raw)
     if prepared != raw:
         inbound.write_bytes(prepared)
-    for name in ('sing_tun_local_window_linux.go.tmpl', 'sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
+    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
         path = ROOT/'mobile/desktop'/name
         if path.is_symlink():
             raise ValueError('Linked native network receipt template')
