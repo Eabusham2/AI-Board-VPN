@@ -229,18 +229,33 @@ def prepare_desktop_hy2(vendor):
                         flow.write_bytes(old_flow)
                     raise
 
-        if hashlib.sha256(old).hexdigest() in (HY2.PRIMARY_HELPER_SHA256, HY2.FOUR_SLOT_HELPER_SHA256):
-            _, _, _, template, prepared, _ = HY2.plan(vendor)
+        # These versions use the same authenticated packet dispatcher.
+        # The primary-window change touches only the original outbound.
+        # Do not accept a partial edit, including when upgrading both the
+        # TCP session helper and the primary selector in one preparation.
+        _, primary, expected, template, prepared, upgrading = HY2.plan(vendor)
+        original = primary.read_bytes()
+        if not prepared and (not upgrading or hashlib.sha256(original).hexdigest() != HY2.PRIOR_ASSOCIATION):
+            raise ValueError('Unexpected desktop Hysteria2 version')
+        replace_helper = hashlib.sha256(old).hexdigest() in (HY2.PRIMARY_HELPER_SHA256, HY2.FOUR_SLOT_HELPER_SHA256)
+        if not replace_helper and old != template:
+            raise ValueError('Unexpected desktop Hysteria2 session helper')
+        try:
             if not prepared:
-                raise ValueError('Unexpected desktop Hysteria2 version')
-            try:
+                if primary.is_symlink() or primary.read_bytes() != original:
+                    raise ValueError('Hysteria2 outbound changed during upgrade')
+                primary.write_bytes(expected)
+            if replace_helper:
+                if helper.is_symlink() or helper.read_bytes() != old:
+                    raise ValueError('Hysteria2 session helper changed during upgrade')
                 helper.write_bytes(template)
-                verify_or_upgrade_credit()
-            except BaseException:
-                helper.write_bytes(old)
-                raise
-        else:
             verify_or_upgrade_credit()
+        except BaseException:
+            if replace_helper and not helper.is_symlink() and helper.read_bytes() == template:
+                helper.write_bytes(old)
+            if not prepared and not primary.is_symlink() and primary.read_bytes() == expected:
+                primary.write_bytes(original)
+            raise
         return
     prepare_ordered_hy2(vendor)
     for new, prior, name in revisions:

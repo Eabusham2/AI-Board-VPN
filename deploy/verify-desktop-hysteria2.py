@@ -20,6 +20,7 @@ SOURCE = HERE / 'verify_hysteria2'
 CASES = {
     'hysteria2': ('Backlog', 'Budget', 'Cancellation', 'Fragment', 'SingleOverflow', 'PrimarySessions'),
     'quic': ('Transport', 'DrainedCredit'),
+    'primary': ('PrimaryWindows',),
 }
 
 
@@ -42,6 +43,7 @@ def verify(core, race):
     paths = {
         core / policy.BURST_HY2['copy'] / 'hysteria2': SOURCE / 'delivery_test.go.src',
         core / policy.BURST_QUIC['copy']: SOURCE / 'transport_test.go.src',
+        core / 'protocol/hysteria2': SOURCE / 'primary_test.go.src',
     }
     files = {}
     for directory, source in paths.items():
@@ -58,7 +60,7 @@ def verify(core, race):
                '-count=1', '-v', '-run=^TestRouterVPNDesktop', '-timeout=30s']
         if race:
             cmd.append('-race')
-        cmd.extend([policy.BURST_HY2['module'] + '/hysteria2', policy.BURST_QUIC['module']])
+        cmd.extend(['-tags=with_quic', policy.BURST_HY2['module'] + '/hysteria2', policy.BURST_QUIC['module'], './protocol/hysteria2'])
         result = subprocess.run(cmd, cwd=core, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         print(result.stdout, end='')

@@ -20,7 +20,8 @@ ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
 PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
 PRIOR_STREAM = '6af4c67794222f49169949f7084dc6fef73db1e1341ef1e93c951c4ada3a1721'
-PREPARED = 'a9b9b790c8a19d58783e94699efe8e0fc3785152118e89f6182a20d84d908328'
+PREPARED = '8ca8e6888da851f20e50108febbd3651b327a8442bcaa14343c8d94e0aeaa1c0'
+PRIOR_ASSOCIATION = 'a9b9b790c8a19d58783e94699efe8e0fc3785152118e89f6182a20d84d908328'
 PRIOR_LAB = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
 PRIOR_ISOLATED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
@@ -713,6 +714,32 @@ ASSOCIATION_PATCH = {'guards': {OUTBOUND: 'e8c1010b5ca10c6f1ddeeb9ddb68e52aa35db
 				len(graph.Outbounds) == 3 && len(graph.Endpoints) == 0)),'''),
     )}}
 
+
+# A launch option, not a change to QUIC's defaults for unrelated callers.
+# Match the exact signed outbound going in and the complete prior adapter
+# on upgrade, including its ownership and cancellation checks.
+PRIMARY_WINDOWS = {'guards': {OUTBOUND: '19e9e8c2483c456c449571e81aff79e0395b2e8f'}, 'patches': {OUTBOUND: (
+    ('\tclient, err := hysteria2.NewClient(clientOptions)\n',
+     '\trouterVPNPrimaryWindows(tag, options, &clientOptions)\n'
+     '\tclient, err := hysteria2.NewClient(clientOptions)\n'),
+    ('''func routerVPNParallelTCP(tag string, o option.Hysteria2OutboundOptions) bool {''', '''// The original standalone transport advertises the normal Hysteria2
+// windows. Only a verified, directly attached primary may use them.
+// Lower packet carriers share a queue and retain their separate credit
+// policy. Never replace configured limits or affect UDP session ownership.
+func routerVPNPrimaryWindows(tag string, outbound option.Hysteria2OutboundOptions, client *hysteria2.ClientOptions) {
+	if !routerVPNParallelTCP(tag, outbound) || outbound.Detour != "routervpn-node-physical-egress" ||
+		client.SalamanderPassword == "" || client.GeckoPassword != "" || client.RealmOptions != nil ||
+		len(client.ServerPorts) != 0 || client.SendBPS != 0 || client.ReceiveBPS != 0 ||
+		client.QUICOptions.StreamReceiveWindow != 0 || client.QUICOptions.ConnectionReceiveWindow != 0 {
+		return
+	}
+	client.QUICOptions.StreamReceiveWindow = hysteria.DefaultStreamReceiveWindow
+	client.QUICOptions.ConnectionReceiveWindow = hysteria.DefaultConnReceiveWindow
+}
+
+func routerVPNParallelTCP(tag string, o option.Hysteria2OutboundOptions) bool {'''),
+)}}
+
 def inputs():
     return [Path(__file__).resolve(), *OWNER.inputs()]
 
@@ -746,6 +773,8 @@ def plan(vendor):
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
     if prepared:
+        raw = OWNER.transform(PRIMARY_WINDOWS, OUTBOUND, raw, reverse=True)
+    if hashlib.sha256(raw).hexdigest() == PRIOR_ASSOCIATION:
         raw = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, raw, reverse=True)
     if hashlib.sha256(raw).hexdigest() == PRIOR_STREAM:
         raw = OWNER.transform(STREAM_PATCH, OUTBOUND, raw, reverse=True)
@@ -782,6 +811,9 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_STREAM:
         raise ValueError('Native Hysteria2 verified stream projection changed')
     expected = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, expected)
+    if hashlib.sha256(expected).hexdigest() != PRIOR_ASSOCIATION:
+        raise ValueError('Native Hysteria2 association projection changed')
+    expected = OWNER.transform(PRIMARY_WINDOWS, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
@@ -805,7 +837,7 @@ def upgrade_pair(vendor, spec):
     old = helper.read_bytes()
     # The association change only updated outbound.go. A checkout at the
     # preceding stream revision already has the current ownership helper.
-    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB, PRIOR_STREAM):
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB, PRIOR_STREAM, PRIOR_ASSOCIATION):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.prepare_existing(spec, vendor/spec['copy'])

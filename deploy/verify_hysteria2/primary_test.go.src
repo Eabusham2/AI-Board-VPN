@@ -1,0 +1,56 @@
+package hysteria2
+
+import (
+	"testing"
+
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-quic/hysteria"
+	"github.com/sagernet/sing-quic/hysteria2"
+)
+
+func TestRouterVPNDesktopPrimaryWindows(t *testing.T) {
+	for _, name := range []string{"primary", "outer", "start", "unowned", "unmasked", "explicit-stream", "explicit-connection", "limited", "ports", "insecure", "empty"} {
+		var o option.Hysteria2OutboundOptions
+		o.Detour = "routervpn-node-physical-egress"
+		o.Password = "test"
+		o.TLS = &option.OutboundTLSOptions{Enabled: true}
+		o.Obfs = &option.Hysteria2Obfs{Type: hysteria2.ObfsTypeSalamander}
+		tag := "proxy"
+		v := hysteria2.ClientOptions{SalamanderPassword: "test-mask"}
+		switch name {
+		case "outer":
+			tag = "routervpn-custom-1-proxy"
+		case "start":
+			o.Detour = "start-layer-aes"
+		case "unowned":
+			o.Detour = "other"
+		case "unmasked":
+			o.Obfs = nil
+			v.SalamanderPassword = ""
+		case "explicit-stream":
+			v.QUICOptions.StreamReceiveWindow = 1 << 20
+		case "explicit-connection":
+			v.QUICOptions.ConnectionReceiveWindow = 6 << 20
+		case "limited":
+			v.ReceiveBPS = 20 << 20
+		case "ports":
+			v.ServerPorts = []string{"2000:3000"}
+		case "insecure":
+			o.TLS.Insecure = true
+		case "empty":
+			o.Password = ""
+		}
+		want := v.QUICOptions
+		if name == "primary" {
+			want.StreamReceiveWindow = hysteria.DefaultStreamReceiveWindow
+			want.ConnectionReceiveWindow = hysteria.DefaultConnReceiveWindow
+			if want.StreamReceiveWindow != 8<<20 || want.ConnectionReceiveWindow != 20<<20 {
+				t.Fatal("pinned protocol changed")
+			}
+		}
+		routerVPNPrimaryWindows(tag, o, &v)
+		if v.QUICOptions != want {
+			t.Fatal("mismatched window selection", name)
+		}
+	}
+}
