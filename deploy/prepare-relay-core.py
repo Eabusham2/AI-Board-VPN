@@ -203,7 +203,23 @@ def prepare_desktop_hy2(vendor):
     # Never accept a partial or edited projection as an upgrade source.
     datagrams = vendor / BURST_QUIC['copy']
     if datagrams.exists() and HY2.OWNER.git_blob(HY2.owned(datagrams, 'datagram_queue.go').read_bytes()) != BURST_QUIC['guards']['datagram_queue.go']:
-        verify()
+        # The previous desktop burst module has a different QUIC digest
+        # from the mobile module. Upgrade only its known TCP helper, and
+        # roll back if any other input differs from the complete projection.
+        helper = HY2.owned(vendor, BURST_HY2['copy'] + '/' + HY2.HELPER)
+        old = helper.read_bytes()
+        if hashlib.sha256(old).hexdigest() == HY2.FOUR_SLOT_HELPER_SHA256:
+            _, _, _, template, prepared, _ = HY2.plan(vendor)
+            if not prepared:
+                raise ValueError('Unexpected desktop Hysteria2 version')
+            try:
+                helper.write_bytes(template)
+                verify()
+            except BaseException:
+                helper.write_bytes(old)
+                raise
+        else:
+            verify()
         return
     prepare_ordered_hy2(vendor)
     for new, prior, name in revisions:

@@ -29,7 +29,8 @@ HELPER = 'hysteria2/routervpn_parallel_tcp.go'
 TEMPLATE = 'parallel_tcp.go.tmpl'
 PAIR_HELPER_SHA256 = '0e3486ae02c336d7ee06fc9efd2810e3fbf9a88b7bafd17f2ab39ffef1b02188'
 SLOTS_HELPER_SHA256 = 'a845133c0cd3fdc1c2c8f918faf76e0ccd7ca585a75aff20290af2d6fe5f39cd'
-HELPER_SHA256 = '984ce42fe1046c4d53b9377f2f3e77a69ffde83699eac786f5dda6c2eb2a0f4c'
+FOUR_SLOT_HELPER_SHA256 = '984ce42fe1046c4d53b9377f2f3e77a69ffde83699eac786f5dda6c2eb2a0f4c'
+HELPER_SHA256 = 'f50c35420e4d83a384f6d46e8f26f76414aee578a1d45288c874200cb681e36e'
 SHARED_HELPER_SHA256 = '532c1bf2420e9aaf3aee7fd67be3421d1c1a98611cdf7fa4fa3943f9bc6db73f'
 # The native client alone selects this policy. In particular, a delayed
 # RTT while the link is busy should not grant the sender more data on
@@ -830,7 +831,7 @@ def upgrade_stream_modules(vendor, spec, template):
             raise
     helper = owned(vendor, spec['copy'] + '/' + HELPER)
     old = helper.read_bytes()
-    if hashlib.sha256(old).hexdigest() in (SLOTS_HELPER_SHA256, PAIR_HELPER_SHA256):
+    if hashlib.sha256(old).hexdigest() in (FOUR_SLOT_HELPER_SHA256, SLOTS_HELPER_SHA256, PAIR_HELPER_SHA256):
         helper.write_bytes(template)
         try:
             OWNER.prepare_existing(spec, vendor/spec['copy'])

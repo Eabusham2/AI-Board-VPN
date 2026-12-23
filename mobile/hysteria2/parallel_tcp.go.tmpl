@@ -16,6 +16,22 @@ import (
 // and datagrams retain their dedicated client and no stream migrates.
 const routerVPNMaxTCPSlots = 4
 
+type routerVPNPrimaryPairKey struct{}
+
+// RouterVPNPrimaryPair restores the two independent TCP sessions of the
+// direct Mac transport. The dedicated UDP/DNS client remains separate.
+// This hint is local to a validated node, never a downloaded option.
+func RouterVPNPrimaryPair(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNPrimaryPairKey{}, true)
+}
+
+func routerVPNTCPSlots(ctx context.Context, isolate bool) int {
+	if runtime.GOOS != "darwin" || (isolate && ctx != nil && ctx.Value(routerVPNPrimaryPairKey{}) == true) {
+		return 2
+	}
+	return routerVPNMaxTCPSlots
+}
+
 // RouterVPNFlowPair balances overlapping TCP streams on one protected route.
 // Each client opens and authenticates its own QUIC session on first use,
 // retaining the configured mask and any lower-layer packet protection.
@@ -36,10 +52,7 @@ type routerVPNFlowEpoch struct {
 }
 
 func NewRouterVPNFlowPair(primary *Client, opts ClientOptions, isolate bool) (*RouterVPNFlowPair, error) {
-	p := &RouterVPNFlowPair{current: new(routerVPNFlowEpoch), slots: 2}
-	if runtime.GOOS == "darwin" {
-		p.slots = routerVPNMaxTCPSlots
-	}
+	p := &RouterVPNFlowPair{current: new(routerVPNFlowEpoch), slots: routerVPNTCPSlots(opts.Context, isolate)}
 	p.clients[0] = primary
 	if isolate {
 		// Reserve the original client for UDP and DNS. Only the TCP
