@@ -1354,6 +1354,18 @@ func (peer *Peer) routerVPNAppendInbound(elemsContainer *QueueInboundElementsCon
 }'''),
 )
 
+# Eight ready slots can each hold a complete four-record socket read.
+# The cap is a packet count. The independent container bound still keeps a
+# single wakeup finite and the first busy slot still terminates the scan.
+PRIOR_READY = GRO_MODULE
+GRO_MODULE = MODULE_OWNER.previous_module_copy(PRIOR_READY)
+GRO_MODULE['upgrade_from'] = (PRIOR_READY, RECEIVE_PATH)
+GRO_MODULE['patches'][RECEIVE_PATH] += (
+    ('make([][]byte, 0, max(maxBatchSize, 8))', 'make([][]byte, 0, max(maxBatchSize, 32))'),
+    ('limit = min(len(slots), sink.RouterVPNReadyReturnLimit())',
+     'limit = min(32, sink.RouterVPNReadyReturnLimit())'),
+)
+
 PORT_SHA = 'f410bad52c699e0108297dfb5122309889239d64'
 PORT_EDITS = (
 ('''	"sync/atomic"''','''	"sync"
@@ -1428,8 +1440,20 @@ func (d *returnDeviceWrapper) Write(bufs [][]byte, offset int) (int, error) {'''
 	for i, packet := range bufs {'''),
 )
 
+# The port authorizes wider returns only for its synchronous Linux owner.
+# An upgrade must match the complete previous or current adapter.
+READY_PORT_EDITS = (
+    ('return 8\n\t\t}', 'return 32\n\t\t}'),
+    ('type routerVPNPortBatch [8][]byte', 'type routerVPNPortBatch [32][]byte'),
+    ('n <= 8 && d.RouterVPNReadyReturnLimit()', 'n <= 32 && d.RouterVPNReadyReturnLimit()'),
+)
+
+
 def patch_port(s):
     w = s
+    for old, new in reversed(READY_PORT_EDITS):
+        if w.count(new) == 1:
+            w = w.replace(new, old, 1)
     for old, new in reversed(PORT_EDITS):
         if w.count(new) == 1:
             w = w.replace(new, old, 1)
@@ -1440,7 +1464,12 @@ def patch_port(s):
         if w.count(old) != 1:
             raise ValueError('WireGuard return ownership changed')
         w = w.replace(old, new, 1)
-    if s not in (original, w):
+    prior = w
+    for old, new in READY_PORT_EDITS:
+        if w.count(old) != 1:
+            raise ValueError('WireGuard return budget changed')
+        w = w.replace(old, new, 1)
+    if s not in (original, prior, w):
         raise ValueError('Incomplete WireGuard return patch')
     return w
 
@@ -1456,6 +1485,12 @@ def prepare(vendor):
             pass
         else:
             MODULE_OWNER.prepare(vendor, modules=(PRE_RETURN,))
+        try:
+            MODULE_OWNER.verify_tree(PRE_RETURN, directory)
+        except ValueError:
+            pass
+        else:
+            MODULE_OWNER.prepare(vendor, modules=(PRIOR_READY,))
     MODULE_OWNER.prepare(vendor, modules=(GRO_MODULE,))
     STACK.prepare(vendor)
     file=Path(vendor)/"transport/wireguard/client_bind.go"

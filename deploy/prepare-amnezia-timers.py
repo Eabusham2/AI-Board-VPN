@@ -78,7 +78,7 @@ RECEIVE_BEGIN = b'''	bufs := make([][]byte, 0, maxBatchSize)
 		}
 		elemsContainer.Lock()
 '''
-RECEIVE_GROUP = b'''	// Only an explicitly capable native TUN can accept a wider write.
+PREVIOUS_RECEIVE_GROUP = b'''	// Only an explicitly capable native TUN can accept a wider write.
 	sink, _ := device.tun.device.(interface{ RouterVPNReadyReturnLimit() int })
 	bufs := make([][]byte, 0, maxBatchSize)
 	var slots [8]*QueueInboundElementsContainer
@@ -158,6 +158,12 @@ func routerVPNReadyReceive(first *QueueInboundElementsContainer, q <-chan *Queue
 func (peer *Peer) routerVPNAppendInbound(bufs [][]byte, elemsContainer *QueueInboundElementsContainer) [][]byte {
 	device := peer.device
 '''
+# Keep the same eight non-blocking completion slots. Four records can
+# arrive in each. The protected Linux owner supplies the packet bound.
+RECEIVE_GROUP = PREVIOUS_RECEIVE_GROUP.replace(
+    b'limit = min(len(slots), sink.RouterVPNReadyReturnLimit())',
+    b'limit = min(32, sink.RouterVPNReadyReturnLimit())',
+)
 RECEIVE_END = b'''		if len(bufs) > 0 {
 			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)
 			if err != nil && !device.isClosed() {
@@ -200,8 +206,10 @@ WORKERS = {
 }
 
 
-def worker_source(relative, data, *, reverse=False, previous=False):
+def worker_source(relative, data, *, reverse=False, previous=False, previous_group=False):
     blob, changes = WORKERS[relative]
+    if previous_group and relative == 'device/receive.go':
+        changes = (changes[0], (RECEIVE_BEGIN, PREVIOUS_RECEIVE_GROUP), changes[2])
     if previous and relative == 'device/receive.go':
         changes = changes[:1]
     if previous and relative == 'device/peer.go':
@@ -341,7 +349,7 @@ def safe_relative(relative):
             '..' not in parts.parts and not any(c in relative for c in ('\\', ':', '\n', '\r')))
 
 
-def verify_tree(directory, *, allow_previous=False, _legacy=False, _prior_timer=False):
+def verify_tree(directory, *, allow_previous=False, _legacy=False, _prior_timer=False, _previous_group=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('Prepared AWG timers must belong to a private directory')
     rows, total, count, tested = [], 0, 0, False
@@ -352,10 +360,13 @@ def verify_tree(directory, *, allow_previous=False, _legacy=False, _prior_timer=
         except ValueError:
             # Only a complete previous projection can be upgraded. Restore
             # the pinned input of every affected file before replacing any.
-            try:
-                return verify_tree(directory, _prior_timer=True)
-            except ValueError:
-                return verify_tree(directory, _legacy=True, _prior_timer=True)
+            for variant in ({'_previous_group': True}, {'_prior_timer': True},
+                            {'_prior_timer': True, '_previous_group': True}):
+                try:
+                    return verify_tree(directory, **variant)
+                except ValueError:
+                    pass
+            return verify_tree(directory, _legacy=True, _prior_timer=True)
     upgrade = {}
     expected_test = test_source()
     for path in sorted(directory.rglob('*')):
@@ -390,7 +401,9 @@ def verify_tree(directory, *, allow_previous=False, _legacy=False, _prior_timer=
             if _legacy and git_blob(data) == WORKERS[relative][0]:
                 previous.add(relative)
             else:
-                data = worker_source(relative, data, reverse=True, previous=_legacy)
+                data = worker_source(relative, data, reverse=True, previous=_legacy, previous_group=_previous_group)
+                if _previous_group and relative == 'device/receive.go':
+                    upgrade[relative] = data
         if _legacy and (relative in WORKERS or relative in (BIND, BIND_TEST)):
             upgrade[relative] = data
         rows.append((PREFIX + relative, hashlib.sha256(data).hexdigest()))

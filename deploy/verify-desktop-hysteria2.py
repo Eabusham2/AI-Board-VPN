@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'verify_hysteria2'
 CASES = {
     'hysteria2': ('Backlog', 'Budget', 'Cancellation', 'Fragment', 'SingleOverflow', 'PrimarySessions'),
-    'quic': ('Transport', 'DrainedCredit'),
+    'quic': ('Transport', 'DrainedCredit', 'EarlyRefill'),
     'primary': ('PrimaryWindows',),
 }
 
@@ -43,7 +43,7 @@ def verify(core, race):
     paths = {
         core / policy.BURST_HY2['copy'] / 'hysteria2': SOURCE / 'delivery_test.go.src',
         core / policy.BURST_QUIC['copy']: SOURCE / 'transport_test.go.src',
-        core / 'protocol/hysteria2': SOURCE / 'primary_test.go.src',
+
     }
     files = {}
     for directory, source in paths.items():
@@ -53,6 +53,11 @@ def verify(core, race):
         if not source.is_file() or source.is_symlink() or source.resolve() != source:
             raise ValueError('Missing or linked desktop receive test')
         files[str(target)] = str(source)
+    target = core / policy.BURST_HY2['copy'] / 'hysteria2/routervpn_desktop_primary_test.go'
+    source = SOURCE / 'primary_test.go.src'
+    if target.exists() or target.is_symlink() or target.resolve() != target or not source.is_file() or source.resolve() != source:
+        raise ValueError('Unexpected Hysteria2 primary test overlay')
+    files[str(target)] = str(source)
     with tempfile.TemporaryDirectory(prefix='routervpn-hy2-check-') as temp:
         overlay = Path(temp) / 'test-entries.json'
         overlay.write_text(json.dumps({'Replace': files}), encoding='utf-8')
@@ -60,7 +65,7 @@ def verify(core, race):
                '-count=1', '-v', '-run=^TestRouterVPNDesktop', '-timeout=30s']
         if race:
             cmd.append('-race')
-        cmd.extend(['-tags=with_quic', policy.BURST_HY2['module'] + '/hysteria2', policy.BURST_QUIC['module'], './protocol/hysteria2'])
+        cmd.extend([policy.BURST_HY2['module'] + '/hysteria2', policy.BURST_QUIC['module']])
         result = subprocess.run(cmd, cwd=core, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         print(result.stdout, end='')

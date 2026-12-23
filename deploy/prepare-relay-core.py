@@ -168,6 +168,8 @@ func (c *Conn) RouterVPNEnableDatagramBurst() {
     ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
 )
 BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+PRE_REFILL_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_REFILL)
+PRE_REFILL_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRIOR_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.DRAIN_CREDIT)
 PRIOR_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 BURST_HY2['patches'][HY2_PACKETS] += (
@@ -218,11 +220,16 @@ def prepare_desktop_hy2(vendor):
             except ValueError:
                 if not HY2.plan(vendor)[4]:
                     raise
-                HY2.OWNER.verify(vendor, modules=(PRIOR_BURST_QUIC, BURST_HY2))
-                source = HY2.OWNER.transform(PRIOR_BURST_QUIC, 'flow_controller_base.go', old_flow, reverse=True)
+                prior = PRE_REFILL_BURST_QUIC
+                try:
+                    HY2.OWNER.verify(vendor, modules=(prior, BURST_HY2))
+                except ValueError:
+                    prior = PRIOR_BURST_QUIC
+                    HY2.OWNER.verify(vendor, modules=(prior, BURST_HY2))
+                source = HY2.OWNER.transform(prior, 'flow_controller_base.go', old_flow, reverse=True)
                 expected = HY2.OWNER.transform(BURST_QUIC, 'flow_controller_base.go', source)
                 try:
-                    HY2.OWNER.upgrade_prepared_file(BURST_QUIC, PRIOR_BURST_QUIC, datagrams, 'flow_controller_base.go')
+                    HY2.OWNER.upgrade_prepared_file(BURST_QUIC, prior, datagrams, 'flow_controller_base.go')
                     verify()
                 except BaseException:
                     if not flow.is_symlink() and flow.read_bytes() == expected:
@@ -235,7 +242,7 @@ def prepare_desktop_hy2(vendor):
         # TCP session helper and the primary selector in one preparation.
         _, primary, expected, template, prepared, upgrading = HY2.plan(vendor)
         original = primary.read_bytes()
-        if not prepared and (not upgrading or hashlib.sha256(original).hexdigest() != HY2.PRIOR_ASSOCIATION):
+        if not prepared and (not upgrading or hashlib.sha256(original).hexdigest() != HY2.PRIOR_OPEN):
             raise ValueError('Unexpected desktop Hysteria2 version')
         replace_helper = hashlib.sha256(old).hexdigest() in (HY2.PRIMARY_HELPER_SHA256, HY2.FOUR_SLOT_HELPER_SHA256)
         if not replace_helper and old != template:

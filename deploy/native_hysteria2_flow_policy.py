@@ -20,8 +20,8 @@ ORIGINAL = 'e870992687be29aeee72f97e5e6a5c705e5a2deab199f6d0af6e6e97853854d8'
 PRIOR_ORDERED = 'dbe523ff992dc0b9926a038dc650f7b5cb34100861f407b0d2db786b2f26fd86'
 PRIOR_EDGE = 'a16fff943a7afd79edfba2e4ec785d678cb63e020d678bf8236df6b2e7c4dc44'
 PRIOR_STREAM = '6af4c67794222f49169949f7084dc6fef73db1e1341ef1e93c951c4ada3a1721'
-PREPARED = '8ca8e6888da851f20e50108febbd3651b327a8442bcaa14343c8d94e0aeaa1c0'
-PRIOR_ASSOCIATION = 'a9b9b790c8a19d58783e94699efe8e0fc3785152118e89f6182a20d84d908328'
+PRIOR_OPEN = '8ca8e6888da851f20e50108febbd3651b327a8442bcaa14343c8d94e0aeaa1c0'
+PREPARED = 'a9b9b790c8a19d58783e94699efe8e0fc3785152118e89f6182a20d84d908328'
 PRIOR_LAB = 'd4414c8ac117bc1d199a626d5ad4f1c8029d2c39b269a9bd9b3bb099a58c356d'
 PRIOR_ISOLATED = '8dcd32a29b9df3d20754decc4c30eaf54667b1cdced665e9dae1a1f0ef9c9b16'
 SHARED = '4d281954226d2c17a740b7d05e51876bc8f6886f785802a2e399f5748c9795ef'
@@ -209,6 +209,28 @@ OWNER.QUIC['patches']['flow_controller_base.go'] += (
     # window. Shrink a shared slot only with independent evidence of delay.
     ('if needed < current*3/4 && (pressure || elapsed > 3*goal) {',
      'if needed < current*3/4 && (pressure || elapsed > 3*goal && (delayed || c.routerVPNShared == nil)) {'),
+)
+
+
+# QUIC normally sends a window update after consuming one quarter. On a
+# shared short-RTT connection a small, fully drained stream window can run
+# out while that notification is in flight. Let the next ACK advertise the
+# bytes already delivered sooner. This changes neither the window size nor
+# the connection budget, and never waits for another packet.
+BEFORE_REFILL = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (BEFORE_REFILL, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('	bytesRemaining := c.receiveWindow - c.bytesRead\n',
+     '''	bytesRemaining := c.receiveWindow - c.bytesRead
+	if c.routerVPNAdaptive && c.routerVPNShared != nil && c.routerVPNShared.Load() &&
+		c.receiveWindowSize >= 128<<10 && c.receiveWindowSize <= 1<<20 &&
+		c.highestReceived <= c.bytesRead+c.receiveWindowSize/8 &&
+		bytesRemaining <= c.receiveWindowSize-c.receiveWindowSize/8 {
+		if base := c.rttStats.MinRTT(); base > 0 && base <= 12*time.Millisecond {
+			return true
+		}
+	}
+'''),
 )
 
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
@@ -715,9 +737,9 @@ ASSOCIATION_PATCH = {'guards': {OUTBOUND: 'e8c1010b5ca10c6f1ddeeb9ddb68e52aa35db
     )}}
 
 
-# A launch option, not a change to QUIC's defaults for unrelated callers.
-# Match the exact signed outbound going in and the complete prior adapter
-# on upgrade, including its ownership and cancellation checks.
+# Upgrade-only shape of the primary that advertised the full receive
+# budget at startup. Always restore the protected, adaptive projection.
+# Only the exact previous native adapter may be reversed.
 PRIMARY_WINDOWS = {'guards': {OUTBOUND: '19e9e8c2483c456c449571e81aff79e0395b2e8f'}, 'patches': {OUTBOUND: (
     ('\tclient, err := hysteria2.NewClient(clientOptions)\n',
      '\trouterVPNPrimaryWindows(tag, options, &clientOptions)\n'
@@ -772,9 +794,9 @@ def plan(vendor):
     raw = path.read_bytes()
     prepared = hashlib.sha256(raw).hexdigest() == PREPARED
     supplied = raw
-    if prepared:
+    if hashlib.sha256(raw).hexdigest() == PRIOR_OPEN:
         raw = OWNER.transform(PRIMARY_WINDOWS, OUTBOUND, raw, reverse=True)
-    if hashlib.sha256(raw).hexdigest() == PRIOR_ASSOCIATION:
+    if hashlib.sha256(raw).hexdigest() == PREPARED:
         raw = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, raw, reverse=True)
     if hashlib.sha256(raw).hexdigest() == PRIOR_STREAM:
         raw = OWNER.transform(STREAM_PATCH, OUTBOUND, raw, reverse=True)
@@ -811,9 +833,6 @@ def plan(vendor):
     if hashlib.sha256(expected).hexdigest() != PRIOR_STREAM:
         raise ValueError('Native Hysteria2 verified stream projection changed')
     expected = OWNER.transform(ASSOCIATION_PATCH, OUTBOUND, expected)
-    if hashlib.sha256(expected).hexdigest() != PRIOR_ASSOCIATION:
-        raise ValueError('Native Hysteria2 association projection changed')
-    expected = OWNER.transform(PRIMARY_WINDOWS, OUTBOUND, expected)
     if hashlib.sha256(expected).hexdigest() != PREPARED or prepared and expected != supplied:
         raise ValueError('Hysteria2 outbound source does not match the complete patch')
     return vendor, path, expected, template, prepared, upgrading
@@ -837,7 +856,7 @@ def upgrade_pair(vendor, spec):
     old = helper.read_bytes()
     # The association change only updated outbound.go. A checkout at the
     # preceding stream revision already has the current ownership helper.
-    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB, PRIOR_STREAM, PRIOR_ASSOCIATION):
+    if hashlib.sha256(before).hexdigest() in (PRIOR_ORDERED, PRIOR_EDGE, PRIOR_ISOLATED, PRIOR_LAB, PRIOR_STREAM, PRIOR_OPEN):
         if hashlib.sha256(old).hexdigest() != HELPER_SHA256:
             raise ValueError('Wrong Hysteria2 ownership helper for this revision')
         OWNER.prepare_existing(spec, vendor/spec['copy'])
@@ -870,7 +889,7 @@ def upgrade_stream_modules(vendor, spec, template):
     except ValueError:
         # The app may have skipped the preceding credit revision.
         # A partial or modified file never satisfies this full check.
-        for prior in (SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
+        for prior in (DRAIN_CREDIT, SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
             try:
                 OWNER.verify_tree(prior, directory)
             except ValueError:

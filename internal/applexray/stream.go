@@ -57,8 +57,15 @@ type StreamConn struct {
 
 func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *StreamConn {
 	client, bridge := net.Pipe()
+	// Only independent native batches can be queued while their
+	// predecessor is still in use. One extra slot permits a ready
+	// suffix to be returned without another wakeup or an I/O wait.
+	ready := 0
+	if pair, ok := transport.(streamBatchPair); ok && pair.IndependentStreamBatches() {
+		ready = 1
+	}
 	conn := &StreamConn{Conn: client, transport: transport, bridge: bridge, remote: remote, done: make(chan struct{}),
-		available: make(chan streamRead), consumed: make(chan struct{}, 1), changed: make(chan struct{})}
+		available: make(chan streamRead, ready), consumed: make(chan struct{}, ready+1), changed: make(chan struct{})}
 	go func() {
 		select {
 		case <-owner.Done():
@@ -75,14 +82,37 @@ func (c *StreamConn) receive() {
 	// Native Xray already owns a batch. Only ordinary net.Conn transports
 	// need the intermediate read buffer.
 	reader, _ := c.transport.(streamBatchReader)
-	pair, ok := reader.(streamBatchPair)
-	overlap := ok && pair.IndependentStreamBatches()
-	outstanding := false
+	// At most two native buffers can be on loan. Retire them in
+	// order before reusing their slots or publishing a terminal error.
+	outstanding := 0
+	wait := func() bool {
+		select {
+		case <-c.done:
+			return false
+		case <-c.consumed:
+			outstanding--
+			return true
+		}
+	}
+	if cap(c.available) > 0 {
+		// A send racing close can still win a buffered slot. Only this
+		// producer can fill it, so cleanup after the final send is safe.
+		defer func() {
+			select {
+			case item := <-c.available:
+				item.batch.Release()
+			default:
+			}
+		}()
+	}
 	var data []byte
 	if reader == nil {
 		data = make([]byte, 32<<10)
 	}
 	for {
+		if outstanding == cap(c.consumed) && !wait() {
+			return
+		}
 		var item streamRead
 		var err error
 		if reader != nil {
@@ -95,19 +125,6 @@ func (c *StreamConn) receive() {
 			}
 			item.data = data[:n:n]
 		}
-		// Overlap the next native read with consumption of the last batch.
-		// Wait for its release before delivering any bytes or a terminal error.
-		if outstanding {
-			select {
-			case <-c.done:
-				if item.batch != nil {
-					item.batch.Release()
-				}
-				return
-			case <-c.consumed:
-				outstanding = false
-			}
-		}
 		if item.batch != nil || len(item.data) != 0 {
 			select {
 			case <-c.done:
@@ -117,17 +134,14 @@ func (c *StreamConn) receive() {
 				return
 			case c.available <- item:
 			}
-			if overlap && err == nil {
-				outstanding = true
-			} else {
-				select {
-				case <-c.done:
-					return
-				case <-c.consumed:
-				}
-			}
+			outstanding++
 		}
 		if err != nil {
+			for outstanding > 0 {
+				if !wait() {
+					return
+				}
+			}
 			c.closeWithReadError(err)
 			return
 		}
@@ -159,10 +173,38 @@ func (c *StreamConn) Read(b []byte) (int, error) {
 		}
 		if batch := c.pending.batch; batch != nil {
 			n, drained := batch.Take(b)
-			if drained {
-				batch.Release()
-				c.pending = streamRead{}
-				c.consumed <- struct{}{}
+			if !drained {
+				return n, nil
+			}
+			batch.Release()
+			c.pending = streamRead{}
+			c.consumed <- struct{}{}
+			if n < len(b) && cap(c.available) != 0 {
+				// Never wait for more data. Take only the already queued
+				// batch under the same read deadline. Leave any tail pinned.
+				select {
+				case <-c.done:
+				case <-changed:
+				case c.pending = <-c.available:
+					select {
+					case <-c.done:
+						return n, nil
+					case <-changed:
+						return n, nil
+					default:
+					}
+					if !due.IsZero() && !due.After(time.Now()) {
+						return n, nil
+					}
+					m, done := c.pending.batch.Take(b[n:])
+					n += m
+					if done {
+						c.pending.batch.Release()
+						c.pending = streamRead{}
+						c.consumed <- struct{}{}
+					}
+				default:
+				}
 			}
 			return n, nil
 		}

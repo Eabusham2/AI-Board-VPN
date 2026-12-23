@@ -35,10 +35,10 @@ func TestDesktopPortReadyBudget(t *testing.T) {
 		t.Fatal("non-synchronous endpoint widened")
 	}
 	probe.enabled = true
-	if d.RouterVPNReadyReturnLimit() != 8 {
-		t.Fatal("ready pair disabled")
+	if d.RouterVPNReadyReturnLimit() != 32 {
+		t.Fatal("four-packet completion slots not fully usable")
 	}
-	original := make([][]byte, 8)
+	original := make([][]byte, 32)
 	for i := range original {
 		original[i] = make([]byte, 100)
 		original[i][16] = byte(i + 1)

@@ -41,6 +41,18 @@ func TestRouterVPNReadyReturnHead(t *testing.T) {
 	}
 }
 func TestRouterVPNReadyReturnCapacity(t *testing.T) {
+	// Eight ready, full containers fit exactly. A ninth remains owned by
+	// the queue and no empty slot incurs a wait.
+	all := make(chan *QueueInboundElementsContainer, 8)
+	for range cap(all) {
+		all <- readyGroup(4)
+	}
+	var ready [8]*QueueInboundElementsContainer
+	count, carry, end := routerVPNReadyInbound(readyGroup(4), all, 32, &ready)
+	if count != len(ready) || carry != nil || end || len(all) != 1 {
+		t.Fatal("confused record capacity with completion slots")
+	}
+
 	for _, limit := range []int{0, 1, 4, 6, 7, 8, 32} {
 		first, second, third := readyGroup(4), readyGroup(4), readyGroup(1)
 		ch := make(chan *QueueInboundElementsContainer, 4)

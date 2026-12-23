@@ -95,3 +95,54 @@ func TestRouterVPNDesktopDrainedCredit(t *testing.T) {
 		t.Fatal("changed unshared stream")
 	}
 }
+
+func TestRouterVPNDesktopEarlyRefill(t *testing.T) {
+	const initial = 256 << 10
+	for _, name := range []string{"drained", "single", "plain", "connection", "pending", "no-sample", "long", "small", "large"} {
+		stats := &utils.RTTStats{}
+		if name == "long" {
+			stats.UpdateRTT(60*time.Millisecond, 0)
+		} else if name != "no-sample" {
+			stats.UpdateRTT(3*time.Millisecond, 0)
+		}
+		size := protocol.ByteCount(initial)
+		switch name {
+		case "small":
+			size = 64 << 10
+		case "large":
+			size = 2 << 20
+		}
+		shared := new(atomic.Bool)
+		shared.Store(name != "single")
+		if name == "connection" {
+			shared = nil
+		}
+		f := &receiveFlowController{rttStats: stats, receiveWindow: size, receiveWindowSize: size, maxReceiveWindowSize: 8 << 20,
+			routerVPNAdaptive: name != "plain", routerVPNShared: shared}
+		f.allowWindowIncrease = func(protocol.ByteCount) bool { t.Fatal("early notification requested more credit"); return false }
+		f.bytesRead = size/8 - 1
+		f.highestReceived = f.bytesRead
+		if f.hasWindowUpdate() {
+			t.Fatal(name, "per-packet updates")
+		}
+		f.bytesRead++
+		f.highestReceived++
+		if name == "pending" {
+			f.highestReceived += size / 4
+		}
+		got := f.getWindowUpdate(monotime.Now())
+		if name == "drained" {
+			if got != size+size/8 || f.receiveWindowSize != size || f.hasWindowUpdate() {
+				t.Fatal("did not refill only drained bytes", got)
+			}
+		} else {
+			if got != 0 {
+				t.Fatal(name, "unexpected refill")
+			}
+			f.bytesRead = size / 4
+			if !f.hasWindowUpdate() {
+				t.Fatal(name, "standard update suppressed")
+			}
+		}
+	}
+}

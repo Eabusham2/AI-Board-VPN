@@ -180,9 +180,10 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 	return limit, nil
 }
 
-// This is a handoff budget, not a socket read target. It permits up
-// to two completed four-packet reads in one synchronous TUN write.
-const readyReturnLimit = 2 * peerReceiveLimit
+// Eight completion slots can each contain a four-record read. Only
+// adjacent, finished decryptions share a synchronous write. The socket
+// read size and the ordinary non-Linux handoff stay unchanged.
+const readyReturnLimit = 8 * peerReceiveLimit
 
 // sing-tun v0.9.3 coalesces only into an existing buffer. Reserve space
 // on the first TCP frame of each flow, never on a lone frame. The pinned
@@ -263,8 +264,8 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 		}
 		return t.Device.Write(buffers, offset)
 	}
-	// Each copy remains independently owned by ReturnPackets. A four-frame
-	// batch adds at most three 1500-byte tails and two virtio prefixes.
+	// Give every copied frame independent storage, including any tail a
+	// later merge can use. A 32-frame group still fits in one IP packet.
 	extra := tcpReturnTailroom(buffers, offset, returnPath.headroom)
 	packets := make([][]byte, 0, len(buffers))
 	for i, buffer := range buffers {

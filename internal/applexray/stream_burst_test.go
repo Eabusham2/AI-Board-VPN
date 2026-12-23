@@ -358,3 +358,59 @@ func TestStreamIndependentBatchOrder(t *testing.T) {
 		peer.Close()
 	}
 }
+
+func TestStreamReturnAvailableSuffix(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		client, peer := net.Pipe()
+		tr := &pairedBatchReader{&batchTestTransport{Conn: client, input: make(chan *ownedTestChunk, 2), reads: make(chan struct{}, 4), quit: make(chan struct{})}}
+		first := &ownedTestChunk{data: []byte("abcdef"), released: make(chan struct{})}
+		tail := &ownedTestChunk{data: []byte("ghij"), released: make(chan struct{})}
+		tr.input <- first
+		tr.input <- tail
+		close(tr.input)
+		c := NewStreamConn(t.Context(), tr, client.RemoteAddr())
+		t.Cleanup(func() { c.Close(); peer.Close() })
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 7)
+		if n, e := c.Read(buf[:1]); n != 1 || e != nil || buf[0] != 'a' {
+			t.Fatal(n, e)
+		}
+		until := time.Now().Add(time.Second)
+		for len(c.available) == 0 && time.Now().Before(until) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(c.available) != 1 {
+			t.Fatal("ready native data still blocked behind previous loan")
+		}
+		if stop {
+			c.Close()
+		} else {
+			c.SetReadDeadline(time.Now().Add(-time.Second))
+			if n, e := c.Read(buf); n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+				t.Fatal("deadline lost", n, e)
+			}
+			c.SetReadDeadline(time.Now().Add(time.Second))
+			if n, e := c.Read(buf); n != 7 || e != nil || string(buf) != "bcdefgh" {
+				t.Fatal("ready tail split", n, e, string(buf))
+			}
+			select {
+			case <-tail.released:
+				t.Fatal("partial tail returned early")
+			default:
+			}
+			if n, e := c.Read(buf); n != 2 || e != nil || string(buf[:n]) != "ij" {
+				t.Fatal(n, e)
+			}
+			if n, e := c.Read(buf); n != 0 || !errors.Is(e, io.EOF) {
+				t.Fatal("lost terminal error", n, e)
+			}
+		}
+		for _, item := range []*ownedTestChunk{first, tail} {
+			select {
+			case <-item.released:
+			case <-time.After(time.Second):
+				t.Fatal("native loan leaked")
+			}
+		}
+	}
+}
