@@ -1,0 +1,84 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"testing"
+
+	"github.com/xtls/xray-core/common/buf"
+)
+
+type streamFixture struct {
+	input    []byte
+	reads    []int
+	limit    int
+	terminal error
+}
+
+func (f *streamFixture) Read(b []byte) (int, error) {
+	f.reads = append(f.reads, len(b))
+	if len(f.input) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, f.input[:min(len(f.input), f.limit)])
+	f.input = f.input[n:]
+	if len(f.input) == 0 {
+		return n, f.terminal
+	}
+	return n, nil
+}
+
+func TestRouterVPNDirectBody(t *testing.T) {
+	for _, end := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		f := &streamFixture{input: bytes.Repeat([]byte{0x5b, 0x32, 0x00, 0x7d}, (8192+2*16384+48)/4), limit: 16384, terminal: end}
+		expected := bytes.Clone(f.input)
+		ctx := RouterVPNStreamResponse(context.Background())
+		r := RouterVPNStreamReader(ctx, buf.NewReader(f))
+		var result []byte
+		for {
+			m, e := r.ReadMultiBuffer()
+			for _, b := range m {
+				result = append(result, b.Bytes()...)
+			}
+			buf.ReleaseMulti(m)
+			if e != nil {
+				if !errors.Is(e, end) {
+					t.Fatal(e)
+				}
+				break
+			}
+		}
+		if len(f.reads) != 4 || f.reads[0] != 8192 || f.reads[1] != 32768 || !bytes.Equal(expected, result) {
+			t.Fatalf("stream assembly %v %d", f.reads, len(result))
+		}
+	}
+}
+
+func TestRouterVPNPreserveSparse(t *testing.T) {
+	f := &streamFixture{input: bytes.Repeat([]byte{0x2b}, 8194), limit: 32768}
+	reader := buf.NewReader(f)
+	if RouterVPNStreamReader(context.Background(), reader) != reader || RouterVPNStreamReader(nil, reader) != reader {
+		t.Fatal("foreign reader changed")
+	}
+	ctx := RouterVPNStreamResponse(context.Background())
+	packet := &buf.PacketReader{Reader: f}
+	if RouterVPNStreamReader(ctx, packet) != packet {
+		t.Fatal("packet changed")
+	}
+	r := RouterVPNStreamReader(ctx, reader)
+	if RouterVPNStreamReader(ctx, r) != r {
+		t.Fatal("double adaptation")
+	}
+	for i, want := range []int{8192, 2, 0} {
+		m, e := r.ReadMultiBuffer()
+		if (i == 2) != errors.Is(e, io.EOF) || len(f.reads) != i+1 || int(m.Len()) != want {
+			t.Fatalf("unexpected read %d %v", i, e)
+		}
+		buf.ReleaseMulti(m)
+	}
+	if f.reads[2] != int(buf.Size) {
+		t.Fatal("large allocation retained for sparse input")
+	}
+}

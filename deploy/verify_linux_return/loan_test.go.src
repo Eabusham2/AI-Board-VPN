@@ -2,11 +2,13 @@ package routervpnamnezia
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	wg "github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing-tun"
 	"net"
+	"net/netip"
 	"runtime"
 	"sync"
 	"testing"
@@ -282,5 +284,30 @@ func TestRouterVPNLoanRunBoundaries(t *testing.T) {
 		if v[0] != len(frames[1])-6 || v[second] != 1290 || v[3] != 0 {
 			t.Fatalf("%s left second run without its own tailroom: %v", name, v[:4])
 		}
+	}
+}
+
+func TestRouterVPNLoanPhysical(t *testing.T) {
+	root := context.Background()
+	bare := WithPhysicalReceive(root)
+	peer := netip.MustParseAddrPort("192.0.2.70:3456")
+	for _, row := range []struct {
+		ctx context.Context
+		n   int
+	}{
+		{root, 1}, {WithPhysicalBurst(root), 1}, {bare, 4}, {WithPhysicalBurst(bare), 8},
+	} {
+		b := &peerBind{ctx: row.ctx, target: peer}
+		if got := b.BatchSize(); got != row.n {
+			t.Fatal("physical capacity", got, row.n)
+		}
+		b.target = netip.AddrPort{}
+		if b.BatchSize() != 1 {
+			t.Fatal("invalid peer eligible")
+		}
+	}
+	b := &peerBind{ctx: WithPhysicalBurst(bare), ordered: true, target: peer}
+	if b.BatchSize() != peerReceiveLimit {
+		t.Fatal("changed ordered carrier contract")
 	}
 }

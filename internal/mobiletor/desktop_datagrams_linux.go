@@ -30,7 +30,8 @@ const desktopFixedWidth = 4
 
 // A routed Linux interface may deliver one encrypted record per receive
 // instead of a GRO group. Drain only immediately available kernel records.
-// The consumer still owns at most four records per call.
+// Only eligible Linux packet engines accept the whole ready burst.
+// Scalar consumers and the native browser relay keep four-slot delivery.
 const desktopKernelReadWidth = 2 * desktopFixedWidth
 
 type desktopFixedReader struct {
@@ -102,6 +103,9 @@ func (r *desktopFixedReader) wipe() {
 }
 
 func (r *desktopFixedReader) readWidth(left, width int) int {
+	// A larger caller provides capacity, not a reason to wait. Start
+	// with the original four and expand only on two full kernel reads.
+	width = min(width, desktopFixedWidth)
 	if width == desktopFixedWidth && r.fullReads >= 2 && left > width {
 		if r.overflow == nil {
 			r.overflow = new([desktopFixedWidth][65535]byte)
@@ -205,7 +209,7 @@ func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, ex
 	}
 	p.readMu.Unlock()
 	return func(packets [][]byte, sizes []int) (int, error) {
-		if len(packets) == 0 || len(packets) > desktopFixedWidth || len(sizes) < len(packets) {
+		if len(packets) == 0 || len(packets) > desktopKernelReadWidth || len(sizes) < len(packets) {
 			return 0, io.ErrShortBuffer
 		}
 		// The admitted readers each offer full-size frames.
@@ -327,7 +331,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 	if r.fallback {
 		return 0, errDesktopFixedUnsupported
 	}
-	var eligible [desktopFixedWidth][]byte
+	var eligible [desktopKernelReadWidth][]byte
 	for left := DesktopSocketPeerLimit; left > 0; {
 		if r.head < r.end {
 			if err := r.checkReadDeadline(s); err != nil {
@@ -379,7 +383,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 			return 0, net.ErrClosed
 		}
 		if sink != nil {
-			err := sink.write(eligible, count)
+			err := sink.write([desktopFixedWidth][]byte(eligible[:desktopFixedWidth]), count)
 			for _, b := range eligible[:count] {
 				clear(b)
 			}
@@ -543,8 +547,8 @@ func desktopSendMMsg(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
 // holds the syscall, address and callback state through that retry. Clear
 // every reference before another connection can acquire the vector.
 type desktopWriteVector struct {
-	frames            [desktopFixedWidth]desktopFixedMessage
-	vec               [desktopFixedWidth]unix.Iovec
+	frames            [desktopKernelReadWidth]desktopFixedMessage
+	vec               [desktopKernelReadWidth]unix.Iovec
 	name              [unix.SizeofSockaddrInet6]byte
 	ctx               context.Context
 	socket            *desktopSocket
@@ -600,7 +604,7 @@ func (w *desktopWriteVector) write(raw syscall.RawConn, first, last int) (int, s
 // Resume only from the first unsent record, checking the live grant again
 // after a write wait, a partial send or cancellation.
 func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn, peer netip.AddrPort, packets [][]byte, offset int, send desktopSendCall) error {
-	if len(packets) < 2 || len(packets) > desktopFixedWidth || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
+	if len(packets) < 2 || len(packets) > desktopKernelReadWidth || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
 		return errors.New("invalid protected UDP vector")
 	}
 	v := desktopWriteVectors.Get().(*desktopWriteVector)

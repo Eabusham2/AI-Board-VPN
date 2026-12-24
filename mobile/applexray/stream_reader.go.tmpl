@@ -1,0 +1,50 @@
+// Only the native, authenticated VLESS TCP response can install this context.
+// Vision framing, packet readers and pre-existing multi-buffer owners keep
+// their own read semantics.
+package proxy
+
+import (
+	"context"
+	"io"
+
+	"github.com/xtls/xray-core/common/buf"
+)
+
+type routerVPNBodyKey struct{}
+
+func RouterVPNStreamResponse(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNBodyKey{}, true)
+}
+
+func RouterVPNStreamReader(ctx context.Context, src buf.Reader) buf.Reader {
+	single, ok := src.(*buf.SingleReader)
+	if !ok || single == nil || single.Reader == nil || ctx == nil || ctx.Value(routerVPNBodyKey{}) != true {
+		return src
+	}
+	return &routerVPNBodyReader{source: single.Reader}
+}
+
+type routerVPNBodyReader struct {
+	source io.Reader
+	full   bool
+}
+
+// One call per record. An 8 KiB destination forced a 16 KiB TLS or XHTTP
+// record through two dispatches and a saved suffix. After a full read,
+// allow a complete record to land in the next pooled buffer. No read-ahead
+// or second blocking read, including at EOF or after a sparse response.
+func (r *routerVPNBodyReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	var b *buf.Buffer
+	if r.full {
+		b = buf.NewWithSize(32 << 10)
+	} else {
+		b = buf.New()
+	}
+	n, err := b.ReadFrom(r.source)
+	r.full = n >= buf.Size
+	if n <= 0 {
+		b.Release()
+		return nil, err
+	}
+	return buf.MultiBuffer{b}, err
+}

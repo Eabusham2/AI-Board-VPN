@@ -1,6 +1,8 @@
 package wireguard
 
 import (
+	"context"
+	"net/netip"
 	"testing"
 
 	"github.com/sagernet/sing-tun"
@@ -83,5 +85,31 @@ func TestDesktopPortReadyReuse(t *testing.T) {
 	// path allocated at least one entire vector on every call.
 	if before >= 1 {
 		t.Fatalf("still allocating an entire vector on each return: %v", before)
+	}
+}
+
+func TestDesktopPortReadyPhysical(t *testing.T) {
+	root := context.Background()
+	direct := RouterVPNWithPhysicalPackets(root)
+	address := netip.MustParseAddrPort("192.0.2.70:3456")
+	for _, row := range []struct {
+		ctx context.Context
+		n   int
+	}{
+		{root, 1}, {RouterVPNWithPhysicalBurst(root), 1}, {direct, 4}, {RouterVPNWithPhysicalBurst(direct), 8},
+	} {
+		b := &ClientBind{ctx: row.ctx, isConnect: true, connectAddr: address}
+		if got := b.BatchSize(); got != row.n {
+			t.Fatal("physical capacity", got, row.n)
+		}
+		b.isConnect = false
+		if b.BatchSize() != 1 {
+			t.Fatal("unconnected eligible")
+		}
+	}
+	private := netip.MustParseAddrPort("10.0.1.2:3456")
+	b := &ClientBind{ctx: RouterVPNWithDirectReceive(root), isConnect: true, connectAddr: private}
+	if b.BatchSize() != 4 {
+		t.Fatal("changed protected relay contract")
 	}
 }

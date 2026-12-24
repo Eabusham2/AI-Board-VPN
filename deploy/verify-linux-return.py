@@ -10,6 +10,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
+    ('github.com/xtls/xray-core/proxy', '@xray/proxy', ('xray_body',),
+     '^TestRouterVPN(DirectBody|PreserveSparse)$', 2),
     ('./protocol/routervpncomposite', 'protocol/routervpncomposite', ('composite',),
      '^TestComposite', 3),
     ('./protocol/routervpnxray', 'protocol/routervpnxray', ('owned_stream',),
@@ -19,9 +21,9 @@ SUITES = [
     ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),
      '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits)$', 7),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
-     '^TestRouterVPNLoan', 5),
+     '^TestRouterVPNLoan', 6),
     ('./transport/wireguard', 'transport/wireguard', ('port',),
-     '^TestDesktopPortReady', 2),
+     '^TestDesktopPortReady', 3),
     ('github.com/sagernet/wireguard-go/device', 'routervpn-patched-wireguard/device', ('queue',),
      '^TestRouterVPNReadyReturn', 3),
 ]
@@ -32,6 +34,14 @@ def verify(core, race):
     if subprocess.check_output(['go', 'env', 'GOOS'], text=True, env=env).strip() != 'linux':
         raise ValueError('Run the prepared core checks on Linux')
     for pkg, directory, names, expression, expected in SUITES:
+        if directory == '@xray/proxy':
+            pin = json.loads(subprocess.check_output(
+                ['go', 'list', '-mod=readonly', '-m', '-json', 'github.com/xtls/xray-core'],
+                env=env, cwd=core))['Replace']
+            dependency = Path(pin['Dir'])
+            if not dependency.is_absolute() or dependency.resolve() != dependency or not (dependency/'proxy/routervpn_stream_reader.go').is_file():
+                raise ValueError('Expected the native Xray reader in a prepared checkout')
+            directory = dependency/'proxy'
         files = {}
         for name in names:
             source = ROOT / 'deploy/verify_linux_return' / (name + '_test.go.src')

@@ -438,6 +438,12 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 						}
 						graph = wireguard.RouterVPNWithPhysicalPackets(graph)
 						graph = routervpnamnezia.WithPhysicalReceive(graph)
+						// Reserve extra receive slots only on the bare physical
+						// endpoint. The socket decides whether a burst is ready.
+						if root.Tag == meta.FinalTag && root.Family == "endpoints" {
+							graph = wireguard.RouterVPNWithPhysicalBurst(graph)
+							graph = routervpnamnezia.WithPhysicalBurst(graph)
+						}
 					}
 				}
 				// Apply pressure feedback only when the packet exit directly owns

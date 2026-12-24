@@ -273,6 +273,23 @@ OWNER.QUIC['patches']['flow_controller_base.go'] += (
 				}'''),
 )
 
+
+# A stalled sender can make a fast reader look slow. When the entire small
+# grant has just drained, use one bounded recovery step even if a previous
+# congestion response brought it below the normal early-refill threshold.
+# Leave unread data, long delays and explicit budgets on the original path.
+BEFORE_RECOVERY = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (BEFORE_RECOVERY, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ("""					current >= 128<<10 && current < 1<<20 &&
+					c.highestReceived == c.bytesRead && c.receiveWindow == c.bytesRead &&
+					rtt <= goal && elapsed <= 2*goal {""",
+     """					current >= 64<<10 && current < 1<<20 &&
+					c.highestReceived == c.bytesRead && left >= 0 && left < current/8 &&
+					rtt <= max(goal, 8*time.Millisecond) && elapsed <= 2*goal {
+					// The rate estimate includes the wait for MAX_STREAM_DATA.
+					// Never reduce the next grant because of that wait alone."""),
+)
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
 
@@ -929,7 +946,7 @@ def upgrade_stream_modules(vendor, spec, template):
     except ValueError:
         # The app may have skipped the preceding credit revision.
         # A partial or modified file never satisfies this full check.
-        for prior in (BEFORE_LEAD, BEFORE_REFILL, DRAIN_CREDIT, SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
+        for prior in (BEFORE_STARVATION, BEFORE_LEAD, BEFORE_REFILL, DRAIN_CREDIT, SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
             try:
                 OWNER.verify_tree(prior, directory)
             except ValueError:

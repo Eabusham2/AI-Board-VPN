@@ -259,3 +259,53 @@ func TestRouterVPNDesktopMaskedPacket(t *testing.T) {
 		pkt.buffer.Release()
 	}
 }
+
+func TestRouterVPNDesktopSharedRecovery(t *testing.T) {
+	for _, mode := range []string{"exhausted", "near", "after-shrink", "queued", "slow", "unshared", "idle", "budget"} {
+		stats := &utils.RTTStats{}
+		stats.UpdateRTT(3*time.Millisecond, 0)
+		stats.UpdateRTT(35*time.Millisecond, 0) // smoothed 7ms, above the old 6ms floor
+		if mode == "slow" {
+			stats.UpdateRTT(100*time.Millisecond, 0)
+		}
+		shared := new(atomic.Bool)
+		shared.Store(mode != "unshared")
+		current := protocol.ByteCount(256 << 10)
+		if mode == "after-shrink" {
+			current = 96 << 10
+		}
+		read := current
+		if mode == "near" {
+			read -= 1200
+		}
+		if mode == "queued" {
+			read -= current / 4
+		}
+		t0 := monotime.Now()
+		c := &receiveFlowController{rttStats: stats, epochStartTime: t0, bytesRead: read,
+			highestReceived: current, receiveWindow: current, receiveWindowSize: current, maxReceiveWindowSize: 8 << 20,
+			routerVPNAdaptive: true, routerVPNPressure: true, routerVPNShared: shared}
+		if mode == "near" {
+			c.highestReceived = read
+		}
+		calls := 0
+		c.allowWindowIncrease = func(delta protocol.ByteCount) bool { calls++; return mode != "budget" }
+		elapsed := 10 * time.Millisecond
+		if mode == "idle" {
+			elapsed = 60 * time.Millisecond
+		}
+		end := c.getWindowUpdate(t0.Add(elapsed))
+		expected := current
+		switch mode {
+		case "exhausted", "near", "after-shrink":
+			expected += current / 8
+		case "queued", "slow", "idle":
+			expected = current * 3 / 4
+		case "unshared":
+			expected = current * 2
+		}
+		if c.receiveWindowSize != expected || end != read+expected || end <= current || mode == "budget" && calls != 1 {
+			t.Fatalf("recovery after pressure %s, window %d want %d, callbacks %d", mode, c.receiveWindowSize, expected, calls)
+		}
+	}
+}

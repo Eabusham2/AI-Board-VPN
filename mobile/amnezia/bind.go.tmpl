@@ -186,12 +186,21 @@ func WithReadyReceive(ctx context.Context) context.Context {
 	return context.WithValue(ctx, readyReceiveKey{}, true)
 }
 
+type physicalBurstKey struct{}
+
+func WithPhysicalBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, physicalBurstKey{}, true)
+}
+
 const peerReceiveLimit = 4
 
 func (b *peerBind) BatchSize() int {
 	if b.ctx != nil && (runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true ||
 		runtime.GOOS == "linux" && b.ctx.Value(physicalReceiveKey{}) == true) &&
 		b.target.IsValid() && b.target.Port() != 0 {
+		if runtime.GOOS == "linux" && !b.ordered && b.ctx.Value(physicalBurstKey{}) == true {
+			return 2 * peerReceiveLimit
+		}
 		return peerReceiveLimit
 	}
 	if b.ctx != nil && (b.ordered || runtime.GOOS == "linux" && b.ctx.Value(readyReceiveKey{}) == true) && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
@@ -220,7 +229,7 @@ func (b *peerBind) Send(packets [][]byte, remote awgconn.Endpoint) error {
 	if c == nil || b.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	if send != nil && len(packets) > 1 && len(packets) <= peerReceiveLimit {
+	if send != nil && len(packets) > 1 && len(packets) <= b.BatchSize() {
 		return send(packets, 0)
 	}
 	// Only group datagrams that this exact paired transport already

@@ -168,6 +168,8 @@ func (c *Conn) RouterVPNEnableDatagramBurst() {
     ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
 )
 BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+PRE_RECOVERY_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_RECOVERY)
+PRE_RECOVERY_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRE_STARVATION_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_STARVATION)
 PRE_STARVATION_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRE_LEAD_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_LEAD)
@@ -234,6 +236,10 @@ BURST_QUIC['patches']['sys_conn.go'] += (
 )
 
 
+_BEFORE_RECOVERY = HY2.OWNER.previous_module_copy(BURST_QUIC)
+_BEFORE_RECOVERY['patches']['flow_controller_base.go'] = HY2.BEFORE_RECOVERY['patches']['flow_controller_base.go']
+
+
 def prepare_desktop_hy2(vendor):
     vendor = Path(vendor).resolve()
     directory = vendor / BURST_QUIC['copy']
@@ -241,7 +247,24 @@ def prepare_desktop_hy2(vendor):
     if directory.exists() and owner.git_blob(HY2.owned(directory, 'buffer_pool.go').read_bytes()) != BURST_QUIC['guards']['buffer_pool.go']:
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        try:
+            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        except ValueError:
+            # A compact receive pool can predate this credit adjustment.
+            # Verify that entire revision before replacing just its flow file.
+            owner.verify(vendor, modules=(_BEFORE_RECOVERY, BURST_HY2))
+            name = 'flow_controller_base.go'
+            path = HY2.owned(directory, name)
+            old = path.read_bytes()
+            source = owner.transform(_BEFORE_RECOVERY, name, old, reverse=True)
+            wanted = owner.transform(BURST_QUIC, name, source)
+            try:
+                owner.upgrade_prepared_file(BURST_QUIC, _BEFORE_RECOVERY, directory, name)
+                owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            except BaseException:
+                if not path.is_symlink() and path.read_bytes() == wanted:
+                    path.write_bytes(old)
+                raise
         return
 
     prepare_desktop_dispatch(vendor, DISPATCH_QUIC)
@@ -289,7 +312,7 @@ def prepare_desktop_dispatch(vendor, datagram_spec):
             except ValueError:
                 if not HY2.plan(vendor)[4]:
                     raise
-                for prior in (PRE_STARVATION_BURST_QUIC, PRE_LEAD_BURST_QUIC, PRE_REFILL_BURST_QUIC, PRIOR_BURST_QUIC):
+                for prior in (PRE_RECOVERY_BURST_QUIC, PRE_STARVATION_BURST_QUIC, PRE_LEAD_BURST_QUIC, PRE_REFILL_BURST_QUIC, PRIOR_BURST_QUIC):
                     try:
                         HY2.OWNER.verify(vendor, modules=(prior, BURST_HY2))
                         break

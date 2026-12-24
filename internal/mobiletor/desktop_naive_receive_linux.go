@@ -190,3 +190,112 @@ func sendNaiveReady(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes 
 	}
 	return nil
 }
+
+// RouterVPNNaiveRelay binds both directions before launching either worker.
+// Cronet retains only its local, credential-checked Unix datagram endpoint.
+// Reuse the same approved peer and permission checks as physical tunnel
+// writes, including a wake-up and recheck on every partial send.
+func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact net.Conn, local net.Conn) (func() error, func() error) {
+	receive := c.RouterVPNNaiveReceive(ctx, exact, local)
+	if receive == nil {
+		return nil, nil
+	}
+	pipe := local.(*net.UnixConn)
+	rx, err := pipe.SyscallConn()
+	if err != nil {
+		return nil, nil
+	}
+	p := c.packet
+	s := p.socket
+	udp := s.packet.(*net.UDPConn)
+	if udp.RemoteAddr() != nil {
+		return nil, nil
+	}
+	tx, err := udp.SyscallConn()
+	if err != nil {
+		return nil, nil
+	}
+	peer := s.remote
+	return receive, func() error {
+		// The Unix reader also has to wake when the owner is revoked while
+		// the engine has nothing to send. Closing either endpoint is terminal.
+		watch := func(parent context.Context) func() {
+			done := make(chan struct{})
+			stop := context.AfterFunc(parent, func() { defer close(done); _ = pipe.Close() })
+			return func() {
+				if !stop() {
+					<-done
+				}
+			}
+		}
+		defer watch(s.ctx)()
+		defer watch(ctx)()
+		live := func() bool {
+			return ctx.Err() == nil && s.ctx.Err() == nil && p.connected && s.packet == udp && s.remote == peer && s.allowed(peer)
+		}
+		// Linux only, no GRO on AF_UNIX. Every record remains separate.
+		reader := &desktopFixedReader{raw: rx}
+		reader.receive = reader.poll
+		defer reader.wipe()
+		scalar := false
+		for live() {
+			if scalar {
+				data := reader.wire[0][:]
+				n, err := pipe.Read(data)
+				if err != nil {
+					return err
+				}
+				if !live() {
+					return net.ErrClosed
+				}
+				if wrote, e := c.Write(data[:n]); e != nil {
+					return e
+				} else if wrote != n {
+					return io.ErrShortWrite
+				}
+				clear(data[:n])
+				continue
+			}
+			if err := reader.fill(desktopFixedWidth); err != nil {
+				if err == errDesktopFixedUnsupported {
+					scalar = true
+					continue
+				}
+				return err
+			}
+			if !live() {
+				return net.ErrClosed
+			}
+			var frames [desktopFixedWidth][]byte
+			vector := reader.end > 1
+			for i := range reader.end {
+				h := &reader.frames[i]
+				if h.header.Flags&unix.MSG_CTRUNC != 0 || h.size > 65507 {
+					return os.ErrInvalid
+				}
+				frames[i] = reader.wire[i][:h.size:h.size]
+				if h.size == 0 {
+					vector = false
+				}
+			}
+			if vector {
+				if e := p.sendFixed(ctx, tx, peer, frames[:reader.end], 0, desktopSendMMsg); e != nil {
+					return e
+				}
+			} else {
+				for _, frame := range frames[:reader.end] {
+					if !live() {
+						return net.ErrClosed
+					}
+					if n, e := c.Write(frame); e != nil {
+						return e
+					} else if n != len(frame) {
+						return io.ErrShortWrite
+					}
+				}
+			}
+			reader.erase()
+		}
+		return net.ErrClosed
+	}
+}

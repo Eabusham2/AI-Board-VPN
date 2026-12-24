@@ -56,7 +56,7 @@ def prepare(sing, xray):
     sing=sing.resolve();xray=xray.resolve()
     checkout(sing,SING_PIN,'github.com/sagernet/sing-box')
     checkout(xray,XRAY_PIN,'github.com/xtls/xray-core')
-    SHARED.prepare(xray)
+    NATIVE_DIALER.prepare_streams(xray, SHARED.prepare)
     NATIVE_DIALER.prepare(xray)
     policy=sing/'experimental/libbox/routervpn/applexray';policy.mkdir(parents=True,exist_ok=True)
     parent_test = policy/'preparation_test.go'

@@ -773,3 +773,92 @@ func TestFixedModelSendRenewalBoundaries(t *testing.T) {
 	}
 	s.io.Wait()
 }
+
+func TestFixedModelAdaptiveHandoff(t *testing.T) {
+	c, r, u, raw := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	packets := make([][]byte, desktopKernelReadWidth)
+	sizes := make([]int, len(packets))
+	for i := range packets {
+		packets[i] = make([]byte, 65535)
+	}
+	loads := 0
+	for i, want := range []int{4, 4, 8, 8, 1, 4} {
+		raw.load = func() error {
+			loads++
+			if r.limit != want && want != 1 {
+				t.Fatalf("unexpected kernel slot budget %d at %d", r.limit, i)
+			}
+			r.group(true)
+			if want == 1 {
+				for j := 1; j < r.end; j++ {
+					clear(r.record(j))
+					clear(r.names[j][:])
+				}
+				r.end = 1
+			}
+			return nil
+		}
+		n, err := r.read(t.Context(), c.packet, u, packets, sizes)
+		if err != nil || n != want || loads != i+1 {
+			t.Fatal(i, n, err, loads)
+		}
+		for j := range n {
+			if sizes[j] != 3 || packets[j][1] != byte(j) {
+				t.Fatal("wrong record", j)
+			}
+		}
+		fixedCheckClean(t, r)
+	}
+}
+
+func TestFixedModelAdaptiveRetirement(t *testing.T) {
+	c, r, u, raw := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	r.fullReads = 2
+	raw.load = func() error { r.group(true); return nil }
+	packets := make([][]byte, desktopKernelReadWidth)
+	sizes := make([]int, len(packets))
+	for i := range packets {
+		packets[i] = make([]byte, 65535)
+	}
+	c.packet.countdown = 6
+	c.packet.pressure = func() { c.packet.socket.broker.current = func() bool { return false } }
+	if n, e := r.read(t.Context(), c.packet, u, packets, sizes); n != 0 || !errors.Is(e, net.ErrClosed) {
+		t.Fatal(n, e)
+	}
+	for i, p := range packets {
+		if sizes[i] != 0 || p[0] != 0 {
+			t.Fatal("late handoff", i)
+		}
+	}
+	fixedCheckClean(t, r)
+}
+
+func TestFixedSendActualBurst(t *testing.T) {
+	up := naiveTestSocket(t)
+	remote := naiveTestSocket(t)
+	target := remote.LocalAddr().(*net.UDPAddr).AddrPort()
+	owner := new(fixedBurstAuthority)
+	c := fixedBurstSocket(t.Context(), owner, up, up.LocalAddr().(*net.UDPAddr).AddrPort(), target)
+	p := c.packet
+	defer p.socket.cancel()
+	raw, err := up.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames [desktopKernelReadWidth][]byte
+	for i := range frames {
+		frames[i] = bytes.Repeat([]byte{byte(i + 1)}, 100+i)
+	}
+	if err = p.sendFixed(t.Context(), raw, target, frames[:], 0, desktopSendMMsg); err != nil {
+		t.Fatal(err)
+	}
+	for i := range frames {
+		var b [128]byte
+		n, addr, e := remote.ReadFromUDPAddrPort(b[:])
+		if e != nil || addr != p.socket.local || !bytes.Equal(b[:n], frames[i]) {
+			t.Fatal(i, n, e)
+		}
+	}
+}

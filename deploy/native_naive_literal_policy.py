@@ -262,6 +262,18 @@ PATCHES += (
 			_ = bufio.CopyPacketConn(relayContext, packetConn, pipePacketConn)
 '''),
 )
+RECEIVE_SOURCE = '9a69ea719bc24da64741b6e8a5619fe4b537a3407faea47eae34ebf32c38be2a'
+RECEIVE_PATCHES = PATCHES
+# In the desktop Linux endpoint the protected relay can drain both
+# directions. Other connection types retain the original copy path.
+PATCHES = PATCHES[:-1] + ((PATCHES[-1][0], PATCHES[-1][1]
+    .replace(b'RouterVPNNaiveReceive(context.Context, net.Conn, net.Conn) func() error',
+             b'RouterVPNNaiveRelay(context.Context, net.Conn, net.Conn) (func() error, func() error)')
+    .replace(b'if receive := reader.RouterVPNNaiveReceive(relayContext, conn, pipeConn.(net.Conn)); receive != nil {',
+             b'if receive, send := reader.RouterVPNNaiveRelay(relayContext, conn, pipeConn.(net.Conn)); receive != nil && send != nil {')
+    .replace(b'endpoint retirement. Keep the upload path unchanged.', b'endpoint retirement. Preserve datagram boundaries both ways.')
+    .replace(b'return common.Error(bufio.CopyPacket(packetConn, pipePacketConn))', b'return send()')),)
+
 STREAM_PATCHES = (
     (b'\tvar headerArrayPtr uintptr\n\tvar cStringBacking [][]byte // Keep C string backing slices alive\n\n\theaderLen := len(headers)\n',
      b'\theaderLen := len(headers)\n'),
@@ -313,7 +325,8 @@ def inputs():
 
 def transform(relative, raw, *, reverse=False, prior=False):
     if relative == SOURCE:
-        digest, patches = SOURCE_SHA256, PREVIOUS_PATCHES if prior else PATCHES
+        digest = SOURCE_SHA256
+        patches = RECEIVE_PATCHES if prior == RECEIVE_SOURCE else PREVIOUS_PATCHES if prior else PATCHES
     elif relative == STREAM_SOURCE:
         digest, patches = STREAM_SHA256, STREAM_PATCHES
     elif relative == COMPLETION_SOURCE:
@@ -374,8 +387,8 @@ def verify_tree(directory, *, allow_previous_completion=False):
             if raw != generated[name]:
                 raise ValueError('Prepared Cronet literal helper differs from its exact source')
         else:
-            if allow_previous_completion and name == SOURCE and hashlib.sha256(raw).hexdigest() == PREVIOUS_NAIVE_SOURCE:
-                original = transform(name, raw, reverse=True, prior=True)
+            if allow_previous_completion and name == SOURCE and hashlib.sha256(raw).hexdigest() in (PREVIOUS_NAIVE_SOURCE, RECEIVE_SOURCE):
+                original = transform(name, raw, reverse=True, prior=hashlib.sha256(raw).hexdigest())
             elif allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == COMPLETION_SHA256:
                 original = raw
             else:
@@ -455,13 +468,13 @@ def prepare(vendor):
     if target.exists() or target.is_symlink():
         records = verify_tree(target, allow_previous_completion=True)
         edits = {}
-        for name, prior in ((SOURCE, PREVIOUS_NAIVE_SOURCE), (COMPLETION_SOURCE, COMPLETION_SHA256)):
+        for name, prior in ((SOURCE, PREVIOUS_NAIVE_SOURCE), (SOURCE, RECEIVE_SOURCE), (COMPLETION_SOURCE, COMPLETION_SHA256)):
             if records[name] == prior:
                 path = target / name
                 old = path.read_bytes()
                 if hashlib.sha256(old).hexdigest() != prior:
                     raise ValueError('Cronet input changed during preparation')
-                origin = transform(name, old, reverse=True, prior=True) if name == SOURCE else old
+                origin = transform(name, old, reverse=True, prior=prior) if name == SOURCE else old
                 edits[path] = (old, transform(name, origin))
         written = []
         try:

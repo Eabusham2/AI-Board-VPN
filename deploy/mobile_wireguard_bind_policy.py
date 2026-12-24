@@ -1114,7 +1114,46 @@ PHYSICAL_WRITES = (
 )
 
 
+# A bare Linux physical exit can accept an extra already-queued group.
+# Keep the existing four-slot receive protocol for AES, UoT and Darwin.
+PHYSICAL_BURST = (
+    ('func (c *ClientBind) BatchSize() int {', """type routerVPNPhysicalBurstKey struct{}
+
+func RouterVPNWithPhysicalBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNPhysicalBurstKey{}, true)
+}
+
+func (c *ClientBind) BatchSize() int {"""),
+    ("""		c.connectAddr.IsValid() && c.connectAddr.Port() != 0 {
+		return 4""", """		c.connectAddr.IsValid() && c.connectAddr.Port() != 0 {
+		if c.ctx.Value(routerVPNPhysicalBurstKey{}) == true {
+			return 8
+		}
+		return 4"""),
+    ('len(bufs) <= 4 {', 'len(bufs) <= c.BatchSize() {'),
+    ('len(packets) > 4 || len(sizes)', 'len(packets) > c.BatchSize() || len(sizes)'),
+)
+
+
 def patch(source):
+    original = source
+    installed = 'RouterVPNWithPhysicalBurst' in source
+    if installed:
+        for old, new in reversed(PHYSICAL_BURST):
+            if source.count(new) != 1:
+                raise ValueError('Partial WireGuard physical burst projection')
+            source = source.replace(new, old, 1)
+    source = _physical_writer(source)
+    for old, new in PHYSICAL_BURST:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected WireGuard physical burst input')
+        source = source.replace(old, new, 1)
+    if installed and source != original:
+        raise ValueError('WireGuard burst projection drifted')
+    return source
+
+
+def _physical_writer(source):
     original = source
     installed = 'RouterVPNFixedWriter' in source
     if installed:

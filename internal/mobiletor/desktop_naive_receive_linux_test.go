@@ -299,3 +299,81 @@ func TestNaiveReceiveBlockedHandoffRetires(t *testing.T) {
 	r.erase()
 	fixedCheckClean(t, r)
 }
+
+func TestNaiveRelayOutbound(t *testing.T) {
+	for _, kind := range []string{"queued", "sparse", "revoked", "cancelled", "wrong-format"} {
+		t.Run(kind, func(t *testing.T) {
+			peer := naiveTestSocket(t)
+			protected := naiveTestSocket(t)
+			c, policy := naiveTestReceiver(t, protected, peer.LocalAddr().(*net.UDPAddr).AddrPort())
+			pipe, engine := naiveLocalPair(t, unix.SOCK_DGRAM)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if kind == "wrong-format" {
+				stream, _ := naiveLocalPair(t, unix.SOCK_STREAM)
+				a, b := c.RouterVPNNaiveRelay(ctx, c, stream)
+				if a != nil || b != nil {
+					t.Fatal("stream carrier accepted")
+				}
+				return
+			}
+			receive, send := c.RouterVPNNaiveRelay(ctx, c, pipe)
+			if receive == nil || send == nil {
+				t.Fatal("pair missing")
+			}
+			n := 1
+			if kind == "queued" {
+				n = 13
+			}
+			payload := func(i int) []byte {
+				if i == 6 {
+					return []byte{}
+				}
+				return bytes.Repeat([]byte{byte(42 + i)}, 101+i*19)
+			}
+			for i := 0; i < n; i++ {
+				if _, e := engine.Write(payload(i)); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if kind == "revoked" {
+				policy.current.Store(false)
+			}
+			if kind == "cancelled" {
+				cancel()
+			}
+			done := make(chan error, 1)
+			go func() { done <- send() }()
+			if kind == "revoked" || kind == "cancelled" {
+				if err := peer.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				if n, _, err := peer.ReadFromUDPAddrPort(make([]byte, 2048)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("denied data reached peer", n, err)
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					var dst [2048]byte
+					n, addr, e := peer.ReadFromUDPAddrPort(dst[:])
+					if e != nil || addr != protected.LocalAddr().(*net.UDPAddr).AddrPort() || !bytes.Equal(dst[:n], payload(i)) {
+						t.Fatal("record", i, n, e)
+					}
+				}
+				if kind == "queued" {
+					c.packet.socket.cancel()
+				} else {
+					cancel()
+				}
+			}
+			select {
+			case e := <-done:
+				if e == nil {
+					t.Fatal("missing terminal error")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("cancellation stranded relay")
+			}
+			c.packet.socket.io.Wait()
+		})
+	}
+}
