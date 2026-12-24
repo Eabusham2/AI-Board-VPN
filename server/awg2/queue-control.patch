@@ -1,6 +1,34 @@
 --- a/conn/bind_std.go
 +++ b/conn/bind_std.go
-@@ -200,7 +200,14 @@
+@@ -31,6 +31,7 @@
+ // methods for sending and receiving multiple datagrams per-syscall. See the
+ // proposal in https://github.com/golang/go/issues/45886#issuecomment-1218301564.
+ type StdNetBind struct {
++	room4, room6  *datagramRoom
+ 	mu            sync.Mutex // protects all fields except as specified
+ 	ipv4          *net.UDPConn
+ 	ipv6          *net.UDPConn
+@@ -182,6 +183,9 @@
+ 		}
+ 		fns = append(fns, s.makeReceiveIPv4(v4pc, v4conn, s.ipv4RxOffload))
+ 		s.ipv4 = v4conn
++		if newReadyRoom != nil && readySendWindow != nil {
++			s.room4 = newReadyRoom(v4conn)
++		}
+ 	}
+ 	if v6conn != nil {
+ 		s.ipv6TxOffload, s.ipv6RxOffload = supportsUDPOffload(v6conn)
+@@ -191,6 +195,9 @@
+ 		}
+ 		fns = append(fns, s.makeReceiveIPv6(v6pc, v6conn, s.ipv6RxOffload))
+ 		s.ipv6 = v6conn
++		if newReadyRoom != nil && readySendWindow != nil {
++			s.room6 = newReadyRoom(v6conn)
++		}
+ 	}
+ 	if len(fns) == 0 {
+ 		return nil, 0, syscall.EAFNOSUPPORT
+@@ -200,7 +207,14 @@
  }
  
  func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
@@ -16,7 +44,7 @@
  		buffers := (*msgs)[i].Buffers
  		// Drop every borrowed packet reference, including a prior GSO retry.
  		buffers[0] = nil
-@@ -227,6 +234,74 @@
+@@ -227,6 +241,74 @@
  
  type batchWriter interface {
  	WriteBatch([]ipv6.Message, int) (int, error)
@@ -91,7 +119,7 @@
  }
  
  func (s *StdNetBind) receiveIP(
-@@ -238,6 +313,9 @@
+@@ -238,6 +320,9 @@
  	eps []Endpoint,
  ) (n int, err error) {
  	msgs := s.getMessages()
@@ -101,7 +129,7 @@
  	for i := range bufs {
  		(*msgs)[i].Buffers[0] = bufs[i]
  		(*msgs)[i].OOB = (*msgs)[i].OOB[:cap((*msgs)[i].OOB)]
-@@ -245,21 +323,12 @@
+@@ -245,21 +330,12 @@
  	defer s.putMessages(msgs)
  	var numMsgs int
  	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
@@ -129,7 +157,21 @@
  		}
  	} else {
  		msg := &(*msgs)[0]
-@@ -368,13 +437,15 @@
+@@ -312,11 +388,13 @@
+ 	if s.ipv4 != nil {
+ 		err1 = s.ipv4.Close()
+ 		s.ipv4 = nil
++		s.room4 = nil
+ 		s.ipv4PC = nil
+ 	}
+ 	if s.ipv6 != nil {
+ 		err2 = s.ipv6.Close()
+ 		s.ipv6 = nil
++		s.room6 = nil
+ 		s.ipv6PC = nil
+ 	}
+ 	s.blackhole4 = false
+@@ -368,13 +446,15 @@
  	}
  
  	msgs := s.getMessages()
@@ -147,13 +189,32 @@
  	} else {
  		as4 := endpoint.DstIP().As4()
  		copy(ua.IP, as4[:])
-@@ -425,7 +496,17 @@
+@@ -424,8 +504,36 @@
+ func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) (sentPackets int, err error) {
  	var n, start int
  	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
++		admitted := false
++		if readySendWindow != nil && conn != nil && len(msgs) > 0 {
++			s.mu.Lock()
++			var room *datagramRoom
++			if conn == s.ipv4 {
++				room = s.room4
++			} else if conn == s.ipv6 {
++				room = s.room6
++			}
++			s.mu.Unlock()
++			if room != nil {
++				admitted, err = room.first(msgs)
++				defer func() { room.leave(err == nil) }()
++				if err != nil {
++					return 0, err
++				}
++			}
++		}
  		for start < len(msgs) {
 -			n, err = pc.WriteBatch(msgs[start:], 0)
 +			window := len(msgs) - start
-+			if readySendWindow != nil {
++			if readySendWindow != nil && !admitted {
 +				window, err = readySendWindow(conn, msgs[start:])
 +				if err != nil {
 +					return sentPackets, err
@@ -166,7 +227,7 @@
  			// A failed sendmmsg may report -1; positive progress remains atomic.
  			if n > 0 {
  				// Each vector is one original datagram, even when several share GSO.
-@@ -567,3 +648,44 @@
+@@ -567,3 +675,143 @@
  	}
  	return n, nil
  }
@@ -210,6 +271,105 @@
 +		return 0, err
 +	}
 +	return n, nil
++}
++
++// One room belongs to one open UDP socket generation. Only the sole
++// writer can spend a previous readiness observation. Contention, unknown
++// sizes and errors discard capacity rather than retaining a guess.
++type datagramRoom struct {
++	raw     syscall.RawConn
++	observe func(uintptr) (bool, int)
++	wait    func(uintptr) bool
++	// grant and wait are only used by the single admitted polling owner.
++	grant   int
++	mu      sync.Mutex
++	writers int
++	busy    bool
++	spare   int
++}
++
++var newReadyRoom func(*net.UDPConn) *datagramRoom
++
++func makeDatagramRoom(raw syscall.RawConn, observe func(uintptr) (bool, int)) *datagramRoom {
++	w := &datagramRoom{raw: raw, observe: observe}
++	w.wait = w.poll
++	return w
++}
++func (w *datagramRoom) poll(fd uintptr) bool {
++	ready, n := w.observe(fd)
++	w.grant = n
++	return ready
++}
++
++// A physical write can contain several independently encrypted segments.
++// Account every segment, even if the kernel combines them in a single skb.
++// Use at most a quarter of the grant after observing at least half free.
++func datagramCharge(msgs []ipv6.Message) int {
++	if len(msgs) != 1 || len(msgs[0].Buffers) == 0 || len(msgs[0].Buffers) > 64 {
++		return 0
++	}
++	addr, ok := msgs[0].Addr.(*net.UDPAddr)
++	if !ok || addr == nil || addr.IP.IsLoopback() {
++		return 0
++	}
++	for _, part := range msgs[0].Buffers {
++		if len(part) == 0 || len(part) > 1500 {
++			return 0
++		}
++	}
++	return (8 << 10) * len(msgs[0].Buffers)
++}
++
++func (w *datagramRoom) enter(msgs []ipv6.Message) bool {
++	charge := datagramCharge(msgs)
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.writers++
++	if w.writers > 1 || charge == 0 {
++		w.spare = 0
++		w.busy = true
++		return false
++	}
++	if w.spare >= charge {
++		w.spare -= charge
++		return true
++	}
++	w.spare = 0
++	return false
++}
++func (w *datagramRoom) leave(success bool) {
++	w.mu.Lock()
++	if !success || w.busy {
++		w.spare = 0
++	}
++	w.writers--
++	if w.writers == 0 {
++		w.busy = false
++	}
++	w.mu.Unlock()
++}
++
++func (w *datagramRoom) first(msgs []ipv6.Message) (bool, error) {
++	if w.enter(msgs) {
++		return true, nil
++	}
++	w.mu.Lock()
++	use := !w.busy && w.writers == 1
++	w.mu.Unlock()
++	if !use {
++		return false, nil
++	}
++	// Never hold a Go lock while a socket is waiting for space.
++	w.grant = 0
++	if err := w.raw.Write(w.wait); err != nil {
++		return false, err
++	}
++	w.mu.Lock()
++	if !w.busy && w.grant > 0 {
++		w.spare = max(0, min(w.grant/4, 128<<10)-datagramCharge(msgs))
++	}
++	w.mu.Unlock()
++	return true, nil
 +}
 --- a/conn/controlfns_linux.go
 +++ b/conn/controlfns_linux.go
@@ -2188,7 +2348,7 @@
 +}
 --- /dev/null
 +++ b/conn/udp_pressure_linux.go
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,73 @@
 +//go:build linux && !android
 +
 +package conn
@@ -2253,15 +2413,23 @@
 +func init() {
 +	if os.Getenv("ROUTER_VPN_QUEUE_PROFILE") == "lan" {
 +		readySendWindow = linuxSendWindow
++		newReadyRoom = func(c *net.UDPConn) *datagramRoom {
++			r, err := c.SyscallConn()
++			if err != nil {
++				return nil
++			}
++			return makeDatagramRoom(r, lanUDPWritable)
++		}
 +	}
 +}
 --- /dev/null
 +++ b/conn/udp_pressure_test.go
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,153 @@
 +package conn
 +
 +import (
 +	"golang.org/x/net/ipv6"
++	"net"
 +	"os"
 +	"testing"
 +)
@@ -2312,6 +2480,102 @@
 +		if len(m.Buffers) != 2 || len(m.Buffers[1]) != 24576 {
 +			t.Fatal("vector changed")
 +		}
++	}
++}
++
++func TestRoomAccounting(t *testing.T) {
++	msg := func(n int) []ipv6.Message {
++		b := make([][]byte, n)
++		for i := range b {
++			b[i] = make([]byte, 1408)
++		}
++		return []ipv6.Message{{Addr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}, Buffers: b}}
++	}
++	p := new(pressurePoll)
++	calls := 0
++	w := makeDatagramRoom(p, func(fd uintptr) (bool, int) { calls++; return true, 524288 })
++	send := func(n int, sent bool) {
++		t.Helper()
++		if ok, e := w.first(msg(n)); !ok || e != nil {
++			t.Fatal(ok, e)
++		}
++		w.leave(sent)
++	}
++	for _, n := range []int{4, 6, 5, 1} {
++		send(n, true)
++	}
++	if calls != 1 || w.spare != 0 {
++		t.Fatal("inconsistent segment credit", calls, w.spare)
++	}
++	send(1, false)
++	send(1, true)
++	if calls != 3 {
++		t.Fatal("reused after error", calls)
++	}
++	if ok, e := w.first(msg(1)); !ok || e != nil {
++		t.Fatal("untouched room unavailable")
++	}
++	if ok, e := w.first(msg(1)); ok || e != nil {
++		t.Fatal("overlapping writer reused room")
++	}
++	w.leave(true)
++	w.leave(true)
++	send(1, true)
++	if calls != 4 {
++		t.Fatal("overlap not invalidated")
++	}
++	send(32, true)
++	send(32, true)
++	if calls != 6 || w.spare != 0 {
++		t.Fatal("large writes require separate readiness checks", calls, w.spare)
++	}
++	for _, n := range []int{0, 65} {
++		if ok, e := w.first(msg(n)); e != nil || ok {
++			t.Fatal("invalid group used credit")
++		}
++		w.leave(true)
++	}
++	for _, kind := range []string{"large", "loopback", "multiple"} {
++		d := msg(1)
++		switch kind {
++		case "large":
++			d[0].Buffers[0] = make([]byte, 1501)
++		case "loopback":
++			d[0].Addr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
++		case "multiple":
++			d = append(d, d[0])
++		}
++		if ok, e := w.first(d); ok || e != nil {
++			t.Fatal(kind)
++		}
++		w.leave(true)
++	}
++	p.stop = true
++	w = makeDatagramRoom(p, func(uintptr) (bool, int) { return false, 524288 })
++	if _, err := w.first(msg(1)); err != os.ErrDeadlineExceeded {
++		t.Fatal(err)
++	}
++	w.leave(false)
++	if w.writers != 0 || w.spare != 0 {
++		t.Fatal("failed poll retained capacity")
++	}
++}
++
++func TestRoomRace(t *testing.T) {
++	raw := new(pressurePoll)
++	arrived, done := make(chan struct{}), make(chan struct{})
++	queue := makeDatagramRoom(raw, func(uintptr) (bool, int) { close(arrived); <-done; return true, 524288 })
++	msg := []ipv6.Message{{Addr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10)}, Buffers: [][]byte{make([]byte, 111)}}}
++	exit := make(chan error)
++	go func() { _, e := queue.first(msg); queue.leave(e == nil); exit <- e }()
++	<-arrived
++	if ok, e := queue.first(msg); ok || e != nil {
++		t.Fatal("overlap shared a poll")
++	}
++	queue.leave(true)
++	close(done)
++	if e := <-exit; e != nil || queue.spare != 0 || queue.writers != 0 {
++		t.Fatal("stale credit or failed close", e)
 +	}
 +}
 --- /dev/null
