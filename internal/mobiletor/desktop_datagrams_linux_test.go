@@ -862,3 +862,169 @@ func TestFixedSendActualBurst(t *testing.T) {
 		}
 	}
 }
+
+// Simulate a device that posts a complete receive group every time the
+// previous one drains. Each poll can only take the slots advertised to it.
+func TestFixedLinuxReadyTail(t *testing.T) {
+	for _, width := range []int{5, 6, 7, 8} {
+		c, r, udp, source := fixedTransfer(t)
+		slots := make([][]byte, desktopKernelReadWidth)
+		for i := range slots {
+			slots[i] = make([]byte, 65535)
+		}
+		sizes := make([]int, len(slots))
+		remain, calls, next := 0, 0, 0
+		source.load = func() error {
+			calls++
+			if remain < 1 {
+				t.Fatal("read attempted after the ready group drained")
+			}
+			count := min(remain, r.limit)
+			saved := r.limit
+			r.limit = count
+			r.group(true)
+			r.limit = saved
+			for i := range count {
+				r.frames[i].size = 1344
+				r.record(i)[0] = byte(next + i)
+			}
+			next += count
+			remain -= count
+			return nil
+		}
+		read := 0
+		for burst := 0; burst < 9; burst++ {
+			remain = width
+			for remain > 0 {
+				n, err := r.read(t.Context(), c.packet, udp, slots, sizes)
+				if err != nil || n <= 0 || n > width {
+					t.Fatal(n, err)
+				}
+				for i := range n {
+					if sizes[i] != 1344 || slots[i][0] != byte(read) {
+						t.Fatal("invalid packet or out of order", i, n, read)
+					}
+					read++
+				}
+				fixedCheckClean(t, r)
+			}
+		}
+		if calls != 10 || read != 9*width {
+			t.Fatalf("width %d: %d kernel reads, want 10 for 9 already-ready groups (%d records)", width, calls, read)
+		}
+		remain = 1
+		if n, err := r.read(t.Context(), c.packet, udp, slots, sizes); err != nil || n != 1 || r.readWidth(32, len(slots)) != desktopFixedWidth {
+			t.Fatal("did not return to sparse reads", n, err)
+		}
+		c.packet.socket.cancel()
+	}
+}
+
+func TestFixedLinuxSmallTail(t *testing.T) {
+	c, r, udp, source := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	slots, sizes := fixedOutputSlots()
+	for _, count := range []int{4, 2, 4, 2, 4, 1} {
+		source.load = func() error {
+			if r.limit != desktopFixedWidth {
+				t.Fatal("short traffic allocated the bulk extension")
+			}
+			r.limit = count
+			r.group(true)
+			r.limit = desktopFixedWidth
+			return nil
+		}
+		if n, err := r.read(t.Context(), c.packet, udp, slots, sizes); n != count || err != nil {
+			t.Fatal(count, n, err)
+		}
+		fixedCheckClean(t, r)
+	}
+	if r.overflow != nil {
+		t.Fatal("short packets grew the reserve")
+	}
+}
+
+// Drive the actual Linux descriptor. The fifth packet can be the tail of
+// the last burst or the first packet after the descriptor returned EAGAIN.
+func TestFixedLinuxReadyTailSocket(t *testing.T) {
+	listen := func() *net.UDPConn {
+		u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { u.Close() })
+		return u
+	}
+	rx, tx := listen(), listen()
+	local := rx.LocalAddr().(*net.UDPAddr)
+	target := tx.LocalAddr().(*net.UDPAddr).AddrPort()
+	c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), rx, local.AddrPort(), target)
+	defer c.packet.socket.cancel()
+	raw, err := rx.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &desktopFixedReader{raw: raw, peer: target}
+	slots := make([][]byte, desktopKernelReadWidth)
+	sizes := make([]int, len(slots))
+	for i := range slots {
+		slots[i] = make([]byte, 65535)
+	}
+	calls, sent, returned := 0, 0, 0
+	r.receive = func(fd uintptr) bool { calls++; return r.poll(fd) }
+	var payload [1360]byte
+	emit := func(count int) {
+		for range count {
+			payload[0] = byte(sent)
+			if n, err := tx.WriteToUDP(payload[:], local); err != nil || n != len(payload) {
+				t.Fatal(n, err)
+			}
+			sent++
+		}
+	}
+	drain := func() {
+		if err := rx.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for returned < sent {
+			n, e := r.read(t.Context(), c.packet, rx, slots, sizes)
+			if n == 0 || e != nil {
+				t.Fatal(n, e)
+			}
+			for i := range n {
+				if sizes[i] != len(payload) || slots[i][0] != byte(returned) {
+					t.Fatal("unexpected delivery", i, returned)
+				}
+				returned++
+			}
+		}
+	}
+	emit(4)
+	drain()
+	if err := raw.Control(func(fd uintptr) {
+		if r.poll(fd) || r.errno != unix.EAGAIN {
+			t.Error("empty UDP socket should return to the poller")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emit(2)
+	drain()
+	if r.readWidth(32, len(slots)) != desktopFixedWidth {
+		t.Fatal("combined packets across an idle wait")
+	}
+	calls = 0
+	for range 32 {
+		emit(6)
+		drain()
+	}
+	if sent != returned || calls != 33 {
+		t.Fatalf("32 six-record bursts needed %d reads, want 33, delivered %d/%d", calls, returned, sent)
+	}
+	emit(1)
+	drain()
+	if r.readWidth(32, len(slots)) != desktopFixedWidth {
+		t.Fatal("sparse traffic stayed wide")
+	}
+	fixedCheckClean(t, r)
+}

@@ -377,3 +377,50 @@ func TestNaiveRelayOutbound(t *testing.T) {
 		})
 	}
 }
+
+// The protected UDP reader can return a full burst in one call. Cronet's
+// private datagram socket must see exactly the same records in order.
+func TestNaiveReceiveReadyVector(t *testing.T) {
+	pipe, rx := naiveLocalPair(t, unix.SOCK_DGRAM)
+	if err := rx.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := pipe.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets := make([][]byte, desktopKernelReadWidth)
+	sizes := make([]int, len(packets))
+	for i := range packets {
+		sizes[i] = 1300 + i
+		packets[i] = bytes.Repeat([]byte{byte(i + 1)}, sizes[i])
+	}
+	// Force a short successful first call, then verify the unsent suffix.
+	calls := 0
+	send := func(fd uintptr, v []desktopFixedMessage) (int, syscall.Errno) {
+		calls++
+		if calls == 1 {
+			if len(v) != len(packets) {
+				t.Fatal("split ready read", len(v))
+			}
+			v = v[:3]
+		}
+		return desktopSendMMsg(fd, v)
+	}
+	if err = sendNaiveReady(raw, pipe, packets, sizes, func() bool { return true }, send); err != nil {
+		t.Fatal("ready browser receive", err)
+	}
+	if calls != 2 {
+		t.Fatal("wrong number of prefix writes", calls)
+	}
+	var b [1500]byte
+	for i := range packets {
+		n, e := rx.Read(b[:])
+		if e != nil || !bytes.Equal(b[:n], packets[i]) {
+			t.Fatal("lost or duplicate datagram", i, n, e)
+		}
+	}
+	if err := sendNaiveReady(raw, pipe, append(packets, nil), append(sizes, 0), func() bool { return true }, send); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatal("over-capacity vector not rejected", err)
+	}
+}

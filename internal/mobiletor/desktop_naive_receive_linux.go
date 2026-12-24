@@ -117,8 +117,8 @@ type desktopNaiveSink struct {
 	live func() bool
 }
 
-func (s *desktopNaiveSink) write(frames [desktopFixedWidth][]byte, n int) error {
-	var sizes [desktopFixedWidth]int
+func (s *desktopNaiveSink) write(frames [desktopKernelReadWidth][]byte, n int) error {
+	var sizes [desktopKernelReadWidth]int
 	for i := range n {
 		sizes[i] = len(frames[i])
 	}
@@ -137,7 +137,7 @@ func anonymousNaiveEndpoint(fd, op uintptr) bool {
 // A short send transfers a prefix. Retry only its unsent suffix, preserving
 // empty datagrams, wire order, cancellation and the original peer grant.
 func sendNaiveReady(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes []int, live func() bool, send desktopSendCall) error {
-	if len(packets) < 1 || len(packets) > desktopFixedWidth || len(sizes) != len(packets) {
+	if len(packets) < 1 || len(packets) > desktopKernelReadWidth || len(sizes) != len(packets) {
 		return io.ErrShortBuffer
 	}
 	v := desktopWriteVectors.Get().(*desktopWriteVector)
