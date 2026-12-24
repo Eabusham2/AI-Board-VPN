@@ -69,47 +69,60 @@ func (c *desktopConnectedPacket) RouterVPNNaiveReceive(ctx context.Context, exac
 				<-done
 			}
 		}()
-		var sizes [desktopFixedWidth]int
-		var packets [desktopFixedWidth][]byte
-		for i := range packets {
-			packets[i] = make([]byte, 65535)
-		}
 		live := func() bool { return ctx.Err() == nil && s.ctx.Err() == nil && s.allowed(r.peer) }
-		scalar := false
+		sink := &desktopNaiveSink{raw: raw, pipe: pipe, live: live}
 		for {
-			n := 0
-			var e error
-			if !scalar {
-				p.readMu.Lock()
-				if p.ready != r || ctx.Err() != nil {
-					p.readMu.Unlock()
-					return net.ErrClosed
-				}
-				n, e = r.read(ctx, p, socket, packets[:], sizes[:])
+			p.readMu.Lock()
+			if p.ready != r || ctx.Err() != nil {
 				p.readMu.Unlock()
-				scalar = e == errDesktopFixedUnsupported
+				return net.ErrClosed
 			}
-			if scalar {
-				// recvmmsg failed before consuming data. Preserve the existing
-				// per-packet grant path and deadline on kernels without this call.
-				sizes[0], e = c.Read(packets[0])
-				n = 1
+			_, e := r.deliver(ctx, p, socket, nil, nil, sink)
+			p.readMu.Unlock()
+			if e == errDesktopFixedUnsupported {
+				break
 			}
 			if e != nil {
 				return e
 			}
-			if n < 1 || n > desktopFixedWidth {
-				return io.ErrUnexpectedEOF
-			}
-			err := sendNaiveReady(raw, pipe, packets[:n], sizes[:n], live, desktopSendMMsg)
-			for i := range n {
-				clear(packets[i][:sizes[i]])
-			}
+		}
+		// No record was consumed on an unsupported call. Keep the original
+		// protected scalar read and use one full-size buffer only in this case.
+		buf := make([]byte, 65535)
+		for {
+			n, err := c.Read(buf)
 			if err != nil {
+				clear(buf)
 				return err
+			}
+			if !live() {
+				clear(buf[:n])
+				return net.ErrClosed
+			}
+			written, e := pipe.Write(buf[:n])
+			clear(buf[:n])
+			if e != nil {
+				return e
+			}
+			if written != n {
+				return io.ErrShortWrite
 			}
 		}
 	}
+}
+
+type desktopNaiveSink struct {
+	raw  syscall.RawConn
+	pipe *net.UnixConn
+	live func() bool
+}
+
+func (s *desktopNaiveSink) write(frames [desktopFixedWidth][]byte, n int) error {
+	var sizes [desktopFixedWidth]int
+	for i := range n {
+		sizes[i] = len(frames[i])
+	}
+	return sendNaiveReady(s.raw, s.pipe, frames[:n], sizes[:n], s.live, desktopSendMMsg)
 }
 
 // Linux renders both an unnamed socket and an abstract empty name
@@ -127,8 +140,10 @@ func sendNaiveReady(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes 
 	if len(packets) < 1 || len(packets) > desktopFixedWidth || len(sizes) != len(packets) {
 		return io.ErrShortBuffer
 	}
-	var frames [desktopFixedWidth]desktopFixedMessage
-	var vec [desktopFixedWidth]unix.Iovec
+	v := desktopWriteVectors.Get().(*desktopWriteVector)
+	defer v.release()
+	v.valid, v.send = live, send
+	frames, vec := &v.frames, &v.vec
 	for i, b := range packets {
 		n := sizes[i]
 		if n < 0 || n > len(b) {
@@ -140,27 +155,10 @@ func sendNaiveReady(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes 
 		frames[i].header = unix.Msghdr{Iov: &vec[i], Iovlen: 1}
 	}
 	for pos := 0; pos < len(packets); {
-		var sent int
-		var errno syscall.Errno
-		denied := false
-		err := raw.Write(func(fd uintptr) bool {
-			for {
-				if !live() {
-					denied = true
-					return true
-				}
-				sent, errno = send(fd, frames[pos:len(packets)])
-				if errno != unix.EINTR {
-					return errno != unix.EAGAIN
-				}
-			}
-		})
+		sent, errno, err := v.write(raw, pos, len(packets))
 		runtime.KeepAlive(packets)
 		if err != nil {
 			return err
-		}
-		if denied || !live() {
-			return net.ErrClosed
 		}
 		if errno != 0 {
 			if sent <= 0 && (errno == unix.ENOSYS || errno == unix.EPERM || errno == unix.EOPNOTSUPP) {

@@ -1,0 +1,29 @@
+package runewidth
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestRouterVPNWidth(t *testing.T) {
+	var group sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		group.Add(1)
+		go func(id int) {
+			defer group.Done()
+			for _, east := range []bool{true, false} {
+				c := &Condition{EastAsianWidth: east, StrictEmojiNeutral: true}
+				for r := rune(id); r <= 0x10ffff; r += 8 {
+					if c.RuneWidth(r) != runeWidthNoLUT(r, east, true) {
+						t.Errorf("width changed at U+%04X", r)
+						return
+					}
+				}
+				if c.RuneWidth(-1) != 0 || c.RuneWidth(0x110000) != 0 {
+					t.Error("unbounded rune")
+				}
+			}
+		}(worker)
+	}
+	group.Wait()
+}

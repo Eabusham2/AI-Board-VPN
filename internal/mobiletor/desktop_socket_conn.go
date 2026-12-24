@@ -186,7 +186,42 @@ func (c *desktopSocketConn) SetWriteDeadline(t time.Time) error {
 	return c.socket.deadline(t, false, true)
 }
 
+// Readiness is a resource check only. The live grant, address, context,
+// write deadline and post-write checks run for every operation as usual.
+// Overlap invalidates the estimate until all outstanding writes finish.
+type desktopSendRoom struct {
+	mu        sync.Mutex
+	writers   int
+	slots     int
+	available func() int
+}
+
+func (q *desktopSendRoom) reserve(n, largest int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.writers++
+	if q.writers != 1 || n <= 0 || largest <= 0 || largest > 1500 {
+		q.slots = 0
+		return false
+	}
+	if q.slots < n {
+		q.slots = q.available()
+	}
+	if q.slots < n {
+		q.slots = 0
+		return false
+	}
+	q.slots -= n
+	return true
+}
+func (q *desktopSendRoom) finish() {
+	q.mu.Lock()
+	q.writers--
+	q.mu.Unlock()
+}
+
 type desktopSocketPacket struct {
+	room         *desktopSendRoom
 	socket       *desktopSocket
 	connected    bool
 	readMu       sync.Mutex
@@ -322,9 +357,16 @@ func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error
 		s.stop()
 		return 0, net.ErrClosed
 	}
+	ready := false
+	if p.room != nil {
+		ready = p.room.reserve(1, len(data))
+		defer p.room.finish()
+	}
 	if p.waitWritable != nil && len(data) != 0 {
-		if err := p.waitWritable(); err != nil {
-			return 0, err
+		if !ready {
+			if err := p.waitWritable(); err != nil {
+				return 0, err
+			}
 		}
 		// Waiting can span a renewal or revocation. Retain the same single
 		// datagram write and recheck its grant before using the socket.

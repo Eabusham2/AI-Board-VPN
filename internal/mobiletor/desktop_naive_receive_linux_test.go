@@ -247,3 +247,55 @@ func TestNaiveReceivePartial(t *testing.T) {
 		}
 	}
 }
+
+func TestNaiveReceiveBlockedHandoffRetires(t *testing.T) {
+	up, server := naiveTestSocket(t), naiveTestSocket(t)
+	pipe, engine := naiveLocalPair(t, unix.SOCK_DGRAM)
+	if err := pipe.SetWriteBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	c, _ := naiveTestReceiver(t, up, server.LocalAddr().(*net.UDPAddr).AddrPort())
+	pump := c.RouterVPNNaiveReceive(t.Context(), c, pipe)
+	if pump == nil {
+		t.Fatal("missing handoff")
+	}
+	p := c.packet
+	p.readMu.Lock()
+	r := p.ready.(*desktopFixedReader)
+	p.readMu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- pump() }()
+	pkt := make([]byte, 1300)
+	for i := 0; i < 20; i++ {
+		pkt[0] = byte(i)
+		if _, e := server.WriteToUDP(pkt, up.LocalAddr().(*net.UDPAddr)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err := engine.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, len(pkt))
+	if n, e := engine.Read(data); e != nil || n != len(data) || data[0] != 0 {
+		t.Fatal(n, e)
+	}
+	// Mirror stop's immediate cancellation and read interruption. This
+	// fixture has a local socket, no privileged firewall control channel.
+	p.socket.cancel()
+	if e := up.SetReadDeadline(time.Now()); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("blocked local consumer pinned the revoked grant")
+	}
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
+	r.erase()
+	fixedCheckClean(t, r)
+}

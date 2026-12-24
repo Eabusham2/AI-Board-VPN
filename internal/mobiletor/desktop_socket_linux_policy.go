@@ -313,6 +313,49 @@ func (p *DesktopLinuxSocketPolicy) sendReadiness(peer netip.AddrPort, raw syscal
 	}
 }
 
+// The original Linux path polled before every protected UDP send, even on
+// an empty socket. A short run of standard packets can instead use measured
+// free space. Leave half the kernel grant untouched, account for at least
+// two pages per datagram, and inspect the queue again after at most eight.
+// An unknown, busy or concurrently used socket keeps the normal write gate.
+func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, raw syscall.RawConn) {
+	if p == nil || packet == nil || packet.waitWritable == nil || !packet.connected || raw == nil || packet.socket == nil {
+		return
+	}
+	s := packet.socket
+	o := &p.options
+	if !o.BufferTunnelUDP || !o.UnwrappedTunnelUDP || o.HostProtectionOff || s.broker == nil || s.broker.policy != p || s.broker.source != p ||
+		s.network != "udp" || s.parent != nil || s.applicationCurrent != nil || s.scopedPolicy != nil || s.remote != o.PressurePeer ||
+		(s.remote != o.PhysicalBatchPeer && s.remote != o.ProxyBatchPeer) || !s.allowed(s.remote) {
+		return
+	}
+	socket, ok := s.packet.(*net.UDPConn)
+	if !ok || socket == nil || socket.RemoteAddr() != nil {
+		return
+	}
+	const maxReady = 8
+	charge := max(8192, 2*os.Getpagesize())
+	var observed int
+	inspect := func(fd uintptr) {
+		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+		if err != nil || size < 4*charge {
+			return
+		}
+		queued, err := unix.IoctlGetInt(int(fd), unix.TIOCOUTQ)
+		if err != nil || queued < 0 || queued > size/4 {
+			return
+		}
+		observed = min(maxReady, (size/2-queued)/charge)
+	}
+	packet.room = &desktopSendRoom{available: func() int {
+		observed = 0
+		if raw.Control(inspect) != nil {
+			return 0
+		}
+		return observed
+	}}
+}
+
 // Linux doubles receive requests for accounting. If a privileged grant is
 // unavailable, use the normal per-socket limit only when it can grow this
 // socket. Never change a host limit, a different socket or a larger grant.

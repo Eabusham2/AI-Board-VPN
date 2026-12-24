@@ -168,6 +168,8 @@ func (c *Conn) RouterVPNEnableDatagramBurst() {
     ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
 )
 BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+PRE_STARVATION_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_STARVATION)
+PRE_STARVATION_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRE_LEAD_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_LEAD)
 PRE_LEAD_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRE_REFILL_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_REFILL)
@@ -222,7 +224,7 @@ def prepare_desktop_hy2(vendor):
             except ValueError:
                 if not HY2.plan(vendor)[4]:
                     raise
-                for prior in (PRE_LEAD_BURST_QUIC, PRE_REFILL_BURST_QUIC, PRIOR_BURST_QUIC):
+                for prior in (PRE_STARVATION_BURST_QUIC, PRE_LEAD_BURST_QUIC, PRE_REFILL_BURST_QUIC, PRIOR_BURST_QUIC):
                     try:
                         HY2.OWNER.verify(vendor, modules=(prior, BURST_HY2))
                         break
@@ -274,6 +276,47 @@ def prepare_desktop_hy2(vendor):
     verify()
 
 
+
+# A Linux socket creator re-execs this packaged runtime for every protected
+# connection. Initializing both tables for all Unicode code points consumed
+# most of its launch time, even if it never rendered a single character.
+# Keep the dependency's exact width calculation, filling one page on demand.
+DISPLAY_WIDTH = {
+    'module': 'github.com/mattn/go-runewidth',
+    'version': 'v0.0.27',
+    'sum': 'h1:Feg/Oou5zI/wnpgDF6omIU0OokC9GxLC/WRknhVlIR0=',
+    'copy': 'routervpn-display-width',
+    'guards': {'runewidth.go': 'd977fb872a5e9d0eecd23c0b5b9f786abfe314de'},
+    'patches': {'runewidth.go': (
+        ('\t"sort"\n\t"strings"\n', '\t"sort"\n\t"strings"\n\t"sync"\n'),
+        ('\tinitStrictWidthLUT()\n\thandleEnv()', '\thandleEnv()'),
+        ('''func initStrictWidthLUT() {
+	for i := range strictWidthLUT[0] {
+		r := rune(i)
+		strictWidthLUT[0][i] = byte(runeWidthNoLUT(r, false, true))
+		strictWidthLUT[1][i] = byte(runeWidthNoLUT(r, true, true))
+	}
+}''', '''const routerVPNWidthPage = 256
+
+var routerVPNWidthPages [len(strictWidthLUT[0]) / routerVPNWidthPage]sync.Once
+
+func routerVPNEnsureWidth(r rune) {
+	page := int(r) / routerVPNWidthPage
+	routerVPNWidthPages[page].Do(func() {
+		start := page * routerVPNWidthPage
+		for i := start; i < start+routerVPNWidthPage; i++ {
+			strictWidthLUT[0][i] = byte(runeWidthNoLUT(rune(i), false, true))
+			strictWidthLUT[1][i] = byte(runeWidthNoLUT(rune(i), true, true))
+		}
+	})
+}'''),
+        ('\tif c.StrictEmojiNeutral {\n\t\tif c.EastAsianWidth {',
+         '\tif c.StrictEmojiNeutral {\n\t\trouterVPNEnsureWidth(r)\n\t\tif c.EastAsianWidth {'),
+    )},
+    'extra': {},
+}
+
+
 def prepare_native(vendor, xray, *, env=None):
     vendor = vendor.resolve()
     xray = xray.resolve()
@@ -290,6 +333,7 @@ def prepare_native(vendor, xray, *, env=None):
     STRATEGY.prepare(vendor, mobile=False)
     SERVER_TOR.prepare(vendor, env=env)
     SERVER_CHAIN.prepare(vendor)
+    HY2.OWNER.prepare(vendor, modules=(DISPLAY_WIDTH,))
     subprocess.run(['go','mod','edit','-require=github.com/xtls/xray-core@'+XRAY_VERSION],cwd=vendor,check=True,env=env)
     subprocess.run(['go','mod','edit','-replace=github.com/xtls/xray-core='+str(xray)],cwd=vendor,check=True,env=env)
     license = xray/'LICENSE'

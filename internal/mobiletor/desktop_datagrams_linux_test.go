@@ -561,3 +561,148 @@ func TestFixedModelKernelBurst(t *testing.T) {
 		fixedCheckClean(t, r)
 	}
 }
+
+func TestReadyWriteAccounting(t *testing.T) {
+	probes := 0
+	q := &desktopSendRoom{available: func() int { probes++; return 8 }}
+	for i := 0; i < 3; i++ {
+		if !q.reserve(4, 1500) {
+			t.Fatal("rejected measured headroom")
+		}
+		q.finish()
+	}
+	if probes != 2 || q.slots != 4 {
+		t.Fatal("incorrect write accounting", q.slots, probes)
+	}
+	if q.reserve(1, 1501) {
+		t.Fatal("jumbo send admitted")
+	}
+	q.finish()
+	if q.slots != 0 || q.writers != 0 {
+		t.Fatal("stale credit")
+	}
+	if !q.reserve(1, 128) || q.reserve(1, 128) {
+		t.Fatal("overlapping callers used a shared estimate")
+	}
+	q.finish()
+	q.finish()
+	if q.slots != 0 || q.writers != 0 {
+		t.Fatal("concurrent sends retained headroom")
+	}
+	q.available = func() int { return 0 }
+	if q.reserve(2, 32) {
+		t.Fatal("busy socket lost the original gate")
+	}
+	q.finish()
+}
+
+func TestReadyWriteVectorRelease(t *testing.T) {
+	w := desktopWriteVectors.Get().(*desktopWriteVector)
+	w.ctx = t.Context()
+	w.socket = new(desktopSocket)
+	w.first = 3
+	w.last = 4
+	w.valid = func() bool { return true }
+	w.send = desktopSendMMsg
+	for i := range w.vec {
+		w.vec[i].Base = new(byte)
+		w.frames[i].header.Iov = &w.vec[i]
+		w.frames[i].header.Name = &w.name[0]
+	}
+	w.release()
+	next := desktopWriteVectors.Get().(*desktopWriteVector)
+	defer next.release()
+	if next.ctx != nil || next.send != nil || next.valid != nil || next.socket != nil || next.peer.IsValid() || next.poll == nil || next.first != 0 || next.last != 0 {
+		t.Fatal("writer retained a previous socket")
+	}
+	for i := range next.frames {
+		if next.frames[i].header.Name != nil || next.frames[i].header.Iov != nil || next.vec[i].Base != nil {
+			t.Fatal("writer retained data")
+		}
+	}
+}
+func TestReadyWriteKernelGate(t *testing.T) {
+	up := naiveTestSocket(t)
+	peer := netip.MustParseAddrPort("192.0.2.47:443")
+	conn, policy := naiveTestReceiver(t, up, peer)
+	p := conn.packet
+	raw, e := up.SyscallConn()
+	if e != nil {
+		t.Fatal(e)
+	}
+	p.waitWritable = policy.sendReadiness(peer, raw)
+	if p.waitWritable == nil {
+		t.Fatal("missing original gate")
+	}
+	for _, drop := range []string{"foreign", "not-direct", "parent", "protection"} {
+		original := policy.options
+		switch drop {
+		case "foreign":
+			policy.options.PressurePeer = netip.AddrPort{}
+		case "not-direct":
+			policy.options.UnwrappedTunnelUDP = false
+		case "parent":
+			p.socket.parent = new(desktopSocket)
+		case "protection":
+			policy.options.HostProtectionOff = true
+		}
+		policy.prepareSendRoom(p, raw)
+		if p.room != nil {
+			t.Fatal(drop)
+		}
+		p.socket.parent = nil
+		policy.options = original
+	}
+	if e = up.SetWriteBuffer(128 << 10); e != nil {
+		t.Fatal(e)
+	}
+	policy.prepareSendRoom(p, raw)
+	if p.room == nil || !p.room.reserve(1, 1250) {
+		t.Fatal("empty protected socket could not use its existing space")
+	}
+	p.room.finish()
+	if e = up.SetWriteBuffer(2048); e != nil {
+		t.Fatal(e)
+	}
+	p.room.slots = 0
+	if p.room.reserve(1, 1250) {
+		t.Fatal("unknown or too small a grant")
+	}
+	p.room.finish()
+}
+
+func TestReadyWriteFallback(t *testing.T) {
+	c, _, _, _ := fixedTransfer(t)
+	p := c.packet
+	fake := &fixedWriteModel{}
+	data := [][]byte{{3}, {4}, {5}, {6}}
+	gates := 0
+	p.waitWritable = func() error { gates++; return nil }
+	p.room = &desktopSendRoom{available: func() int { return 8 }}
+	loops := 0
+	send := func(_ uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+		loops++
+		for i := range m {
+			m[i].size = 1
+		}
+		if loops == 1 {
+			return 1, 0
+		}
+		if len(m) != 3 {
+			t.Fatal("replayed prefix")
+		}
+		return 3, 0
+	}
+	if e := p.sendFixed(t.Context(), fake, p.socket.remote, data, 0, send); e != nil {
+		t.Fatal(e)
+	}
+	if gates != 1 || loops != 2 || p.room.writers != 0 {
+		t.Fatal(gates, loops)
+	}
+	p.room.slots = 0
+	p.room.available = func() int { return 0 }
+	p.waitWritable = func() error { p.socket.mu.Lock(); p.socket.closing = true; p.socket.mu.Unlock(); return nil }
+	if e := p.sendFixed(t.Context(), fake, p.socket.remote, data, 0, send); !errors.Is(e, net.ErrClosed) || loops != 2 {
+		t.Fatal(e, loops)
+	}
+}

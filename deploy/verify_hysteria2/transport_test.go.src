@@ -97,6 +97,45 @@ func TestRouterVPNDesktopDrainedCredit(t *testing.T) {
 }
 
 func TestRouterVPNDesktopEarlyRefill(t *testing.T) {
+	// The old early-refill calculation could reduce an independently measured
+	// increase, or never reopen capacity after the sender ran out of credit.
+	for _, mode := range []string{"starved", "unread", "remaining", "pressure", "denied", "large-rate"} {
+		stats := &utils.RTTStats{}
+		stats.UpdateRTT(3*time.Millisecond, 0)
+		stats.UpdateRTT(23*time.Millisecond, 0)
+		start := monotime.Now()
+		flag := new(atomic.Bool)
+		flag.Store(true)
+		amount := protocol.ByteCount(256 << 10)
+		elapsed := 8 * time.Millisecond
+		if mode == "large-rate" {
+			amount = 1 << 20
+			elapsed = 2 * time.Millisecond
+		}
+		c := &receiveFlowController{rttStats: stats, epochStartTime: start, bytesRead: amount, highestReceived: amount, receiveWindow: amount, receiveWindowSize: amount, maxReceiveWindowSize: 8 << 20, routerVPNAdaptive: true, routerVPNShared: flag}
+		switch mode {
+		case "unread":
+			c.bytesRead -= amount / 8
+		case "remaining":
+			c.bytesRead -= amount / 8
+			c.highestReceived = c.bytesRead
+		case "pressure":
+			stats.UpdateRTT(70*time.Millisecond, 0)
+		}
+		c.allowWindowIncrease = func(d protocol.ByteCount) bool { return mode != "denied" }
+		end := c.getWindowUpdate(start.Add(elapsed))
+		expect := amount
+		if mode == "starved" {
+			expect += amount / 8
+		}
+		if mode == "large-rate" {
+			expect = amount * 2
+		}
+		if c.receiveWindowSize != expect || end != c.bytesRead+expect {
+			t.Fatal("window recovery", mode, c.receiveWindowSize, expect)
+		}
+	}
+
 	// A 256 KiB grant drained at 256 KiB per 6 ms has only 224 KiB left
 	// when a refill is first requested. Preserve that throughput without
 	// admitting an unbounded stream or overriding the connection budget.

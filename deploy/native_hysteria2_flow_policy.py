@@ -253,6 +253,26 @@ OWNER.QUIC['patches']['flow_controller_base.go'] += (
 				if needed < current*3/4 && (pressure || elapsed > 3*goal && (delayed || c.routerVPNShared == nil)) {"""),
 )
 
+
+# A stream that consumed the last advertised byte can spend part of the
+# measurement interval waiting for credit. Do not treat that wait as a
+# permanent estimate of the physical rate. Limit speculative recovery to
+# one early refill on a drained low-delay path. Keep normal, measured
+# demand above the small-window range and the connection owner's budget.
+BEFORE_STARVATION = OWNER.previous_module_copy(OWNER.QUIC)
+OWNER.QUIC['upgrade_from'] = (BEFORE_STARVATION, 'flow_controller_base.go')
+OWNER.QUIC['patches']['flow_controller_base.go'] += (
+    ('''					needed = min(c.maxReceiveWindowSize, 1<<20, needed+(needed+6)/7)
+				}''',
+     '''					needed = max(needed, min(c.maxReceiveWindowSize, 1<<20, needed+(needed+6)/7))
+				} else if c.routerVPNShared != nil && c.routerVPNShared.Load() &&
+					current >= 128<<10 && current < 1<<20 &&
+					c.highestReceived == c.bytesRead && c.receiveWindow == c.bytesRead &&
+					rtt <= goal && elapsed <= 2*goal {
+					needed = max(needed, min(c.maxReceiveWindowSize, 1<<20, current+current/8))
+				}'''),
+)
+
 HY2 = OWNER.previous_module_copy(OWNER.HY2)
 HY2['extra'][HELPER] = TEMPLATE
 
@@ -909,7 +929,7 @@ def upgrade_stream_modules(vendor, spec, template):
     except ValueError:
         # The app may have skipped the preceding credit revision.
         # A partial or modified file never satisfies this full check.
-        for prior in (BEFORE_REFILL, DRAIN_CREDIT, SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
+        for prior in (BEFORE_LEAD, BEFORE_REFILL, DRAIN_CREDIT, SLOT_CREDIT, DELAY_CREDIT, FIRST_CREDIT):
             try:
                 OWNER.verify_tree(prior, directory)
             except ValueError:

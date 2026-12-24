@@ -671,6 +671,11 @@ func (b *DesktopSocketBroker) openPacketOwned(ctx context.Context, network strin
 			sendReadiness(netip.AddrPort, syscall.RawConn) func() error
 		}); ok {
 			out.waitWritable = policy.sendReadiness(remote, control)
+			if own, ok := s.policy().(interface {
+				prepareSendRoom(*desktopSocketPacket, syscall.RawConn)
+			}); ok {
+				own.prepareSendRoom(out, control)
+			}
 		}
 	}
 	return out, nil

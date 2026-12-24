@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -302,6 +303,17 @@ func (r *desktopFixedReader) erase() {
 // each source, and sample queue pressure at the original packet cadence.
 // A ready suffix stays quarantined. Each returned packet is authorized anew.
 func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int) (int, error) {
+	return r.deliver(ctx, p, udp, packets, sizes, nil)
+}
+
+// Callers hold the original read lock. An owned, synchronous Unix write
+// can use the individual validated slices until that write returns.
+// No socket, application buffer or unvalidated datagram crosses this boundary.
+func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int, sink *desktopNaiveSink) (int, error) {
+	width := len(packets)
+	if sink != nil {
+		width = desktopFixedWidth
+	}
 	s := p.socket
 	if ctx.Err() != nil || !p.connected || s.remote != r.peer || s.packet != udp {
 		r.erase()
@@ -325,7 +337,7 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			if err := r.checkReadDeadline(s); err != nil {
 				return 0, err
 			}
-		} else if e := r.fill(r.readWidth(left, len(packets))); e != nil {
+		} else if e := r.fill(r.readWidth(left, width)); e != nil {
 			// A bad length or an interrupted read has no trusted prefix.
 			r.wipe()
 			if e == errDesktopFixedUnsupported {
@@ -337,7 +349,7 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 			return 0, s.packetReadError(e)
 		}
 		count := 0
-		for r.head < r.end && count < len(packets) && left > 0 {
+		for r.head < r.end && count < width && left > 0 {
 			left--
 			peer, packet := r.take()
 			if peer != r.peer {
@@ -365,6 +377,20 @@ func (r *desktopFixedReader) read(ctx context.Context, p *desktopSocketPacket, u
 		if ctx.Err() != nil || !s.allowed(r.peer) {
 			r.erase()
 			return 0, net.ErrClosed
+		}
+		if sink != nil {
+			err := sink.write(eligible, count)
+			for _, b := range eligible[:count] {
+				clear(b)
+			}
+			if err != nil {
+				r.erase()
+				return 0, err
+			}
+			if r.head == r.end {
+				r.head, r.end = 0, 0
+			}
+			return count, nil
 		}
 		for i, data := range eligible[:count] {
 			sizes[i] = copy(packets[i], data)
@@ -467,7 +493,7 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 			clear(data)
 			continue
 		}
-		if !s.allowed(peer) {
+		if p.pressure != nil && p.countdown == 0 && !s.allowed(peer) {
 			r.erase()
 			return 0, none, net.ErrClosed
 		}
@@ -511,6 +537,63 @@ func desktopSendMMsg(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
 	return int(n), errno
 }
 
+// The poller calls the same method again on EAGAIN. One exclusive vector
+// holds the syscall, address and callback state through that retry. Clear
+// every reference before another connection can acquire the vector.
+type desktopWriteVector struct {
+	frames            [desktopFixedWidth]desktopFixedMessage
+	vec               [desktopFixedWidth]unix.Iovec
+	name              [unix.SizeofSockaddrInet6]byte
+	ctx               context.Context
+	socket            *desktopSocket
+	peer              netip.AddrPort
+	valid             func() bool
+	send              desktopSendCall
+	poll              func(uintptr) bool
+	first, last, sent int
+	errno             syscall.Errno
+	denied            bool
+}
+
+var desktopWriteVectors = sync.Pool{New: func() any {
+	w := new(desktopWriteVector)
+	w.poll = w.trySend
+	return w
+}}
+
+func (w *desktopWriteVector) release() {
+	*w = desktopWriteVector{poll: w.poll}
+	desktopWriteVectors.Put(w)
+}
+func (w *desktopWriteVector) current() bool {
+	if w.valid != nil {
+		return w.valid()
+	}
+	return w.ctx.Err() == nil && w.socket.allowed(w.peer)
+}
+func (w *desktopWriteVector) trySend(fd uintptr) bool {
+	for {
+		if !w.current() {
+			w.denied = true
+			return true
+		}
+		w.sent, w.errno = w.send(fd, w.frames[w.first:w.last])
+		if w.errno != unix.EINTR {
+			return w.errno != unix.EAGAIN
+		}
+	}
+}
+func (w *desktopWriteVector) write(raw syscall.RawConn, first, last int) (int, syscall.Errno, error) {
+	w.first, w.last, w.sent, w.errno, w.denied = first, last, 0, 0, false
+	if err := raw.Write(w.poll); err != nil {
+		return 0, 0, err
+	}
+	if w.denied || !w.current() {
+		return 0, 0, net.ErrClosed
+	}
+	return w.sent, w.errno, nil
+}
+
 // A successful prefix belongs to the kernel even if a later write fails.
 // Resume only from the first unsent record, checking the live grant again
 // after a write wait, a partial send or cancellation.
@@ -518,9 +601,11 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 	if len(packets) < 2 || len(packets) > desktopFixedWidth || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
 		return errors.New("invalid protected UDP vector")
 	}
-	var frames [desktopFixedWidth]desktopFixedMessage
-	var iov [desktopFixedWidth]unix.Iovec
-	var name [unix.SizeofSockaddrInet6]byte
+	v := desktopWriteVectors.Get().(*desktopWriteVector)
+	defer v.release()
+	frames, iov, name := &v.frames, &v.vec, &v.name
+	v.ctx, v.socket, v.peer, v.send = ctx, p.socket, peer, send
+	largest := 0
 	size := uint32(unix.SizeofSockaddrInet6)
 	if peer.Addr().Is4() {
 		binary.NativeEndian.PutUint16(name[:2], unix.AF_INET)
@@ -537,6 +622,7 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 		if len(b) <= offset || len(b)-offset > 65507 {
 			return errors.New("invalid protected UDP record")
 		}
+		largest = max(largest, len(b)-offset)
 		iov[i] = unix.Iovec{Base: &b[offset], Len: uint64(len(b) - offset)}
 		frames[i].header = unix.Msghdr{Name: &name[0], Namelen: size, Iov: &iov[i], Iovlen: 1}
 	}
@@ -551,45 +637,33 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 	if _, err := s.permit(s.ctx, peer); err != nil {
 		return err
 	}
-	current := func() bool { return ctx.Err() == nil && s.allowed(peer) }
+	reserved := false
+	if p.room != nil {
+		reserved = p.room.reserve(len(packets), largest)
+		defer p.room.finish()
+	}
 	pos := 0
 	for pos < len(packets) {
-		if !current() {
+		if !v.current() {
 			return net.ErrClosed
 		}
-		if p.waitWritable != nil {
+		if p.waitWritable != nil && !reserved {
 			if err := p.waitWritable(); err != nil {
 				return err
 			}
 		}
-		var sent int
-		var errno syscall.Errno
-		var denied bool
-		err := raw.Write(func(fd uintptr) bool {
-			for {
-				if !current() {
-					denied = true
-					return true
-				}
-				sent, errno = send(fd, frames[pos:len(packets)])
-				if errno != unix.EINTR {
-					return errno != unix.EAGAIN
-				}
-			}
-		})
+		sent, errno, err := v.write(raw, pos, len(packets))
 		runtime.KeepAlive(packets)
 		if err != nil {
 			return err
 		}
-		if denied || !current() {
-			return net.ErrClosed
-		}
+		reserved = false
 		if errno != 0 {
 			if pos == 0 && sent <= 0 && (errno == unix.ENOSYS || errno == unix.EOPNOTSUPP || errno == unix.EPERM) {
 				// Unsupported kernel and no bytes submitted. Use the existing guard
 				// for each record without changing the peer or creating a new socket.
 				for _, b := range packets {
-					if !current() {
+					if !v.current() {
 						return net.ErrClosed
 					}
 					n, e := p.WriteTo(b[offset:], net.UDPAddrFromAddrPort(peer))
