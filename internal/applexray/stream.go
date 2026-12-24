@@ -265,6 +265,11 @@ func (c *StreamConn) closeWithReadError(err error) error {
 	})
 	return c.closeErr
 }
+
+// StreamDone lets the owner of an existing deadline adapter follow its
+// terminal read or Close without adding a second read and write bridge.
+func (c *StreamConn) StreamDone() <-chan struct{} { return c.done }
+
 func (c *StreamConn) Close() error         { return c.closeWithReadError(net.ErrClosed) }
 func (c *StreamConn) LocalAddr() net.Addr  { return c.transport.LocalAddr() }
 func (c *StreamConn) RemoteAddr() net.Addr { return c.remote }

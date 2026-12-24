@@ -60,6 +60,18 @@ TAGS = ('with_wireguard', 'with_gvisor', 'with_quic', 'with_utls', 'with_openvpn
 MAX_BINARY, MAX_LIBRARY, MAX_LICENSE = 384*1024*1024, 128*1024*1024, 256*1024
 PT_NOTICES, MAX_PT_NOTICES = 'TOR-PT-NOTICES.json', 2*1024*1024
 CRONET_VERSION = 'v0.0.0-20260912104006-c10c03c318db'
+# The Linux socket callback can block while a new protected socket is
+# authorized. This upstream build hands connect off the network thread.
+LINUX_CRONET_VERSION = 'v0.0.0-20261126082848-2767273ce7ab'
+LINUX_CRONET = {
+    'arm64': ('h1:ZhwM9Tks2ellslWONInL8pDUMuLMo109pH1F4Nqw3lo=',
+              'h1:TqlsFtcYS/etTeck46kHBeT8Le0Igw1Q/AV88UnMS3s=',
+              '9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9'),
+    'amd64': ('h1:WIoCrpDkH9/O5qmP4KYfbZT7xLFb0TYXUwbHXJCsBJs=',
+              'h1:vU8VftFeSt7fURCa3JXD6+k6ss1YAX+idQjPvHmJ2tI=',
+              'fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9'),
+}
+LINUX_CRONET_LICENSE = '2f02b7486bcfa90d115c71a20437f3906b6fd5bef81c5dc0efd341399e89d0fd'
 LICENSES = ('SING-BOX-LICENSE', 'AMNEZIA-LICENSE', 'XRAY-LICENSE',
             'ROSENPASS-LICENSE-MIT', 'ROSENPASS-LICENSE-APACHE', 'CRONET-LICENSE', PT_NOTICES)
 # Windows supplies these libraries and its versioned API-set contracts. Every
@@ -384,6 +396,8 @@ def reuse(directory, target, policy=None, env=None, metadata_reader=None):
     binary = binary_name(target)
     for name in names:
         files[name] = payload(regular(directory/name, payload_bound(name, target)))
+    if target.startswith('linux/'):
+        verify_linux_cronet(target.split('/')[1], files)
     if regular(directory/PT_NOTICES, MAX_PT_NOTICES) != EXTERNAL.desktop_pt_notices():
         raise ValueError('Native PT notices differ from the captured dependency sources')
     receipt = json.loads(regular(directory/'NATIVE-RUNTIME.json', 32768), object_pairs_hook=unique_object)
@@ -424,16 +438,58 @@ def module(source, path, env):
     return result
 
 
+def pin_linux_cronet(source, env):
+    if env.get('GOOS') != 'linux':
+        return
+    arch = env['GOARCH']
+    checksum, mod_checksum, _ = LINUX_CRONET[arch]
+    name = 'github.com/sagernet/cronet-go/lib/linux_'+arch
+    meta = json.loads(run(['go', 'mod', 'edit', '-json'], cwd=source, env=env))
+    current = [r['Version'] for r in meta.get('Require') or [] if r['Path'] == name]
+    if (meta['Module']['Path'] != 'github.com/sagernet/sing-box' or
+            current not in ([CRONET_VERSION], [LINUX_CRONET_VERSION]) or
+            any(r['Old']['Path'] == name for r in meta.get('Replace') or [])):
+        raise ValueError('Unexpected Linux Naive library dependency')
+    # Authenticate the offline cache too. The Go tool verifies zip contents,
+    # while stage_cronet separately checks the exact ELF used for the seal.
+    path = source/'go.sum'
+    sums = path.read_text(encoding='utf-8').splitlines()
+    for suffix, value in (('', checksum), ('/go.mod', mod_checksum)):
+        prefix = name+' '+LINUX_CRONET_VERSION+suffix+' '
+        found = [line for line in sums if line.startswith(prefix)]
+        if found and found != [prefix+value]:
+            raise ValueError('Unexpected Linux Naive module checksum')
+        if not found:
+            sums.append(prefix+value)
+    path.write_text('\n'.join(sums)+'\n', encoding='utf-8')
+    if current != [LINUX_CRONET_VERSION]:
+        run(['go', 'mod', 'edit', '-require='+name+'@'+LINUX_CRONET_VERSION], cwd=source, env=env)
+
+
+def verify_linux_cronet(arch, files):
+    if (files['libcronet.so']['sha256'] != LINUX_CRONET[arch][2] or
+            files['CRONET-LICENSE']['sha256'] != LINUX_CRONET_LICENSE):
+        raise ValueError('Incorrect Linux Naive library or license')
+
+
 def stage_cronet(source, stage, target, env):
     system, arch = target.split('/')
     info = module(source, 'github.com/sagernet/cronet-go/lib/'+system+'_'+arch, env)
-    if info['Version'] != CRONET_VERSION:
+    if system == 'linux':
+        if (info['Version'], info['Sum'], info.get('GoModSum')) != (
+                LINUX_CRONET_VERSION, *LINUX_CRONET[arch][:2]):
+            raise ValueError('Native Linux Naive library provenance changed')
+    elif info['Version'] != CRONET_VERSION:
         raise ValueError('Native Naive library revision changed')
     directory = Path(info['Dir'])
     (stage/'CRONET-LICENSE').write_bytes(regular(directory/'LICENSE', MAX_LICENSE))
     library = library_name(target)
     if library:
-        (stage/library).write_bytes(regular(directory/library, MAX_LIBRARY))
+        raw = regular(directory/library, MAX_LIBRARY)
+        if system == 'linux':
+            verify_linux_cronet(arch, {library: payload(raw),
+                                       'CRONET-LICENSE': payload((stage/'CRONET-LICENSE').read_bytes())})
+        (stage/library).write_bytes(raw)
 
 
 def stage_pq_licenses(stage, env):
@@ -464,6 +520,7 @@ def prepare_native_sources(source, xray, env):
     OPENVPN.prepare(source)
     EXTERNAL.prepare(source, env=env)
     BUFFERS.prepare(source)
+    pin_linux_cronet(source, env)
     run(['go', 'mod', 'tidy'], cwd=source, env=env)
     run(['go', 'mod', 'verify'], cwd=source, env=env)
     POLICY.AMNEZIA.verify(source)

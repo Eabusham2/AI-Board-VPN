@@ -481,8 +481,29 @@ func (b *binding) close() {
 
 type ownedConn struct {
 	net.Conn
-	binding *binding
-	once    sync.Once
+	binding  *binding
+	once     sync.Once
+	fullRead atomic.Bool
+}
+
+// The native socket owner intentionally does not expose a raw descriptor.
+// Give Xray a bounded multi-buffer reader instead of the generic single
+// 8 KiB fallback. A full read may borrow the next pool size. Each call
+// issues one ordinary protected read and never waits for a second record.
+func (c *ownedConn) ReadMultiBuffer() (xbuf.MultiBuffer, error) {
+	var b *xbuf.Buffer
+	if c.fullRead.Load() {
+		b = xbuf.NewWithSize(32 << 10)
+	} else {
+		b = xbuf.New()
+	}
+	n, err := b.ReadFrom(c.Conn)
+	c.fullRead.Store(n >= xbuf.Size)
+	if n <= 0 {
+		b.Release()
+		return nil, err
+	}
+	return xbuf.MultiBuffer{b}, err
 }
 
 func (c *ownedConn) Close() error {

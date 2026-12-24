@@ -101,17 +101,66 @@ func (s *desktopSocket) deadline(value time.Time, read, write bool) error {
 	return nil
 }
 
-func (s *desktopSocket) beginIO() error {
+// Claim one I/O lifetime with the same owner observation and socket lock
+// used to find the peer. A lookup is never an authorization by itself.
+// No grant or observation is cached across operations.
+func (s *desktopSocket) claimIO(remote netip.AddrPort) (*desktopSocketPeer, error) {
 	if !s.ownersCurrent() {
 		s.stop()
-		return net.ErrClosed
+		return nil, net.ErrClosed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
-		return net.ErrClosed
+		return nil, net.ErrClosed
 	}
 	s.io.Add(1)
+	if !remote.IsValid() {
+		return nil, nil
+	}
+	return s.peers[remote], nil
+}
+
+func (s *desktopSocket) beginIO() error {
+	_, err := s.claimIO(netip.AddrPort{})
+	return err
+}
+
+// Streams and fixed-peer readers cannot establish grants during a read.
+// Keep a new receipt check on both sides of a blocking operation.
+func (s *desktopSocket) beginGrantedIO(remote netip.AddrPort) error {
+	peer, err := s.claimIO(remote)
+	if err != nil {
+		return err
+	}
+	if peer == nil || !peer.live() {
+		s.io.Done()
+		return net.ErrClosed
+	}
+	return nil
+}
+
+// The normal fixed-peer send has a live grant already. If absent or
+// expired, use the original serialized grant/renewal path. Unconnected
+// datagrams (including a new ICE peer) always use that path.
+func (p *desktopSocketPacket) beginSend(remote netip.AddrPort) error {
+	s := p.socket
+	peer, err := s.claimIO(remote)
+	if err != nil {
+		return err
+	}
+	if p.connected && remote == s.remote && s.ctx != nil && s.ctx.Err() == nil && peer != nil && peer.live() {
+		return nil
+	}
+	if _, err = s.permit(s.ctx, remote); err != nil {
+		s.io.Done()
+		return err
+	}
+	if !s.allowed(remote) {
+		s.io.Done()
+		s.stop()
+		return net.ErrClosed
+	}
 	return nil
 }
 
@@ -141,11 +190,8 @@ type desktopSocketConn struct{ socket *desktopSocket }
 
 func (c *desktopSocketConn) Read(data []byte) (int, error) {
 	s := c.socket
-	if !s.allowed(s.remote) {
+	if err := s.beginGrantedIO(s.remote); err != nil {
 		s.stop()
-		return 0, net.ErrClosed
-	}
-	if err := s.beginIO(); err != nil {
 		return 0, err
 	}
 	defer s.io.Done()
@@ -159,11 +205,8 @@ func (c *desktopSocketConn) Read(data []byte) (int, error) {
 
 func (c *desktopSocketConn) Write(data []byte) (int, error) {
 	s := c.socket
-	if !s.allowed(s.remote) {
+	if err := s.beginGrantedIO(s.remote); err != nil {
 		s.stop()
-		return 0, net.ErrClosed
-	}
-	if err := s.beginIO(); err != nil {
 		return 0, err
 	}
 	defer s.io.Done()
@@ -259,10 +302,12 @@ func (p *desktopSocketPacket) readFrom(data []byte) (int, netip.AddrPort, error)
 	p.readMu.Lock()
 	defer p.readMu.Unlock()
 	s := p.socket
-	if err := s.beginIO(); err != nil {
-		if p.ready != nil {
+	if p.ready != nil {
+		if err := s.beginGrantedIO(s.remote); err != nil {
 			p.ready.erase()
+			return 0, netip.AddrPort{}, err
 		}
+	} else if err := s.beginIO(); err != nil {
 		return 0, netip.AddrPort{}, err
 	}
 	defer s.io.Done()
@@ -344,19 +389,10 @@ func (p *desktopSocketPacket) WriteTo(data []byte, address net.Addr) (int, error
 		}
 	}
 	s := p.socket
-	if err := s.beginIO(); err != nil {
+	if err := p.beginSend(remote); err != nil {
 		return 0, err
 	}
 	defer s.io.Done()
-	// A per-peer grant is established before the first byte, including STUN,
-	// ICE and a new Snowflake peer on an already retained UDP socket.
-	if _, err := s.permit(s.ctx, remote); err != nil {
-		return 0, err
-	}
-	if !s.allowed(remote) {
-		s.stop()
-		return 0, net.ErrClosed
-	}
 	ready := false
 	if p.room != nil {
 		ready = p.room.reserve(1, len(data))

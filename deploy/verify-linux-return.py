@@ -10,6 +10,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
+    ('./protocol/routervpncomposite', 'protocol/routervpncomposite', ('composite',),
+     '^TestComposite', 3),
+    ('./protocol/routervpnxray', 'protocol/routervpnxray', ('owned_stream',),
+     '^TestOwnedTCP', 2),
     ('github.com/mattn/go-runewidth', 'routervpn-display-width', ('width',),
      '^TestRouterVPNWidth$', 1),
     ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),

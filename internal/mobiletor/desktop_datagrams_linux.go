@@ -319,15 +319,11 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 		r.erase()
 		return 0, net.ErrClosed
 	}
-	if err := s.beginIO(); err != nil {
+	if err := s.beginGrantedIO(r.peer); err != nil {
 		r.erase()
 		return 0, err
 	}
 	defer s.io.Done()
-	if !s.allowed(r.peer) {
-		r.erase()
-		return 0, net.ErrClosed
-	}
 	if r.fallback {
 		return 0, errDesktopFixedUnsupported
 	}
@@ -357,7 +353,11 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 				clear(packet)
 				continue
 			}
-			if ctx.Err() != nil || !s.allowed(r.peer) {
+			// This record is still private. Inspect every sender but
+			// recheck the grant here only when entering socket control.
+			// The complete same-peer group has an authorization barrier
+			// immediately before handoff, including after any callback.
+			if ctx.Err() != nil || (p.pressure != nil && p.countdown == 0 && !s.allowed(r.peer)) {
 				r.erase()
 				return 0, net.ErrClosed
 			}
@@ -471,7 +471,9 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 	s := p.socket
 	var none netip.AddrPort
 	for left := DesktopSocketPeerLimit; left > 0; left-- {
-		if !p.connected || s.remote != r.peer || !s.allowed(r.peer) {
+		// readFrom has just claimed this exact peer for the first read.
+		// Recheck after a discard and before releasing each quarantined record.
+		if !p.connected || s.remote != r.peer || (left != DesktopSocketPeerLimit && !s.allowed(r.peer)) {
 			r.erase()
 			return 0, none, net.ErrClosed
 		}
@@ -630,13 +632,10 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 	if !p.connected || s.remote != peer || ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	if err := s.beginIO(); err != nil {
+	if err := p.beginSend(peer); err != nil {
 		return err
 	}
 	defer s.io.Done()
-	if _, err := s.permit(s.ctx, peer); err != nil {
-		return err
-	}
 	reserved := false
 	if p.room != nil {
 		reserved = p.room.reserve(len(packets), largest)

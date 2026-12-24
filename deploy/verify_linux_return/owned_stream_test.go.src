@@ -1,0 +1,62 @@
+package routervpnxray
+
+import (
+	"bytes"
+	"errors"
+	xbuf "github.com/xtls/xray-core/common/buf"
+	"io"
+	"net"
+	"testing"
+)
+
+type countedReader struct {
+	net.Conn
+	calls int
+	feed  []byte
+	sizes []int
+}
+
+func (c *countedReader) Read(b []byte) (int, error) {
+	c.calls++
+	c.sizes = append(c.sizes, len(b))
+	if len(c.feed) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, c.feed)
+	c.feed = c.feed[n:]
+	return n, nil
+}
+func TestOwnedTCPBurst(t *testing.T) {
+	data := make([]byte, 8<<10+32<<10+23)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	r := &countedReader{feed: data}
+	target := &ownedConn{Conn: r}
+	reader := xbuf.NewReader(target)
+	var dst []byte
+	for {
+		m, e := reader.ReadMultiBuffer()
+		for _, b := range m {
+			dst = append(dst, b.Bytes()...)
+		}
+		xbuf.ReleaseMulti(m)
+		if errors.Is(e, io.EOF) {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if !bytes.Equal(dst, data) || r.calls != 4 || r.sizes[0] != 8192 || r.sizes[1] != 32768 || r.sizes[3] != 8192 {
+		t.Fatal("unnecessary reads or lost data", r.calls, r.sizes, len(dst))
+	}
+}
+func TestOwnedTCPSparse(t *testing.T) {
+	r := &countedReader{feed: []byte("now")}
+	m, e := xbuf.NewReader(&ownedConn{Conn: r}).ReadMultiBuffer()
+	defer xbuf.ReleaseMulti(m)
+	if e != nil || r.calls != 1 || len(m) != 1 || string(m[0].Bytes()) != "now" {
+		t.Fatal("sparse frame was delayed", e)
+	}
+}

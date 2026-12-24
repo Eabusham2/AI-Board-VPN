@@ -197,20 +197,85 @@ BURST_HY2['patches'][HY2_PACKETS] += (
 )
 
 
+# A protected connection reads one packet, even with the eight-byte
+# Salamander header. The general-purpose reader otherwise borrows a 20 KiB
+# GSO buffer for every 1460-byte receive. Do not change send capacities,
+# the datagram limit, the server, or the kernel offload reader.
+DISPATCH_QUIC = BURST_QUIC
+POOL_QUIC = HY2.OWNER.previous_module_copy(DISPATCH_QUIC)
+POOL_QUIC['guards']['buffer_pool.go'] = 'e9dd78b6a29eef0e4c83727e02f39de3c37b74b5'
+POOL_QUIC['patches']['buffer_pool.go'] = (
+    ('func (b *packetBuffer) putBack() {', """const maskedPacketSize = protocol.MaxPacketBufferSize + 8
+
+var maskedPacketPool = sync.Pool{New: func() any {
+	return &packetBuffer{Data: make([]byte, maskedPacketSize)}
+}}
+
+func connectedReadBuffer(size int) *packetBuffer {
+	if size != maskedPacketSize {
+		return readPacketBuffer(size)
+	}
+	b := maskedPacketPool.Get().(*packetBuffer)
+	b.refCount = 1
+	b.Data = b.Data[:size]
+	return b
+}
+
+func (b *packetBuffer) putBack() {
+	if cap(b.Data) == maskedPacketSize {
+		maskedPacketPool.Put(b)
+		return
+	}"""),
+)
+BURST_QUIC = HY2.OWNER.previous_module_copy(POOL_QUIC)
+_CONNECTED = 'func (c *basicConnectedConn) ReadPacket() (receivedPacket, error) {\n\tbuffer := '
+BURST_QUIC['patches']['sys_conn.go'] += (
+    (_CONNECTED+'readPacketBuffer(c.packetReadSize)', _CONNECTED+'connectedReadBuffer(c.packetReadSize)'),
+)
+
+
 def prepare_desktop_hy2(vendor):
     vendor = Path(vendor).resolve()
+    directory = vendor / BURST_QUIC['copy']
+    owner = HY2.OWNER
+    if directory.exists() and owner.git_blob(HY2.owned(directory, 'buffer_pool.go').read_bytes()) != BURST_QUIC['guards']['buffer_pool.go']:
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop Hysteria2 routing is missing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+
+    prepare_desktop_dispatch(vendor, DISPATCH_QUIC)
+    changes = []
+    try:
+        for prior, new, name in ((DISPATCH_QUIC, POOL_QUIC, 'buffer_pool.go'),
+                                 (POOL_QUIC, BURST_QUIC, 'sys_conn.go')):
+            path = HY2.owned(directory, name)
+            original = path.read_bytes()
+            source = owner.transform(prior, name, original, reverse=True)
+            changes.append((path, original, owner.transform(new, name, source)))
+            owner.upgrade_prepared_file(new, prior, directory, name)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        for path, original, expected in reversed(changes):
+            if not path.is_symlink() and path.read_bytes() == expected:
+                path.write_bytes(original)
+        raise
+
+
+def prepare_desktop_dispatch(vendor, datagram_spec):
+    vendor = Path(vendor).resolve()
     revisions = (
-        (BURST_QUIC, HY2.OWNER.QUIC, 'datagram_queue.go'),
+        (datagram_spec, HY2.OWNER.QUIC, 'datagram_queue.go'),
         (BURST_HY2, DESKTOP_HY2, HY2_PACKETS),
     )
     def verify():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
-        HY2.OWNER.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        HY2.OWNER.verify(vendor, modules=(datagram_spec, BURST_HY2))
 
     # Never accept a partial or edited projection as an upgrade source.
-    datagrams = vendor / BURST_QUIC['copy']
-    if datagrams.exists() and HY2.OWNER.git_blob(HY2.owned(datagrams, 'datagram_queue.go').read_bytes()) != BURST_QUIC['guards']['datagram_queue.go']:
+    datagrams = vendor / datagram_spec['copy']
+    if datagrams.exists() and HY2.OWNER.git_blob(HY2.owned(datagrams, 'datagram_queue.go').read_bytes()) != datagram_spec['guards']['datagram_queue.go']:
         # The previous desktop burst module has a different QUIC digest
         # from the mobile module. Upgrade only its known TCP helper, and
         # roll back if any other input differs from the complete projection.
@@ -233,9 +298,9 @@ def prepare_desktop_hy2(vendor):
                 else:
                     raise ValueError('Unexpected desktop QUIC input')
                 source = HY2.OWNER.transform(prior, 'flow_controller_base.go', old_flow, reverse=True)
-                expected = HY2.OWNER.transform(BURST_QUIC, 'flow_controller_base.go', source)
+                expected = HY2.OWNER.transform(datagram_spec, 'flow_controller_base.go', source)
                 try:
-                    HY2.OWNER.upgrade_prepared_file(BURST_QUIC, prior, datagrams, 'flow_controller_base.go')
+                    HY2.OWNER.upgrade_prepared_file(datagram_spec, prior, datagrams, 'flow_controller_base.go')
                     verify()
                 except BaseException:
                     if not flow.is_symlink() and flow.read_bytes() == expected:

@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/applexray"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/nativecomposite"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -215,7 +216,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			return nil, err
 		}
 	}
-	stream := applexray.NewStreamConn(request.Context, transport, destination)
+	stream, native := compositeStream(request.Context, h.options.Mode, transport, destination)
 	if err = request.Publish(stream); err != nil {
 		return nil, err
 	}
@@ -223,7 +224,71 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		_ = stream.Close()
 		return nil, err
 	}
+	if native != nil {
+		// A composite and its child retain separate cancellation and release
+		// ownership even though only the child needs to enforce deadlines.
+		go followCompositeStream(request.Context, transport, native)
+	}
 	return stream, nil
+}
+
+func followCompositeStream(ctx context.Context, owner *ownedStream, child *applexray.StreamConn) {
+	select {
+	case <-ctx.Done():
+	case <-child.StreamDone():
+	}
+	_ = owner.Close()
+}
+
+func compositeStream(ctx context.Context, mode string, owner *ownedStream, destination net.Addr) (net.Conn, *applexray.StreamConn) {
+	if mode != "ss-v2ray" {
+		if child, ok := owner.Conn.(*applexray.StreamConn); ok && child != nil {
+			return owner, child
+		}
+	} else if factory, ok := owner.Conn.(N.ReadWaitCreator); ok {
+		// Use the guard's authenticated reader only after writing the SS
+		// request header. Never unwrap a socket or bypass its close join.
+		if reader, ok := factory.CreateReadWaiter(); ok && reader != nil && !reader.InitializeReadWaiter(N.ReadWaitOptions{}) {
+			source := &compositeRecords{ownedStream: owner, reader: reader}
+			return applexray.NewStreamConn(ctx, source, destination), nil
+		}
+	}
+	return applexray.NewStreamConn(ctx, owner, destination), nil
+}
+
+// Each buffer comes from a completed authenticated record. Two independent
+// slots allow the next record to arrive while the last one drains. The
+// deadline adapter acknowledges release before a slot can be reused.
+type compositeRecords struct {
+	*ownedStream
+	reader N.ReadWaiter
+	next   uint8
+	slots  [2]compositeRecord
+}
+type compositeRecord struct{ data *buf.Buffer }
+
+func (*compositeRecords) IndependentStreamBatches() bool { return true }
+func (s *compositeRecords) ReadStreamBatch() (applexray.StreamBatch, error) {
+	b, err := s.reader.WaitReadBuffer()
+	if err != nil || b == nil || b.IsEmpty() {
+		if b != nil {
+			b.Release()
+		}
+		return nil, err
+	}
+	slot := &s.slots[s.next]
+	s.next ^= 1
+	slot.data = b
+	return slot, nil
+}
+func (b *compositeRecord) Take(dst []byte) (int, bool) {
+	n := copy(dst, b.data.Bytes())
+	b.data.Advance(n)
+	return n, b.data.IsEmpty()
+}
+func (b *compositeRecord) Release() {
+	b.data.Release()
+	b.data = nil
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

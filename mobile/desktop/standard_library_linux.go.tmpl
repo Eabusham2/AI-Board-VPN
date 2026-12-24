@@ -16,6 +16,14 @@ import (
 func routerVPNLoadInheritedCronet(size int64, expected string) (bool, error) {
 	value, present := os.LookupEnv(standardengine.LibraryEnvironment)
 	if !present {
+		// These two exact re-exec commands receive only the authenticated
+		// helper channel. They cannot start an engine or use a library.
+		// Avoid loading Chromium again for every physical socket. A supplied
+		// library descriptor always takes the full sealed verification path.
+		if len(os.Args) == 3 && os.Args[1] == "routervpn-owned-socket-helper" &&
+			(os.Args[2] == "creator" || os.Args[2] == "guardian") {
+			return true, nil
+		}
 		return false, nil
 	}
 	if value != strconv.Itoa(standardengine.LibraryFD) {

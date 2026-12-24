@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/sagernet/quic-go/internal/monotime"
 	"github.com/sagernet/quic-go/internal/protocol"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,5 +212,50 @@ func TestRouterVPNDesktopEarlyRefill(t *testing.T) {
 				t.Fatal(name, "standard update suppressed")
 			}
 		}
+	}
+}
+
+type protectedPacketProbe struct {
+	net.Conn
+	size int
+}
+
+func (p *protectedPacketProbe) Read(b []byte) (int, error) {
+	p.size = len(b)
+	b[0] = 1
+	b[len(b)-1] = 2
+	return len(b), nil
+}
+
+func TestRouterVPNDesktopMaskedPacket(t *testing.T) {
+	const ordinary = protocol.MaxPacketBufferSize
+	for _, tc := range []struct{ requested, maximum int }{
+		{0, ordinary}, {ordinary + 8, ordinary + 8}, {ordinary + 16, protocol.MaxLargePacketBufferSize}, {ordinary + 8, ordinary + 8},
+	} {
+		probe := new(protectedPacketProbe)
+		conn := basicConnectedConn{Conn: probe, packetReadSize: tc.requested}
+		pkt, err := conn.ReadPacket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired := tc.requested
+		if desired == 0 {
+			desired = ordinary
+		}
+		if probe.size != desired || cap(pkt.buffer.Data) != tc.maximum || len(pkt.data) != desired || pkt.data[0] != 1 || pkt.data[desired-1] != 2 {
+			t.Fatal("incorrect protected receive class", probe.size, cap(pkt.buffer.Data), tc.maximum)
+		}
+		pkt.buffer.Split()
+		pkt.buffer.Decrement()
+		pkt.buffer.MaybeRelease()
+		next, err := conn.ReadPacket()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if &next.data[0] == &pkt.data[0] {
+			t.Fatal("borrowed datagram reused")
+		}
+		next.buffer.Release()
+		pkt.buffer.Release()
 	}
 }

@@ -706,3 +706,70 @@ func TestReadyWriteFallback(t *testing.T) {
 		t.Fatal(e, loops)
 	}
 }
+
+func TestFixedModelHandoffRevocation(t *testing.T) {
+	for _, mode := range []string{"filled", "sampled", "published", "next"} {
+		t.Run(mode, func(t *testing.T) {
+			c, r, u, k := fixedTransfer(t)
+			defer c.packet.socket.cancel()
+			packets, sizes := fixedOutputSlots()
+			p, s := c.packet, c.packet.socket
+			live := true
+			s.broker.current = func() bool { return live }
+			k.load = func() error {
+				r.group(true)
+				if mode == "filled" {
+					live = false
+				}
+				return nil
+			}
+			if mode == "sampled" {
+				p.countdown = 2
+				p.pressure = func() { live = false }
+			}
+			if mode == "published" {
+				s.broker.current = func() bool { return packets[0][0] == 0 }
+			}
+			if mode == "next" {
+				p.ready = r
+				if got, err := c.Read(packets[0]); got != 3 || err != nil {
+					t.Fatal(got, err)
+				}
+				clear(packets[0])
+				peer := s.peers[r.peer]
+				peer.mu.Lock()
+				peer.receipt.ExpiresAt = time.Now().Add(-time.Second).UnixMilli()
+				peer.mu.Unlock()
+				if got, err := c.Read(packets[0]); got != 0 || !errors.Is(err, net.ErrClosed) {
+					t.Fatal(got, err)
+				}
+			} else {
+				if got, err := r.read(t.Context(), p, u, packets, sizes); got != 0 || !errors.Is(err, net.ErrClosed) {
+					t.Fatal(got, err)
+				}
+			}
+			fixedCheckClean(t, r)
+			for i, b := range packets {
+				if sizes[i] != 0 || !bytes.Equal(b, make([]byte, len(b))) {
+					t.Fatal("revoked data exposed", i)
+				}
+			}
+			s.io.Wait()
+		})
+	}
+}
+
+func TestFixedModelSendRenewalBoundaries(t *testing.T) {
+	c, r, _, _ := fixedTransfer(t)
+	s := c.packet.socket
+	defer s.cancel()
+	if err := c.packet.beginSend(r.peer); err != nil {
+		t.Fatal(err)
+	}
+	s.io.Done()
+	s.cancel()
+	if err := c.packet.beginSend(r.peer); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("cancelled ownership", err)
+	}
+	s.io.Wait()
+}

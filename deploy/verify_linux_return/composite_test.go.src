@@ -1,0 +1,149 @@
+package routervpncomposite
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/applexray"
+	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type testRecordReader struct {
+	net.Conn
+	queue   chan *buf.Buffer
+	retired chan struct{}
+	chunks  atomic.Int32
+	closed  atomic.Int32
+}
+
+func (r *testRecordReader) CreateReadWaiter() (N.ReadWaiter, bool)        { return r, true }
+func (r *testRecordReader) InitializeReadWaiter(o N.ReadWaitOptions) bool { return o.NeedHeadroom() }
+func (r *testRecordReader) Read(p []byte) (int, error) {
+	return 0, errors.New("authenticated record copied through generic bridge")
+}
+func (r *testRecordReader) WaitReadBuffer() (*buf.Buffer, error) {
+	select {
+	case chunk, ok := <-r.queue:
+		if !ok {
+			return nil, io.EOF
+		}
+		r.chunks.Add(1)
+		return chunk, nil
+	case <-r.retired:
+		return nil, net.ErrClosed
+	}
+}
+func (r *testRecordReader) Close() error {
+	if r.closed.Add(1) == 1 {
+		close(r.retired)
+	}
+	return r.Conn.Close()
+}
+func TestCompositeNativeRecords(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	r := &testRecordReader{Conn: a, queue: make(chan *buf.Buffer, 4), retired: make(chan struct{})}
+	ended := make(chan struct{})
+	c := &ownedStream{Conn: r, release: func(error) { close(ended) }, stop: func() bool { return true }}
+	use, child := compositeStream(t.Context(), "ss-v2ray", c, b.RemoteAddr())
+	if child != nil || use == c {
+		t.Fatal("missing deadline owner")
+	}
+	defer use.Close()
+	body := bytes.Repeat([]byte("protected record/"), 3587)
+	r.queue <- buf.NewSize(0)
+	r.queue <- buf.As(body)
+	r.queue <- buf.As([]byte("EOF"))
+	close(r.queue)
+	if err := use.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	small := make([]byte, 17)
+	if n, e := use.Read(small); e != nil || n != 17 || !bytes.Equal(small, body[:17]) {
+		t.Fatal("record head", n, e)
+	}
+	use.SetReadDeadline(time.Now().Add(-time.Second))
+	if n, e := use.Read(small); n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+		t.Fatal(n, e)
+	}
+	use.SetReadDeadline(time.Now().Add(time.Second))
+	tail, e := io.ReadAll(use)
+	if e != nil || !bytes.Equal(tail, append(bytes.Clone(body[17:]), []byte("EOF")...)) {
+		t.Fatal("lost terminal data", e, len(tail))
+	}
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("did not retire")
+	}
+	if r.chunks.Load() != 3 || r.closed.Load() != 1 {
+		t.Fatal("owner counts", r.chunks.Load(), r.closed.Load())
+	}
+}
+func TestCompositeExistingDeadlines(t *testing.T) {
+	for _, mode := range []string{"split", "max"} {
+		for _, finish := range []string{"cancel", "child", "owner"} {
+			ctx, stop := context.WithCancel(t.Context())
+			a, b := net.Pipe()
+			child := applexray.NewStreamConn(t.Context(), a, b.RemoteAddr())
+			ended := make(chan struct{})
+			holder := &ownedStream{Conn: child, stop: func() bool { return true }, release: func(error) { close(ended) }}
+			outer, inner := compositeStream(ctx, mode, holder, b.RemoteAddr())
+			if inner != child || outer != holder {
+				t.Fatal("second deadline pipeline")
+			}
+			go followCompositeStream(ctx, holder, inner)
+			outer.SetReadDeadline(time.Now().Add(-time.Second))
+			data := make([]byte, 5)
+			if n, e := outer.Read(data); n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+				t.Fatal(n, e)
+			}
+			outer.SetReadDeadline(time.Now().Add(time.Second))
+			go b.Write([]byte("hello"))
+			if n, e := io.ReadFull(outer, data); n != 5 || e != nil || string(data) != "hello" {
+				t.Fatal(n, e)
+			}
+			switch finish {
+			case "cancel":
+				stop()
+			case "owner":
+				outer.Close()
+			case "child":
+				b.Close()
+			}
+			select {
+			case <-ended:
+			case <-time.After(2 * time.Second):
+				t.Fatal("did not release", mode, finish)
+			}
+			stop()
+			b.Close()
+			outer.Close()
+		}
+	}
+}
+func TestCompositeUnrecognizedChild(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	a, b := net.Pipe()
+	defer b.Close()
+	done := make(chan struct{})
+	holder := &ownedStream{Conn: a, stop: func() bool { return true }, release: func(error) { close(done) }}
+	outer, child := compositeStream(ctx, "split", holder, b.RemoteAddr())
+	if child != nil || outer == holder {
+		t.Fatal("unverified transport skipped its deadlines")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not release")
+	}
+}
