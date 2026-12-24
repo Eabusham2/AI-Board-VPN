@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
+	bbr "github.com/sagernet/sing-quic/congestion_meta2"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -196,6 +199,45 @@ func TestRouterVPNDesktopSingleOverflow(t *testing.T) {
 		n, _, err := s.ReadFrom(buf[:])
 		if err != nil || n != len(buf) || int(binary.BigEndian.Uint32(buf[:])) != i {
 			t.Fatalf("read %d: %d bytes, %v", i, n, err)
+		}
+	}
+}
+
+// A burst received on a download-only stream can generate many small ACKs.
+// These must not delay a subsequent flow-control update. Count the full
+// packets the live controller admits at one clock tick under each history.
+type desktopPacingRTT struct{ congestion.RTTStatsProvider }
+
+func (desktopPacingRTT) MinRTT() time.Duration { return 7 * time.Millisecond }
+
+func TestRouterVPNDesktopAckBudget(t *testing.T) {
+	now := monotime.Now()
+	for _, preset := range []bbr.Profile{bbr.ProfileStandard, bbr.ProfileConservative, bbr.ProfileAggressive} {
+		capacity := func(acks int) int {
+			engine := bbr.NewBbrSenderWithProfile(1250, preset)
+			engine.SetRTTStatsProvider(desktopPacingRTT{})
+			var number congestion.PacketNumber
+			for i := 0; i < acks; i++ {
+				number++
+				engine.OnPacketSent(now, 0, number, 64, false)
+			}
+			count := 0
+			for engine.HasPacingBudget(now) {
+				if count >= 256 {
+					t.Fatal("data packets did not consume pacing credit")
+				}
+				number++
+				engine.OnPacketSent(now, congestion.ByteCount(count*1250), number, 1250, true)
+				count++
+			}
+			if engine.TimeUntilSend(0).IsZero() {
+				t.Fatal("actual data did not advance send deadline")
+			}
+			return count
+		}
+		base, ack := capacity(0), capacity(24)
+		if base < 1 || ack != base {
+			t.Errorf("24 ACK-only sends reduced the next data burst from %d to %d packets", base, ack)
 		}
 	}
 }

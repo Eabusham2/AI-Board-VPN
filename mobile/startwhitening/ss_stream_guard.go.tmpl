@@ -1,8 +1,9 @@
 package shadowsocks
 
 import (
-	"bufio"
 	"context"
+	"encoding/binary"
+	"errors"
 	singbufio "github.com/sagernet/sing/common/bufio"
 	"io"
 	"net"
@@ -35,15 +36,59 @@ func (c *routerVPNInboundStream) Close() error {
 	return c.closeErr
 }
 
-// sing-vmess v0.2.8 reads each six-byte mux header into its caller's
-// buffer. An SS2022 record can end just 1–5 bytes into a new mux frame.
-// Keep those short reads inside the authenticated stream's read lock.
+// The standalone mux reader used a separate header and an iterative
+// frame loop. The pinned desktop wrapper instead reads six header bytes
+// into the SS caller's (sometimes one-byte) destination, and leaves
+// keep-alive extensions in front of the next frame. Read only the
+// WebSocket payload of a fresh plugin connection, under the original
+// authenticated read lock. Writes, cancellation, deadlines and Close
+// continue through the captured socket and the original mux writer.
 type routerVPNMuxStream struct {
 	net.Conn
-	reader *bufio.Reader
+	incoming  io.Reader
+	header    [6]byte
+	remaining int
 }
 
-func (c *routerVPNMuxStream) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *routerVPNMuxStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for c.remaining == 0 {
+		if _, err := io.ReadFull(c.incoming, c.header[:]); err != nil {
+			return 0, err
+		}
+		length := int(binary.BigEndian.Uint16(c.header[:2]))
+		if length < 4 {
+			return 0, errors.New("short WebSocket mux header")
+		}
+		switch c.header[4] {
+		case vmess.StatusKeep, vmess.StatusKeepAlive:
+		case vmess.StatusEnd:
+			return 0, io.EOF
+		default:
+			return 0, errors.New("unexpected WebSocket mux status")
+		}
+		if length > 4 {
+			if _, err := io.CopyN(io.Discard, c.incoming, int64(length-4)); err != nil {
+				return 0, err
+			}
+		}
+		if c.header[5]&vmess.OptionError != 0 {
+			return 0, net.ErrClosed
+		}
+		if c.header[5]&vmess.OptionData == 0 {
+			continue
+		}
+		if _, err := io.ReadFull(c.incoming, c.header[:2]); err != nil {
+			return 0, err
+		}
+		c.remaining = int(binary.BigEndian.Uint16(c.header[:2]))
+	}
+	n, err := c.incoming.Read(p[:min(len(p), c.remaining)])
+	c.remaining -= n
+	return n, err
+}
 
 func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 	DialConn(net.Conn, M.Socksaddr) (net.Conn, error)
@@ -51,8 +96,8 @@ func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 	var cipher net.Conn
 	owned, err := startwhitening.DialAuthenticatedStream(ctx, raw, func(physical net.Conn) (net.Conn, error) {
 		var err error
-		if _, ok := raw.(*vmess.MuxConnWrapper); ok {
-			physical = &routerVPNMuxStream{Conn: physical, reader: bufio.NewReaderSize(physical, 16)}
+		if mux, ok := raw.(*vmess.MuxConnWrapper); ok {
+			physical = &routerVPNMuxStream{Conn: physical, incoming: mux.Conn}
 		}
 		cipher, err = method.DialConn(physical, destination)
 		return cipher, err

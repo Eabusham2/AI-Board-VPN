@@ -167,7 +167,7 @@ func (c *Conn) RouterVPNEnableDatagramBurst() {
      'if len(h.rcvQueue) < maxDatagramRcvQueueLen || (h.clientBurst && len(data) <= 2048 && len(h.rcvQueue) < 2*maxDatagramRcvQueueLen) {'),
     ('\t\t\th.rcvQueue = h.rcvQueue[1:]', '\t\t\th.rcvQueue[0] = nil\n\t\t\th.rcvQueue = h.rcvQueue[1:]'),
 )
-BURST_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
+PRE_PACING_HY2 = HY2.OWNER.previous_module_copy(DESKTOP_HY2)
 PRE_RECOVERY_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_RECOVERY)
 PRE_RECOVERY_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRE_STARVATION_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_STARVATION)
@@ -178,7 +178,7 @@ PRE_REFILL_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.BEFORE_REFILL)
 PRE_REFILL_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
 PRIOR_BURST_QUIC = HY2.OWNER.previous_module_copy(HY2.DRAIN_CREDIT)
 PRIOR_BURST_QUIC['patches']['datagram_queue.go'] = BURST_QUIC['patches']['datagram_queue.go']
-BURST_HY2['patches'][HY2_PACKETS] += (
+PRE_PACING_HY2['patches'][HY2_PACKETS] += (
     ('import E "github.com/sagernet/sing/common/exceptions"', '''import (
 	"sync"
 
@@ -240,7 +240,46 @@ _BEFORE_RECOVERY = HY2.OWNER.previous_module_copy(BURST_QUIC)
 _BEFORE_RECOVERY['patches']['flow_controller_base.go'] = HY2.BEFORE_RECOVERY['patches']['flow_controller_base.go']
 
 
+# The pre-port sing-quic sender ignored ACK-only packets for pacing.
+# Retain the exact application module, packet accounting and BBR profiles.
+# Only the pacing debit changes. The pinned .16 server already does this.
+_BBR_SENDER = 'congestion_meta2/bbr_sender.go'
+BURST_HY2 = HY2.OWNER.previous_module_copy(PRE_PACING_HY2)
+BURST_HY2['guards'][_BBR_SENDER] = 'f5c7d83ca3d0867be0832e2312e86260a4a31269'
+BURST_HY2['patches'][_BBR_SENDER] = (
+    ('\tb.pacer.SentPacket(sentTime, bytes)\n',
+     '\tif isRetransmittable {\n\t\tb.pacer.SentPacket(sentTime, bytes)\n\t}\n'),
+)
+
+
 def prepare_desktop_hy2(vendor):
+    vendor = Path(vendor).resolve()
+    directory = vendor / BURST_HY2['copy']
+    owner = HY2.OWNER
+    if directory.exists():
+        sender = HY2.owned(directory, _BBR_SENDER)
+        if owner.git_blob(sender.read_bytes()) != BURST_HY2['guards'][_BBR_SENDER]:
+            if not HY2.plan(vendor)[4]:
+                raise ValueError('Desktop Hysteria2 routing is missing')
+            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            return
+
+    # Validate the full previous representation, even for an older build
+    # which also needs its credit and receive-queue migrations.
+    _prepare_before_pacing(vendor)
+    sender = HY2.owned(directory, _BBR_SENDER)
+    before = sender.read_bytes()
+    wanted = owner.transform(BURST_HY2, _BBR_SENDER, before)
+    try:
+        owner.upgrade_prepared_file(BURST_HY2, PRE_PACING_HY2, directory, _BBR_SENDER)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not sender.is_symlink() and sender.read_bytes() == wanted:
+            sender.write_bytes(before)
+        raise
+
+
+def _prepare_before_pacing(vendor):
     vendor = Path(vendor).resolve()
     directory = vendor / BURST_QUIC['copy']
     owner = HY2.OWNER
@@ -248,11 +287,11 @@ def prepare_desktop_hy2(vendor):
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
         try:
-            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
         except ValueError:
             # A compact receive pool can predate this credit adjustment.
             # Verify that entire revision before replacing just its flow file.
-            owner.verify(vendor, modules=(_BEFORE_RECOVERY, BURST_HY2))
+            owner.verify(vendor, modules=(_BEFORE_RECOVERY, PRE_PACING_HY2))
             name = 'flow_controller_base.go'
             path = HY2.owned(directory, name)
             old = path.read_bytes()
@@ -260,7 +299,7 @@ def prepare_desktop_hy2(vendor):
             wanted = owner.transform(BURST_QUIC, name, source)
             try:
                 owner.upgrade_prepared_file(BURST_QUIC, _BEFORE_RECOVERY, directory, name)
-                owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+                owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
             except BaseException:
                 if not path.is_symlink() and path.read_bytes() == wanted:
                     path.write_bytes(old)
@@ -277,7 +316,7 @@ def prepare_desktop_hy2(vendor):
             source = owner.transform(prior, name, original, reverse=True)
             changes.append((path, original, owner.transform(new, name, source)))
             owner.upgrade_prepared_file(new, prior, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
     except BaseException:
         for path, original, expected in reversed(changes):
             if not path.is_symlink() and path.read_bytes() == expected:
@@ -289,12 +328,12 @@ def prepare_desktop_dispatch(vendor, datagram_spec):
     vendor = Path(vendor).resolve()
     revisions = (
         (datagram_spec, HY2.OWNER.QUIC, 'datagram_queue.go'),
-        (BURST_HY2, DESKTOP_HY2, HY2_PACKETS),
+        (PRE_PACING_HY2, DESKTOP_HY2, HY2_PACKETS),
     )
     def verify():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
-        HY2.OWNER.verify(vendor, modules=(datagram_spec, BURST_HY2))
+        HY2.OWNER.verify(vendor, modules=(datagram_spec, PRE_PACING_HY2))
 
     # Never accept a partial or edited projection as an upgrade source.
     datagrams = vendor / datagram_spec['copy']
@@ -302,7 +341,7 @@ def prepare_desktop_dispatch(vendor, datagram_spec):
         # The previous desktop burst module has a different QUIC digest
         # from the mobile module. Upgrade only its known TCP helper, and
         # roll back if any other input differs from the complete projection.
-        helper = HY2.owned(vendor, BURST_HY2['copy'] + '/' + HY2.HELPER)
+        helper = HY2.owned(vendor, PRE_PACING_HY2['copy'] + '/' + HY2.HELPER)
         old = helper.read_bytes()
         flow = HY2.owned(datagrams, 'flow_controller_base.go')
         old_flow = flow.read_bytes()
@@ -314,7 +353,7 @@ def prepare_desktop_dispatch(vendor, datagram_spec):
                     raise
                 for prior in (PRE_RECOVERY_BURST_QUIC, PRE_STARVATION_BURST_QUIC, PRE_LEAD_BURST_QUIC, PRE_REFILL_BURST_QUIC, PRIOR_BURST_QUIC):
                     try:
-                        HY2.OWNER.verify(vendor, modules=(prior, BURST_HY2))
+                        HY2.OWNER.verify(vendor, modules=(prior, PRE_PACING_HY2))
                         break
                     except ValueError:
                         continue

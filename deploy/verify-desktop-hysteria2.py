@@ -18,7 +18,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'verify_hysteria2'
 CASES = {
-    'hysteria2': ('Backlog', 'Budget', 'Cancellation', 'Fragment', 'SingleOverflow', 'PrimarySessions'),
+    'hysteria2': ('Backlog', 'Budget', 'Cancellation', 'Fragment', 'SingleOverflow', 'PrimarySessions', 'AckBudget'),
     'quic': ('Transport', 'DrainedCredit', 'EarlyRefill', 'MaskedPacket', 'SharedRecovery'),
     'primary': ('PrimaryWindows',),
 }
