@@ -15,8 +15,8 @@ import (
 // Keep segment metadata in the same quarantine as the payload, never on a
 // DNS socket or an adapter that could switch back to plain ReadFrom.
 type desktopUDPGRO struct {
-	control [desktopKernelReadWidth][128]byte
-	stride  [desktopKernelReadWidth]int
+	control [desktopFetchLimit][128]byte
+	stride  [desktopFetchLimit]int
 	offset  int
 	scalar  bool
 }

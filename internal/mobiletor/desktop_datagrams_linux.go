@@ -34,15 +34,22 @@ const desktopFixedWidth = 4
 // Scalar consumers still take a single datagram per read.
 const desktopKernelReadWidth = 2 * desktopFixedWidth
 
+// Draining more packets from the socket never widens the caller's
+// eight-packet delivery vector. The private suffix stays quarantined.
+const desktopFetchLimit = 24
+
 type desktopFixedReader struct {
+	targetBytes int
+	nextSlots   int
+	coalesced   bool
 	peer        netip.AddrPort
 	raw         syscall.RawConn
 	receive     func(uintptr) bool
-	frames      [desktopKernelReadWidth]desktopFixedMessage
-	iov         [desktopKernelReadWidth]unix.Iovec
-	names       [desktopKernelReadWidth][unix.SizeofSockaddrInet6]byte
+	frames      [desktopFetchLimit]desktopFixedMessage
+	iov         [desktopFetchLimit]unix.Iovec
+	names       [desktopFetchLimit][unix.SizeofSockaddrInet6]byte
 	wire        [desktopFixedWidth][65535]byte
-	overflow    *[desktopFixedWidth][65535]byte
+	overflow    [][65535]byte
 	fullReads   uint8
 	readyPrefix uint32 // bytes already drained from a full four-record read
 
@@ -97,28 +104,72 @@ func (r *desktopFixedReader) record(i int) []byte {
 
 func (r *desktopFixedReader) wipe() {
 	clear(r.wire[:])
-	if r.overflow != nil {
-		clear(r.overflow[:])
-	}
+	clear(r.overflow)
 	clear(r.names[:])
-	r.fullReads, r.readyPrefix = 0, 0
+	r.resetBurst()
 	r.end, r.head = 0, 0
 	if r.gro != nil {
 		r.gro.offset = 0
 	}
 }
 
-func (r *desktopFixedReader) readWidth(left, width int) int {
-	// A larger caller provides capacity, not a reason to wait. Start
-	// with four and expand only after demonstrating a longer burst.
-	width = min(width, desktopFixedWidth)
-	if width == desktopFixedWidth && r.fullReads >= 2 && left > width {
-		if r.overflow == nil {
-			r.overflow = new([desktopFixedWidth][65535]byte)
-		}
-		return min(left, desktopKernelReadWidth)
+// The caller has already admitted the protected data peer. These are
+// per-socket receive targets, in encrypted bytes, not interface settings,
+// SO_RCVBUF values or a requirement to wait for a complete group. They
+// never apply to a DNS socket, a negotiating peer or an auxiliary relay.
+func (o *DesktopLinuxSocketOptions) receiveTarget(peer netip.AddrPort) int {
+	if !o.UnwrappedTunnelUDP || !o.BufferTunnelUDP || o.HostProtectionOff ||
+		!peer.IsValid() || o.PressurePeer != peer || peer.Port() == 0 || peer.Port() == 53 || peer.Port() == 853 {
+		return 0
 	}
-	return min(left, width)
+	switch {
+	case o.ProxyBatchPeer == peer && !o.PhysicalBatchPeer.IsValid():
+		if o.NaiveH3UDP {
+			return 10 << 10
+		}
+		return 6 << 10 // Hysteria2, including its captured packet lane
+	case o.PhysicalBatchPeer == peer && !o.ProxyBatchPeer.IsValid() && !o.PeerOnlyBuffer && !o.NaiveH3UDP:
+		switch {
+		case o.AWGPQPressure:
+			return 16 << 10
+		case o.PQWireGuardUDP:
+			return 24 << 10
+		case o.AWGFastUDP && o.BurstDataPeer == peer:
+			return 24 << 10
+		case o.AWGStrongUDP && o.BurstDataPeer == peer:
+			return 16 << 10
+		case !o.BurstDataPeer.IsValid() && !o.AWGFastUDP && !o.AWGStrongUDP:
+			return 20 << 10
+		}
+	}
+	return 0
+}
+
+func (r *desktopFixedReader) resetBurst() {
+	r.fullReads, r.readyPrefix = 0, 0
+	r.nextSlots, r.coalesced = 0, false
+}
+
+func (r *desktopFixedReader) readWidth(left, width int) int {
+	width = min(left, width, desktopFixedWidth)
+	if r.coalesced && r.nextSlots > 0 {
+		// One Linux GRO record can already hold many complete datagrams.
+		return min(width, r.nextSlots)
+	}
+	if width < desktopFixedWidth || r.fullReads < 2 {
+		return width
+	}
+	slots := desktopKernelReadWidth
+	if r.nextSlots > 0 {
+		slots = r.nextSlots
+	}
+	slots = min(left, slots)
+	// Lazy reserve only for a proven burst. Keep full datagram slots so
+	// unexpected large or coalesced records can never be truncated.
+	if extra := slots - desktopFixedWidth; extra > len(r.overflow) {
+		r.overflow = make([][65535]byte, extra)
+	}
+	return slots
 }
 
 func (r *desktopFixedReader) fill(limit int) error {
@@ -149,10 +200,11 @@ func (r *desktopFixedReader) fill(limit int) error {
 	if r.end < 1 || r.end > r.limit {
 		return errors.New("invalid protected UDP receive count")
 	}
-	var payload uint32
+	var payload, largest uint32
 	for i := range r.end {
 		m := &r.frames[i]
 		payload += m.size
+		largest = max(largest, m.size)
 		if m.size > uint32(len(r.record(i))) || m.header.Flags&unix.MSG_TRUNC != 0 {
 			return errors.New("invalid protected UDP receive length")
 		}
@@ -167,11 +219,21 @@ func (r *desktopFixedReader) fill(limit int) error {
 	// of five to seven. Count an immediately ready tail, and keep an
 	// expanded read while it is still doing more than four slots' work.
 	// Neither the read nor the handoff waits for more packets.
+	// Size the next fetch from data already received. A small ACK must
+	// not grow the reserve or enlarge a peer's packet authority.
+	r.coalesced = false
+	if r.targetBytes > 0 {
+		r.nextSlots = max(desktopFixedWidth, min(desktopFetchLimit, r.targetBytes/max(1024, int(largest))))
+	}
 	previous := r.readyPrefix
 	r.readyPrefix = 0
 	if r.gro != nil {
 		for _, stride := range r.gro.stride[:r.end] {
 			if stride != 0 {
+				if r.targetBytes > 0 {
+					r.coalesced = true
+					r.nextSlots = max(1, min(desktopFixedWidth, r.targetBytes/int(largest)))
+				}
 				r.fullReads = 0
 				return nil
 			}
@@ -314,7 +376,7 @@ func (c *desktopConnectedPacket) fixedSocket(ctx context.Context, exact net.Conn
 }
 
 func (r *desktopFixedReader) erase() {
-	r.fullReads, r.readyPrefix = 0, 0
+	r.resetBurst()
 	for i := 0; i < r.end; i++ {
 		clear(r.record(i)[:r.frames[i].size])
 		clear(r.names[i][:])
@@ -375,7 +437,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 			left--
 			peer, packet := r.take()
 			if peer != r.peer {
-				r.fullReads, r.readyPrefix = 0, 0
+				r.resetBurst()
 				clear(packet)
 				continue
 			}
@@ -476,6 +538,9 @@ func (policy *DesktopLinuxSocketPolicy) prepareProxyReads(p *desktopSocketPacket
 // Called before the socket is published or while holding readMu.
 func (p *desktopSocketPacket) installFixedReader(raw syscall.RawConn, target netip.AddrPort) *desktopFixedReader {
 	r := &desktopFixedReader{raw: raw, peer: target}
+	if policy, ok := p.socket.broker.policy.(*DesktopLinuxSocketPolicy); ok && policy != nil && p.socket.remote == target && p.socket.broker.source == policy {
+		r.targetBytes = policy.options.receiveTarget(target)
+	}
 	r.receive = r.poll
 	r.enableGRO()
 	p.ready = r
@@ -517,7 +582,7 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 		}
 		peer, data := r.take()
 		if peer != r.peer {
-			r.fullReads, r.readyPrefix = 0, 0
+			r.resetBurst()
 			clear(data)
 			continue
 		}

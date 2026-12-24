@@ -96,10 +96,7 @@ func fixedCheckClean(t *testing.T, r *desktopFixedReader) {
 	if r.head != 0 || r.end != 0 {
 		t.Fatal("unclaimed")
 	}
-	for i := range r.frames {
-		if i >= desktopFixedWidth && r.overflow == nil {
-			continue
-		}
+	for i := range desktopFixedWidth + len(r.overflow) {
 		if r.names[i] != [unix.SizeofSockaddrInet6]byte{} || *(*[65535]byte)(r.record(i)) != [65535]byte{} {
 			t.Fatal("retained private bytes")
 		}
@@ -1025,6 +1022,202 @@ func TestFixedLinuxReadyTailSocket(t *testing.T) {
 	drain()
 	if r.readWidth(32, len(slots)) != desktopFixedWidth {
 		t.Fatal("sparse traffic stayed wide")
+	}
+	fixedCheckClean(t, r)
+}
+
+// The encrypted consumer accepts eight records at a time. A kernel receive
+// is separate. The private reader may drain more, then it must preserve
+// order and authorization on each subsequent handoff.
+func TestProtectedLinuxPerPathRead(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		options DesktopLinuxSocketOptions
+		proxy   bool
+		ready   int
+	}{
+		{"wg", DesktopLinuxSocketOptions{}, false, 15},
+		{"wg-pq", DesktopLinuxSocketOptions{PQWireGuardUDP: true}, false, 18},
+		{"fast", DesktopLinuxSocketOptions{AWGFastUDP: true}, false, 18},
+		{"strong", DesktopLinuxSocketOptions{AWGStrongUDP: true}, false, 12},
+		{"awg-pq", DesktopLinuxSocketOptions{AWGPQPressure: true}, false, 12},
+		{"masked", DesktopLinuxSocketOptions{}, true, 4},
+		{"h3", DesktopLinuxSocketOptions{NaiveH3UDP: true}, true, 7},
+		{"layered-ss", DesktopLinuxSocketOptions{PeerOnlyBuffer: true}, false, 8},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listen := func() *net.UDPConn {
+				c, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { c.Close() })
+				return c
+			}
+			rx, tx := listen(), listen()
+			local := rx.LocalAddr().(*net.UDPAddr)
+			target := tx.LocalAddr().(*net.UDPAddr).AddrPort()
+			policy := &DesktopLinuxSocketPolicy{options: test.options}
+			o := &policy.options
+			o.BufferTunnelUDP, o.UnwrappedTunnelUDP = true, true
+			o.PressurePeer = target
+			if test.proxy {
+				o.ProxyBatchPeer = target
+			} else {
+				o.PhysicalBatchPeer = target
+			}
+			if o.AWGFastUDP || o.AWGStrongUDP {
+				o.BurstDataPeer = target
+			}
+			c := fixedBurstSocket(t.Context(), policy, rx, local.AddrPort(), target)
+			p, s := c.packet, c.packet.socket
+			defer s.cancel()
+			policy.owner, policy.capture = s.broker.owner, s.broker.capture
+			s.broker.source = policy
+			policy.current.Store(true)
+			policy.observed.Store(time.Now().UnixMilli())
+			raw, err := rx.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := p.installFixedReader(raw, target)
+			if err = rx.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			r.receive = func(fd uintptr) bool { calls++; return r.poll(fd) }
+			data := make([]byte, 1360)
+			send := func(start, count int) {
+				for i := start; i < start+count; i++ {
+					data[0] = byte(i)
+					if n, e := tx.WriteToUDP(data, local); e != nil || n != len(data) {
+						t.Fatal(n, e)
+					}
+				}
+			}
+			dst := make([][]byte, 8)
+			sizes := make([]int, len(dst))
+			for i := range dst {
+				dst[i] = make([]byte, 65535)
+			}
+			returned := 0
+			read := func() {
+				n, e := r.read(t.Context(), p, rx, dst, sizes)
+				if n < 1 || e != nil {
+					t.Fatal(n, e)
+				}
+				for i := range n {
+					if sizes[i] != len(data) || dst[i][0] != byte(returned) {
+						t.Fatalf("record %d reordered or truncated", returned)
+					}
+					returned++
+				}
+			}
+			send(0, 8)
+			read()
+			read()
+			if calls != 2 || returned != 8 {
+				t.Fatal("unexpected startup read")
+			}
+			send(8, 20)
+			read()
+			held := returned - 8 + r.end - r.head
+			if held != test.ready || calls != 3 {
+				t.Fatalf("received %d in first bulk fetch, want %d, kernel calls %d", held, test.ready, calls)
+			}
+			for returned < 28 {
+				read()
+			}
+			send(28, 1)
+			read()
+			if returned != 29 || r.readWidth(32, 8) != 4 {
+				t.Fatal("sparse traffic remained wide")
+			}
+			fixedCheckClean(t, r)
+		})
+	}
+}
+
+// Authorization is rechecked even when the next eight datagrams have
+// already left the kernel queue. They must not survive a revoked peer.
+func TestFixedBudgetRevokedSuffix(t *testing.T) {
+	c, r, udp, source := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	r.targetBytes = 24 << 10
+	var packets [8][]byte
+	var sizes [8]int
+	for i := range packets {
+		packets[i] = make([]byte, 65535)
+	}
+	reads := 0
+	source.load = func() error {
+		reads++
+		r.group(true)
+		for i := range r.end {
+			r.frames[i].size = 1360
+		}
+		return nil
+	}
+	for _, want := range []int{4, 4, 8} {
+		n, err := r.read(t.Context(), c.packet, udp, packets[:], sizes[:])
+		if err != nil || n != want {
+			t.Fatal(n, err)
+		}
+	}
+	if r.end-r.head != 10 {
+		t.Fatalf("expected ten quarantined records, got %d", r.end-r.head)
+	}
+	s := c.packet.socket
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	for _, p := range packets {
+		clear(p)
+	}
+	n, err := r.read(t.Context(), c.packet, udp, packets[:], sizes[:])
+	if n != 0 || !errors.Is(err, net.ErrClosed) || reads != 3 {
+		t.Fatal(n, err, reads)
+	}
+	fixedCheckClean(t, r)
+	for _, p := range packets {
+		if !bytes.Equal(p, make([]byte, 65535)) {
+			t.Fatal("revoked bytes became visible")
+		}
+	}
+}
+
+func TestFixedBudgetCoalescedRead(t *testing.T) {
+	c, r, udp, source := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	r.gro = new(desktopUDPGRO)
+	r.targetBytes = 20 << 10
+	source.load = func() error {
+		r.group(true)
+		for i := range r.end {
+			r.frames[i].size = 6 * 1360
+			ctl := segmentControl(unix.UDP_GRO, 4, 1360)
+			copy(r.gro.control[i][:], ctl)
+			r.frames[i].header.SetControllen(len(ctl))
+		}
+		return nil
+	}
+	var v [8][]byte
+	var sz [8]int
+	for i := range v {
+		v[i] = make([]byte, 65535)
+	}
+	for range 3 {
+		if n, err := r.read(t.Context(), c.packet, udp, v[:], sz[:]); err != nil || n != 8 {
+			t.Fatal(n, err)
+		}
+		for _, used := range sz {
+			if used != 1360 {
+				t.Fatal("merged datagrams", used)
+			}
+		}
+	}
+	if got := r.readWidth(32, len(v)); got != 2 {
+		t.Fatal("coalesced traffic should fit two full records in the budget", got)
 	}
 	fixedCheckClean(t, r)
 }
