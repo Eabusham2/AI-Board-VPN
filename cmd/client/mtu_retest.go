@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,23 +213,17 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 	// The native interface starts conservatively at 1280. Treating that
 	// initial value as the path limit makes Auto a one-size test.
 	ceiling := bestMTUCeiling(a, snapshot, liveSnapshot)
-	var automaticSizes []int
+	var automatic automaticMTUPlan
 	if operation.automatic {
-		automaticSizes = automaticMTUSizes(liveSnapshot, ceiling, snapshot.Profile.EffectiveMTU)
+		automatic = planAutomaticMTU(liveSnapshot, ceiling, snapshot.Profile, time.Now())
 	}
-	compare := !operation.automatic || len(automaticSizes) != 0
+	compare := !operation.automatic || len(automatic.base) != 0
 	if compare {
 		liveSnapshot.Owner.mu.Lock()
 		liveSnapshot.Owner.testCeiling = ceiling
 		liveSnapshot.Owner.mu.Unlock()
 		baseEnv = append(baseEnv, "HOMEVPN_MTU_BEST_MAX="+strconv.Itoa(ceiling))
-		if len(automaticSizes) != 0 {
-			values := make([]string, len(automaticSizes))
-			for i, size := range automaticSizes {
-				values[i] = strconv.Itoa(size)
-			}
-			baseEnv = append(baseEnv, "HOMEVPN_MTU_AUTO_SIZES="+strings.Join(values, ","))
-		}
+		baseEnv = append(baseEnv, automatic.environment()...)
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), mtuRetestTimeout)
@@ -259,7 +255,7 @@ func (a *app) retestMTU(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if compare {
-		if len(automaticSizes) != 0 && !measurement.matchesSizes(automaticSizes) {
+		if len(automatic.base) != 0 && !automatic.accepts(measurement) {
 			failMTURetestWithLiveRollback(w, http.StatusBadGateway, "Auto MTU did not test the captured sizes", liveSnapshot)
 			return
 		}
@@ -619,6 +615,68 @@ func automaticMTUSizes(live mtuLiveSnapshot, ceiling, cached int) []int {
 		}
 	}
 	return plan.Candidates(cached)
+}
+
+// The profile holds the last successful measurement for the whole node.
+// The platform helper knows the current physical path. Give it an ordinary
+// list plus an optional same-path list, and check which list it measured.
+type automaticMTUPlan struct {
+	base, hinted []int
+	key          string
+}
+
+func planAutomaticMTU(live mtuLiveSnapshot, ceiling int, profile common.RouterProfile, now time.Time) automaticMTUPlan {
+	plan := automaticMTUPlan{base: automaticMTUSizes(live, ceiling, 0)}
+	if len(plan.base) == 0 || profile.EffectiveMTU < mobilemtu.MinMTU || profile.EffectiveMTU > ceiling || slices.Contains(plan.base, profile.EffectiveMTU) {
+		return plan
+	}
+	if profile.EffectiveMTUSource != "auto-throughput" && profile.EffectiveMTUSource != "auto-throughput-multihop-exit-path" {
+		return plan
+	}
+	key := profile.EffectiveMTUPathKey
+	if len(key) != 24 || strings.ToLower(key) != key {
+		return plan
+	}
+	if _, err := hex.DecodeString(key); err != nil {
+		return plan
+	}
+	tested, err := time.Parse(time.RFC3339Nano, profile.EffectiveMTUTestedAt)
+	if err != nil || now.Sub(tested) > 24*time.Hour || tested.Sub(now) > 5*time.Minute {
+		return plan
+	}
+	hint := automaticMTUSizes(live, ceiling, profile.EffectiveMTU)
+	if slices.Contains(hint, profile.EffectiveMTU) {
+		plan.hinted, plan.key = hint, key
+	}
+	return plan
+}
+
+func (p automaticMTUPlan) environment() []string {
+	if len(p.base) == 0 {
+		return nil
+	}
+	encode := func(list []int) string {
+		fields := make([]string, len(list))
+		for i, n := range list {
+			fields[i] = strconv.Itoa(n)
+		}
+		return strings.Join(fields, ",")
+	}
+	env := []string{"HOMEVPN_MTU_AUTO_SIZES=" + encode(p.base)}
+	if len(p.hinted) > 0 {
+		env = append(env, "HOMEVPN_MTU_AUTO_HINT_KEY="+p.key, "HOMEVPN_MTU_AUTO_HINT_SIZES="+encode(p.hinted))
+	}
+	return env
+}
+
+func (p automaticMTUPlan) accepts(m mtuMeasurementResult) bool {
+	if len(p.base) == 0 {
+		return false
+	}
+	if p.key != "" && m.PathKey == p.key {
+		return m.matchesSizes(p.hinted)
+	}
+	return m.matchesSizes(p.base)
 }
 
 func (m *mtuMeasurementResult) matchesSizes(expected []int) bool {

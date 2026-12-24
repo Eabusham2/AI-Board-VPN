@@ -279,18 +279,36 @@ if ($bestTest) {
   $ceiling=[int]$env:HOMEVPN_MTU_BEST_MAX
   if ($Action -ne 'measure' -or $ceiling -lt $minimum -or $ceiling -gt $MaxMtu) { throw 'Invalid best MTU test ceiling.' }
 }
+$capturedHintPath=$null
 $sizes=@(Candidate-Mtus $ceiling)
 if ($null -ne $env:HOMEVPN_MTU_AUTO_SIZES) {
-  if (-not $bestTest -or $env:HOMEVPN_MTU_AUTO_SIZES -cnotmatch '\A[0-9]{4}(,[0-9]{4}){0,4}\z') {
-    throw 'Invalid Auto MTU candidate list.'
+  function Get-CapturedAutoSizes([string]$Raw) {
+    if (-not $bestTest -or $Raw -cnotmatch '\A[0-9]{4}(,[0-9]{4}){0,4}\z') {
+      throw 'Invalid Auto MTU candidate list.'
+    }
+    $values = @($Raw.Split(',') | ForEach-Object { [int]$_ })
+    if ($values[0] -ne $original -or $values -notcontains $ceiling -or
+        @($values | Select-Object -Unique).Count -ne $values.Count -or
+        @($values | Where-Object { $_ -lt [Math]::Max(1280, $minimum) -or $_ -gt $ceiling }).Count) {
+      throw 'Auto MTU candidates outside the captured path.'
+    }
+    return $values
   }
-  $sizes = @($env:HOMEVPN_MTU_AUTO_SIZES.Split(',') | ForEach-Object { [int]$_ })
-  if ($sizes[0] -ne $original -or $sizes -notcontains $ceiling -or
-      @($sizes | Select-Object -Unique).Count -ne $sizes.Count -or
-      @($sizes | Where-Object { $_ -lt [Math]::Max(1280, $minimum) -or $_ -gt $ceiling }).Count) {
-    throw 'Auto MTU candidates outside the captured path.'
+  $sizes = @(Get-CapturedAutoSizes $env:HOMEVPN_MTU_AUTO_SIZES)
+  if ($null -ne $env:HOMEVPN_MTU_AUTO_HINT_KEY -or $null -ne $env:HOMEVPN_MTU_AUTO_HINT_SIZES) {
+    if (-not $env:HOMEVPN_MTU_AUTO_HINT_SIZES -or $env:HOMEVPN_MTU_AUTO_HINT_KEY -cnotmatch '\A[0-9a-f]{24}\z') {
+      throw 'Incomplete Auto MTU path hint.'
+    }
+    $hinted = @(Get-CapturedAutoSizes $env:HOMEVPN_MTU_AUTO_HINT_SIZES)
+    $capturedHintPath = Path-Key $profile
+    if ($capturedHintPath -ceq $env:HOMEVPN_MTU_AUTO_HINT_KEY) { $sizes = $hinted }
   }
 } elseif ($bestTest -and $original -ge $minimum -and $original -le $ceiling) {
   $sizes=@($original) + @($sizes | Where-Object { $_ -ne $original } | Select-Object -First ($MaxCandidates-1))
 }
-try{foreach($mtu in $sizes){Set-Mtu $alias $family $mtu;Start-Sleep -Milliseconds 120;Prove-Node $profile;[void]$results.Add((Bench-Candidate $ip $port $mtu))};$winner=Pick-Winner @($results);if(-not $bestTest){Set-Mtu $alias $family ([int]$winner.mtu);Prove-Node $profile};$path=Path-Context $profile;$adopted=$true;if($Action-eq'measure'){Set-Mtu $alias $family $original;$adopted=$false};[pscustomobject]@{ok=$true;owner_token=(Get-MtuOwnerCapability).Token;interface=$alias;family=$familyNumber;original_mtu=$original;winner=$winner;results=@($results);path_key=$path.Key;network_fingerprint=$path.Network;profile_fingerprint=$path.Generated;adopted=$adopted;durable_adoption=$false;durable_owner='AI-Board-VPN Go controller /api/mtu/retest'}|ConvertTo-Json -Depth 20}catch{$operationError=$_;try{Set-Mtu $alias $family $original}catch{throw 'MTU optimization failed and captured interface rollback was not confirmed.'};throw $operationError}
+try{foreach($mtu in $sizes){Set-Mtu $alias $family $mtu;Start-Sleep -Milliseconds 120;Prove-Node $profile;[void]$results.Add((Bench-Candidate $ip $port $mtu))};$winner=Pick-Winner @($results);if(-not $bestTest){Set-Mtu $alias $family ([int]$winner.mtu);Prove-Node $profile}
+  $path=Path-Context $profile
+  if ($null -ne $capturedHintPath -and $path.Key -cne $capturedHintPath) {
+    throw 'Auto MTU path changed during measurement.'
+  }
+  $adopted=$true;if($Action-eq'measure'){Set-Mtu $alias $family $original;$adopted=$false};[pscustomobject]@{ok=$true;owner_token=(Get-MtuOwnerCapability).Token;interface=$alias;family=$familyNumber;original_mtu=$original;winner=$winner;results=@($results);path_key=$path.Key;network_fingerprint=$path.Network;profile_fingerprint=$path.Generated;adopted=$adopted;durable_adoption=$false;durable_owner='AI-Board-VPN Go controller /api/mtu/retest'}|ConvertTo-Json -Depth 20}catch{$operationError=$_;try{Set-Mtu $alias $family $original}catch{throw 'MTU optimization failed and captured interface rollback was not confirmed.'};throw $operationError}

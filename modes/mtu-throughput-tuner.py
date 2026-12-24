@@ -656,11 +656,21 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
             raise RuntimeError("invalid best MTU test ceiling")
         ceiling = int(limit)
     candidates = candidate_mtus(ceiling)
+    captured_key = None
     auto = os.environ.get("HOMEVPN_MTU_AUTO_SIZES")
     if auto is not None:
         if limit is None or not defer_adopt:
             raise RuntimeError("Auto MTU requires a captured test ceiling")
         candidates = captured_auto_sizes(auto, original, ceiling)
+        hint_key = os.environ.get("HOMEVPN_MTU_AUTO_HINT_KEY")
+        hint_sizes = os.environ.get("HOMEVPN_MTU_AUTO_HINT_SIZES")
+        if hint_key is not None or hint_sizes is not None:
+            if not re.fullmatch(r"[0-9a-f]{24}", hint_key or "") or not hint_sizes:
+                raise RuntimeError("incomplete Auto MTU path hint")
+            hinted = captured_auto_sizes(hint_sizes, original, ceiling)
+            captured_key = path_context(profile, root)[0]
+            if captured_key == hint_key:
+                candidates = hinted
     elif limit is not None and max(MIN_OPT_MTU, minimum_mtu(captured=True)) <= original <= ceiling:
         candidates = [original] + [m for m in candidates if m != original][:MAX_CANDIDATES - 1]
     results: list[dict[str, Any]] = []
@@ -677,6 +687,8 @@ def optimize(*, defer_adopt: bool = False) -> dict[str, Any]:
             set_interface_mtu(alias, family, int(winner["mtu"]))
             prove_node(profile)
         context = measurement_context(profile, root)
+        if captured_key is not None and context["path_key"] != captured_key:
+            raise RuntimeError("Auto MTU path changed during measurement")
         if defer_adopt:
             # The controller owns the transaction. Never leave a measured winner
             # live or durable until it has re-proved the same session/profile/path.
