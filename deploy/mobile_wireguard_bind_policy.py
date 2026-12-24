@@ -1135,7 +1135,7 @@ func (c *ClientBind) BatchSize() int {"""),
 )
 
 
-def patch(source):
+def _previous_burst(source):
     original = source
     installed = 'RouterVPNWithPhysicalBurst' in source
     if installed:
@@ -1150,6 +1150,55 @@ def patch(source):
         source = source.replace(old, new, 1)
     if installed and source != original:
         raise ValueError('WireGuard burst projection drifted')
+    return source
+
+
+# An admitted Linux data peer may return its already fetched group.
+# Keep the prior smaller SS, stream, auxiliary and non-Linux contracts.
+_RECEIVE_CAPACITY = (
+    ('func (c *ClientBind) BatchSize() int {',
+     """func (c *ClientBind) BatchSize() int {
+	if c.isConnect && c.ctx != nil && c.ctx.Value(routerVPNDirectReceiveKey{}) == 8 &&
+		c.connectAddr.Port() != 0 && (c.connectAddr.Addr().IsPrivate() || c.connectAddr.Addr().IsLoopback()) {
+		return 8
+	}"""),
+    ('return context.WithValue(ctx, routerVPNPhysicalBurstKey{}, true)',
+     '''return context.WithValue(ctx, routerVPNPhysicalBurstKey{}, 24)
+}
+
+func routerVPNOrderedReceive(ctx context.Context) context.Context {
+	if ctx.Value(routerVPNPhysicalBurstKey{}) == 8 {
+		return context.WithValue(ctx, routerVPNDirectReceiveKey{}, 8)
+	}
+	return RouterVPNWithDirectReceive(ctx)
+}
+
+func RouterVPNWithPhysicalSSBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routerVPNPhysicalBurstKey{}, 8)'''),
+    ('''		if c.ctx.Value(routerVPNPhysicalBurstKey{}) == true {
+			return 8
+		}''',
+     '''		if n, _ := c.ctx.Value(routerVPNPhysicalBurstKey{}).(int); n == 8 || n == 24 {
+			return n
+		}'''),
+)
+
+
+def patch(source):
+    original = source
+    installed = 'RouterVPNWithPhysicalSSBurst' in source
+    if installed:
+        for old, new in reversed(_RECEIVE_CAPACITY):
+            if source.count(new) != 1:
+                raise ValueError('Incomplete WireGuard receive capacity')
+            source = source.replace(new, old, 1)
+    source = _previous_burst(source)
+    for old, new in _RECEIVE_CAPACITY:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected WireGuard receive capacity input')
+        source = source.replace(old, new, 1)
+    if installed and original != source:
+        raise ValueError('Changed WireGuard receive capacity')
     return source
 
 
@@ -1220,7 +1269,15 @@ PEER_READY = """		bindContext := e.options.Context
 		}
 		bind = NewClientBind(bindContext, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)"""
 
+PREVIOUS_PEER_READY = PEER_READY
+PEER_READY = PEER_READY.replace('RouterVPNWithDirectReceive(bindContext)', 'routerVPNOrderedReceive(bindContext)')
+
+
 def patch_endpoint(source):
+    if PREVIOUS_PEER_READY in source:
+        if source.count(PREVIOUS_PEER_READY) != 1 or PEER_READY in source:
+            raise ValueError('Incomplete WireGuard stream upgrade')
+        source = source.replace(PREVIOUS_PEER_READY, PEER_READY, 1)
     original = source.replace(ENDPOINT_NEW, ENDPOINT_OLD, 1) if source.count(ENDPOINT_NEW) == 1 else source
     original = original.replace(PEER_READY,PEER_STOCK,1)
     if original.count(PEER_STOCK)!=1 or blobsha(original.encode()) != ENDPOINT_SOURCE_SHA or original.count(ENDPOINT_OLD) != 1:

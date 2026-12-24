@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/quic-go/internal/ackhandler"
+	"github.com/sagernet/quic-go/internal/congestion"
 	"github.com/sagernet/quic-go/internal/utils"
 	"github.com/sagernet/quic-go/internal/wire"
 )
@@ -307,5 +309,62 @@ func TestRouterVPNDesktopSharedRecovery(t *testing.T) {
 		if c.receiveWindowSize != expected || end != read+expected || end <= current || mode == "budget" && calls != 1 {
 			t.Fatalf("recovery after pressure %s, window %d want %d, callbacks %d", mode, c.receiveWindowSize, expected, calls)
 		}
+	}
+}
+
+// ACK-only traffic must not drain the pacer while the transport is
+// using its initial congestion controller, before HY2 installs BBR.
+func TestRouterVPNDesktopAckOnlyTraffic(t *testing.T) {
+	now := monotime.Now()
+	measure := func(acks int) int {
+		const mss = protocol.ByteCount(1200)
+		rtt := utils.NewRTTStats()
+		rtt.UpdateRTT(10*time.Millisecond, 0)
+		s := congestion.NewCubicSender(congestion.DefaultClock{}, rtt, &utils.ConnectionStats{}, mss, true, nil)
+		for i := 0; i < acks; i++ {
+			s.OnPacketSent(now, 0, protocol.PacketNumber(i), 84, false)
+		}
+		sent := 0
+		for sent < 256 && s.HasPacingBudget(now) {
+			s.OnPacketSent(now, 0, protocol.PacketNumber(acks+sent), mss, true)
+			sent++
+		}
+		return sent
+	}
+	plain, acks := measure(0), measure(24)
+	if plain == 0 || plain >= 256 || plain != acks {
+		t.Fatalf("ACK-only traffic changed budget %d -> %d", plain, acks)
+	}
+}
+
+type routerVPNBlockedStream struct{}
+
+func (routerVPNBlockedStream) popStreamFrame(protocol.ByteCount, protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
+	return ackhandler.StreamFrame{}, &wire.StreamDataBlockedFrame{StreamID: 4}, true
+}
+func TestRouterVPNDesktopPendingSender(t *testing.T) {
+	f := newFramer(nil)
+	ready, ok := any(f).(interface{ HasUnblockedStreamData() bool })
+	if !ok {
+		t.Fatal("missing pending stream distinction")
+	}
+	if ready.HasUnblockedStreamData() {
+		t.Fatal("empty sender has data")
+	}
+	f.AddActiveStream(4, routerVPNBlockedStream{})
+	if !ready.HasUnblockedStreamData() {
+		t.Fatal("ready stream hidden")
+	}
+	f.getNextStreamFrame(1400, protocol.Version1)
+	if ready.HasUnblockedStreamData() {
+		t.Fatal("flow-limited stream classified as ready")
+	}
+	f.AddActiveStream(4, routerVPNBlockedStream{})
+	if !ready.HasUnblockedStreamData() {
+		t.Fatal("new credit ignored")
+	}
+	f.RemoveActiveStream(4)
+	if ready.HasUnblockedStreamData() {
+		t.Fatal("retired stream retained")
 	}
 }

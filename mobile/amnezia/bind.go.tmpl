@@ -189,21 +189,32 @@ func WithReadyReceive(ctx context.Context) context.Context {
 type physicalBurstKey struct{}
 
 func WithPhysicalBurst(ctx context.Context) context.Context {
-	return context.WithValue(ctx, physicalBurstKey{}, true)
+	return context.WithValue(ctx, physicalBurstKey{}, physicalReceiveLimit)
+}
+
+// A bound SS reader has a smaller, independent authenticated record set.
+func WithPhysicalSSBurst(ctx context.Context) context.Context {
+	return context.WithValue(ctx, physicalBurstKey{}, 8)
 }
 
 const peerReceiveLimit = 4
+const physicalReceiveLimit = 24 // capacity only, read length follows the protected socket
 
 func (b *peerBind) BatchSize() int {
 	if b.ctx != nil && (runtime.GOOS == "darwin" && b.ctx.Value(readyReceiveKey{}) == true ||
 		runtime.GOOS == "linux" && b.ctx.Value(physicalReceiveKey{}) == true) &&
 		b.target.IsValid() && b.target.Port() != 0 {
-		if runtime.GOOS == "linux" && !b.ordered && b.ctx.Value(physicalBurstKey{}) == true {
-			return 2 * peerReceiveLimit
+		if runtime.GOOS == "linux" && !b.ordered {
+			if n, _ := b.ctx.Value(physicalBurstKey{}).(int); n == 8 || n == physicalReceiveLimit {
+				return n
+			}
 		}
 		return peerReceiveLimit
 	}
 	if b.ctx != nil && (b.ordered || runtime.GOOS == "linux" && b.ctx.Value(readyReceiveKey{}) == true) && b.target.IsValid() && (b.target.Addr().IsPrivate() || b.target.Addr().IsLoopback()) {
+		if runtime.GOOS == "linux" && b.ordered && b.ctx.Value(physicalBurstKey{}) == 8 {
+			return readyStreamLimit
+		}
 		return peerReceiveLimit
 	}
 	return 1

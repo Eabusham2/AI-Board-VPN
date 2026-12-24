@@ -279,8 +279,8 @@ type routerVPNReadySource interface {
 // is selected the decoder continues to use its normal net.Conn read.
 type routerVPNPacketInput struct {
 	net.Conn
-	frames    [4][]byte
-	lengths   [4]int
+	frames    [8][]byte
+	lengths   [8]int
 	next, end int
 	pending   error
 	inPlace   bool

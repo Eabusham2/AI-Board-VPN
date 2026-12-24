@@ -217,6 +217,38 @@ def network_receipt_patch(name, raw):
     return raw
 
 
+# sing-tun v0.9.7 (dcdf1d3ba7de) lets the next read resume at the
+# first unconsumed segment. Retain the original GSOSplit API for other
+# callers and verify the complete source on both sides of the projection.
+def offload_patch(raw):
+    if hashlib.sha256(raw).hexdigest() != '5cc9994ddfe8a4900658aa2e766ce1b55330221a0b307c8328814ca6334f3a0a':
+        raise ValueError('Pinned segmentation helper changed')
+    for before, after in (
+        (b'func GSOSplit(in []byte, options GSOOptions, outBufs [][]byte, sizes []int, outOffset int) (int, error) {\n',
+         b'func GSOSplit(in []byte, options GSOOptions, outBufs [][]byte, sizes []int, outOffset int) (int, error) {\n\treturn routervpnSplitFrom(in, options, 0, outBufs, sizes, outOffset)\n}\n\nfunc routervpnSplitFrom(in []byte, options GSOOptions, segment int, outBufs [][]byte, sizes []int, outOffset int) (int, error) {\n'),
+        (b'\t\t\tbinary.BigEndian.PutUint16(in[cSumAt:], ^checksum.Checksum(in[options.CsumStart:], initial))\n',
+         b'\t\t\ttransportChecksum := ^checksum.Checksum(in[options.CsumStart:], initial)\n\t\t\tif transportChecksum == 0 {\n\t\t\t\ttransportChecksum = 0xffff\n\t\t\t}\n\t\t\tbinary.BigEndian.PutUint16(in[cSumAt:], transportChecksum)\n'),
+        (b'\tnextSegmentDataAt := int(options.HdrLen)\n',
+         b'\tnextSegmentDataAt := int(options.HdrLen) + segment*int(options.GSOSize)\n'),
+        (b'\t\t\treturn i - 1, ErrTooManySegments\n',
+         b'\t\t\treturn i, ErrTooManySegments\n'),
+        (b'\t\t\tif i > 0 {\n',
+         b'\t\t\tif segment+i > 0 {\n'),
+        (b'\t\t\t\tid += uint16(i)\n',
+         b'\t\t\t\tid += uint16(segment + i)\n'),
+        (b'\t\t\ttcpSeq := firstTCPSeqNum + uint32(options.GSOSize*uint16(i))\n',
+         b'\t\t\ttcpSeq := firstTCPSeqNum + uint32(options.GSOSize)*uint32(segment+i)\n'),
+        (b'\t\ttransportCSum = ^checksum.Checksum(out[options.CsumStart:totalLen], transportCSum)\n',
+         b'\t\ttransportCSum = ^checksum.Checksum(out[options.CsumStart:totalLen], transportCSum)\n\t\tif transportCSum == 0 {\n\t\t\ttransportCSum = 0xffff\n\t\t}\n'),
+    ):
+        if raw.count(before) != 1:
+            raise ValueError('Unexpected segmentation source')
+        raw = raw.replace(before, after, 1)
+    if hashlib.sha256(raw).hexdigest() != 'ce61c72983d433dde73f47cc6ecce328ae4938ba0816d837c7229187acd0a8c1':
+        raise ValueError('Unexpected segmentation result')
+    return raw
+
+
 def linux_retirement_patch(raw):
     if hashlib.sha256(raw).hexdigest() != LINUX_SOURCE_SHA256:
         raise ValueError('Pinned Linux native lifecycle source changed')
@@ -234,9 +266,25 @@ def linux_retirement_patch(raw):
             end = len(raw)
         raw = raw[:start]+body+raw[end:]
 
-    replace(b'func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {', b'func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {\n return t.routervpnReadBatch(buffers,offset,readN,nil)\n}\nfunc(t *NativeTun)routervpnReadBatch(buffers [][]byte,offset int,readN []int,fast func([]byte,GSOOptions)(bool,error))(int,error){')
-    replace(b'count, err := handleVirtioRead(t.pendingBuffer[:pendingLength], buffers, readN, offset)', b'if fast!=nil {\n   frame:=t.pendingBuffer[:pendingLength]\n   if _,opt,err:=parseVirtioRead(frame);err==nil {\n    if handled,e:=fast(frame,opt);handled||e!=nil{return 0,e}\n   }\n  }\n  count, err := handleVirtioRead(t.pendingBuffer[:pendingLength], buffers, readN, offset)')
-    replace(b'if used > 0 && gsoSegmentCount(payload, options) > len(buffers)-used {', b'if fast!=nil && options.GSOType==GSOTCPv4 {\n   // An earlier reply batch must be flushed before any later frame.\n   if used>0 {\n    t.writeBuffer,t.pendingBuffer=t.pendingBuffer,t.writeBuffer\n    t.pendingLength=readLength\n    break\n   }\n   if ok,e:=fast(t.writeBuffer[:readLength],options);ok||e!=nil{return 0,e}\n  }\n  if used > 0 && gsoSegmentCount(payload, options) > len(buffers)-used {')
+    function(b'Read', b'''func (t *NativeTun) Read(p []byte) (int, error) {
+	if !t.vnetHdr {
+		return t.tunFile.Read(p)
+	}
+	var sizes [1]int
+	_, err := t.BatchRead([][]byte{p}, 0, sizes[:])
+	if errors.Is(err, syscall.EBADFD) {
+		err = os.ErrClosed
+	}
+	return sizes[0], err
+}
+
+// handleVirtioRead splits the full input for one-shot callers.
+''')
+    function(b'BatchRead', b'''func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {
+	return t.routervpnReadBatch(buffers, offset, readN, nil)
+}
+''')
+    replace(b'pendingLength       int', b'pendingLength       int\n\troutervpnSegment     int')
     replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool\n\troutervpnNaiveVNET bool')
     # Preserve UDP and DNS datagram boundaries for the Naive TCP path.
     replace(b'\t} else {\n\t\terr = setUDPOffload(t.tunFd)',
@@ -323,6 +371,10 @@ def verify_linux_retirement_source(vendor, go='go'):
     if (mixed_source.is_symlink() or not mixed_source.is_file() or mixed.is_symlink() or not mixed.is_file()
             or mixed.read_bytes() != mixed_reader_patch(mixed_source.read_bytes())):
         raise ValueError('Native mixed reader differs from the pinned desktop projection')
+    split, upstream = native / 'tun_offload.go', pristine.with_name('tun_offload.go')
+    if (upstream.is_symlink() or not upstream.is_file() or split.is_symlink() or not split.is_file()
+            or split.read_bytes() != offload_patch(upstream.read_bytes())):
+        raise ValueError('Native segment reader differs from the pinned projection')
     dispatch, upstream = native / 'flow_dispatch.go', pristine.with_name('flow_dispatch.go')
     if (upstream.is_symlink() or not upstream.is_file() or dispatch.is_symlink() or not dispatch.is_file()
             or dispatch.read_bytes() != desktop_flow_patch(upstream.read_bytes())):
@@ -517,6 +569,8 @@ def prepare(vendor):
             raw = path.read_bytes()
             if relative.as_posix() == 'flow_nat.go':
                 raw = RETAINED.flow_nat_patch(raw)
+            elif relative.as_posix() == 'tun_offload.go':
+                raw = offload_patch(raw)
             elif relative.as_posix() == 'flow_dispatch.go':
                 raw = desktop_flow_patch(raw)
             elif relative.as_posix() == 'stack_gvisor.go':

@@ -125,7 +125,7 @@ const readyStreamLimit = 8
 func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error) {
 	// Bind receive capacity and the tunnel's transmit batch are independent.
 	// Check S4 once for the whole batch before consuming any packet.
-	if len(buffers) == 0 || len(buffers) > readyStreamLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
+	if len(buffers) == 0 || len(buffers) > physicalReceiveLimit || len(sizes) < len(buffers) || offset < 0 || offset > len(buffers[0]) {
 		return 0, errors.New("invalid AWG TUN read")
 	}
 	select {
@@ -145,7 +145,7 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 		}
 		return 0, errors.New("native AWG read offset differs from its immutable padding policy")
 	}
-	limit := min(len(buffers), t.Device.BatchSize())
+	limit := min(len(buffers), t.Device.BatchSize(), readyStreamLimit)
 	if limit < 1 {
 		return 0, errors.New("invalid AWG stack batch")
 	}

@@ -301,7 +301,7 @@ func TestNaiveReceiveBlockedHandoffRetires(t *testing.T) {
 }
 
 func TestNaiveRelayOutbound(t *testing.T) {
-	for _, kind := range []string{"queued", "sparse", "revoked", "cancelled", "wrong-format"} {
+	for _, kind := range []string{"queued", "full", "sparse", "revoked", "cancelled", "wrong-format"} {
 		t.Run(kind, func(t *testing.T) {
 			peer := naiveTestSocket(t)
 			protected := naiveTestSocket(t)
@@ -324,8 +324,13 @@ func TestNaiveRelayOutbound(t *testing.T) {
 			n := 1
 			if kind == "queued" {
 				n = 13
+			} else if kind == "full" {
+				n = 22
 			}
 			payload := func(i int) []byte {
+				if kind == "full" {
+					return bytes.Repeat([]byte{byte(i + 1)}, 1340+i)
+				}
 				if i == 6 {
 					return []byte{}
 				}

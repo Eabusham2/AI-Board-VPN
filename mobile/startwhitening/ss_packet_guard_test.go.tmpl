@@ -833,3 +833,48 @@ func TestRouterVPNShadowsocksMuxBoundary(t *testing.T) {
 		})
 	}
 }
+
+// Preserve authentication, order and error delivery across the previous
+// four-record boundary. A rejected record must not consume its successor.
+func TestRouterVPNShadowsocksFullPhysicalGroup(t *testing.T) {
+	for _, bad := range []int{0, 5, 7} {
+		c, raw, receive := routerVPNSSFixtureReceive(t, bad)
+		dst := make([][]byte, 8)
+		sizes := make([]int, len(dst))
+		for i := range dst {
+			v := bytes.Repeat([]byte{byte(i + 4)}, 1200+i)
+			if n, e := c.Write(v); n != len(v) || e != nil {
+				t.Fatal(n, e)
+			}
+			dst[i] = make([]byte, 1440)
+		}
+		if n, e := receive(append(dst, dst[0]), append(sizes, 0)); n != 0 || e == nil || raw.calls.Load() != 0 {
+			t.Fatal("oversize group accepted")
+		}
+		check := func(first, count int) {
+			n, e := receive(dst, sizes)
+			if n != count || e != nil || raw.calls.Load() != 1 {
+				t.Fatalf("ready group at %d got %d/%d, %v", first, n, count, e)
+			}
+			for i := range n {
+				if sizes[i] != 1200+first+i || !bytes.Equal(dst[i][:sizes[i]], bytes.Repeat([]byte{byte(first + i + 4)}, sizes[i])) {
+					t.Fatalf("damaged reply %d", i)
+				}
+			}
+		}
+		if bad == 0 {
+			check(0, 8)
+			continue
+		}
+		check(0, bad-1)
+		for i := bad - 1; i < len(dst); i++ {
+			if !bytes.Equal(dst[i], make([]byte, len(dst[i]))) {
+				t.Fatal("unauthenticated data")
+			}
+		}
+		if n, e := receive(dst, sizes); n != 0 || e == nil {
+			t.Fatal("lost pending error")
+		}
+		check(bad, 8-bad)
+	}
+}

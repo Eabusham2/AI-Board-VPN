@@ -1221,3 +1221,156 @@ func TestFixedBudgetCoalescedRead(t *testing.T) {
 	}
 	fixedCheckClean(t, r)
 }
+
+// The socket's receive budget is independent of the eight-entry transmit
+// vector. A complete, permitted receive can reach the tunnel in one pass.
+func TestFixedBudgetPhysicalHandoff(t *testing.T) {
+	for _, cfg := range []struct {
+		name     string
+		opt      DesktopLinuxSocketOptions
+		expected int
+	}{
+		{"wg", DesktopLinuxSocketOptions{}, 15},
+		{"wg-pq", DesktopLinuxSocketOptions{PQWireGuardUDP: true}, 18},
+		{"fast", DesktopLinuxSocketOptions{AWGFastUDP: true}, 18},
+		{"strong", DesktopLinuxSocketOptions{AWGStrongUDP: true}, 12},
+		{"awg-pq", DesktopLinuxSocketOptions{AWGPQPressure: true}, 12},
+	} {
+		t.Run(cfg.name, func(t *testing.T) {
+			target := netip.MustParseAddrPort("192.0.2.1:15940")
+			rx, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer rx.Close()
+			policy := &DesktopLinuxSocketPolicy{options: cfg.opt}
+			o := &policy.options
+			o.BufferTunnelUDP, o.UnwrappedTunnelUDP = true, true
+			o.PressurePeer, o.PhysicalBatchPeer = target, target
+			if o.AWGFastUDP || o.AWGStrongUDP {
+				o.BurstDataPeer = target
+			}
+			c := fixedBurstSocket(t.Context(), policy, rx, rx.LocalAddr().(*net.UDPAddr).AddrPort(), target)
+			p, s := c.packet, c.packet.socket
+			defer s.cancel()
+			policy.owner, policy.capture = s.broker.owner, s.broker.capture
+			s.broker.source = policy
+			policy.current.Store(true)
+			policy.observed.Store(time.Now().UnixMilli())
+			read := c.RouterVPNFixedDatagrams(t.Context(), c, target)
+			if read == nil {
+				t.Fatal("physical peer refused")
+			}
+			r := p.ready.(*desktopFixedReader)
+			calls, submitted := 0, 0
+			r.gro = nil
+			r.raw = &fixedModelSource{load: func() error {
+				calls++
+				r.group(true)
+				for i := range r.end {
+					r.frames[i].size = 1360
+					r.record(i)[0] = byte(submitted)
+					submitted++
+				}
+				return nil
+			}}
+			dst := make([][]byte, desktopFetchLimit)
+			sizes := make([]int, len(dst))
+			for i := range dst {
+				dst[i] = make([]byte, 65535)
+			}
+			if n, err := read(append(dst, dst[0]), append(sizes, 0)); err == nil || n != 0 || calls != 0 {
+				t.Fatal("oversized dispatch accepted")
+			}
+			seen := 0
+			for step, want := range []int{4, 4, cfg.expected, cfg.expected} {
+				n, err := read(dst, sizes)
+				if n != want || err != nil || calls != step+1 {
+					t.Fatalf("physical handoff %d got %d/%d: %v", step, n, want, err)
+				}
+				for i := 0; i < n; i++ {
+					if sizes[i] != 1360 || dst[i][0] != byte(seen) {
+						t.Fatal("damaged handoff", i)
+					}
+					seen++
+				}
+			}
+			fixedCheckClean(t, r)
+			s.mu.Lock()
+			delete(s.peers, target)
+			s.mu.Unlock()
+			if n, err := read(dst, sizes); err == nil || n != 0 || calls != 4 {
+				t.Fatal("revocation crossed a physical read")
+			}
+		})
+	}
+}
+
+func TestFixedSmallRecordsDoNotWiden(t *testing.T) {
+	c, r, udp, model := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	r.targetBytes = 24 << 10
+	model.load = func() error { r.group(true); return nil }
+	dst := make([][]byte, 8)
+	sz := make([]int, 8)
+	for i := range dst {
+		dst[i] = make([]byte, 65535)
+	}
+	for range 9 {
+		if got, e := r.read(t.Context(), c.packet, udp, dst, sz); e != nil || got != 4 || len(r.overflow) > 0 {
+			t.Fatalf("control-only traffic grew bulk window to %d slots: %d %v", len(r.overflow)+4, got, e)
+		}
+	}
+}
+
+func TestFixedBudgetSeparateSendBound(t *testing.T) {
+	for _, length := range []int{9, 10, 16, 17, 18, 23, 24, 25} {
+		for _, fail := range []string{"complete", "cancel", "last"} {
+			c, _, _, _ := fixedTransfer(t)
+			p, s := c.packet, c.packet.socket
+			ctx, cancel := context.WithCancel(t.Context())
+			input := make([][]byte, length)
+			for i := range input {
+				input[i] = []byte{0, byte(i)}
+			}
+			if fail == "last" {
+				input[len(input)-1] = nil
+			}
+			sent, calls := 0, 0
+			send := func(_ uintptr, v []desktopFixedMessage) (int, syscall.Errno) {
+				if len(v) == 0 || len(v) > 8 {
+					t.Fatal("changed transmit limit")
+				}
+				calls++
+				for i := range v {
+					if int(*v[i].header.Iov.Base) != sent {
+						t.Fatal("send prefix replayed")
+					}
+					v[i].size = 1
+					sent++
+				}
+				if fail == "cancel" {
+					cancel()
+				}
+				return len(v), 0
+			}
+			err := p.sendPhysical(ctx, &fixedWriteModel{}, s.remote, input, 1, send)
+			switch {
+			case length > 24 || fail == "last":
+				if err == nil || calls != 0 {
+					t.Fatal("bad suffix leaked prefix")
+				}
+			case fail == "cancel":
+				if err == nil || calls != 1 || sent == length {
+					t.Fatal("cancel not observed", err, calls, sent)
+				}
+			default:
+				if err != nil || sent != length || calls != (length+7)/8 {
+					t.Fatal(length, err, sent, calls)
+				}
+			}
+			cancel()
+			s.cancel()
+		}
+	}
+}

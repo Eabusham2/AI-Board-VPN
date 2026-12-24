@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"os"
@@ -232,6 +233,105 @@ func TestIntactReverseMapping(t *testing.T) {
 		ok, e := routervpnTryTCPReturn(s, p, q, func([]byte) (int, error) { t.Fatal("bad offload accepted"); return 0, nil })
 		if ok || e != nil {
 			t.Fatal("invalid header did not fall through")
+		}
+	}
+}
+
+// The TUN can present more segments than the caller has free output
+// slots. Exercise a full receive, a scalar reader and the pending tail.
+func TestDesktopSplitResume(t *testing.T) {
+	for _, proto := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
+		for _, width := range []int{1, 4, 8} {
+			t.Run(fmt.Sprintf("protocol-%d-width-%d", proto, width), func(t *testing.T) {
+				fds, e := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+				if e != nil {
+					t.Fatal(e)
+				}
+				link, other := os.NewFile(uintptr(fds[0]), "tun"), os.NewFile(uintptr(fds[1]), "writer")
+				defer link.Close()
+				defer other.Close()
+				raw, e := link.SyscallConn()
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = link.SetDeadline(time.Now().Add(2 * time.Second)); e != nil {
+					t.Fatal(e)
+				}
+				dev := &NativeTun{tunFile: link, readRawConn: raw, vnetHdr: true, pendingBuffer: make([]byte, 65560), writeBuffer: make([]byte, 65560)}
+				const mss = 860
+				const segments = 14
+				hlen := 40
+				h := virtioNetHdr{flags: unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: unix.VIRTIO_NET_HDR_GSO_TCPV4, hdrLen: 40, gsoSize: mss, csumStart: 20, csumOffset: 16}
+				if proto == unix.IPPROTO_UDP {
+					hlen = 28
+					h.gsoType = unix.VIRTIO_NET_HDR_GSO_UDP_L4
+					h.hdrLen = 28
+					h.csumOffset = 6
+				}
+				rawFrame := make([]byte, virtioNetHdrLen+hlen+mss*(segments-1)+271)
+				if err := h.encode(rawFrame); err != nil {
+					t.Fatal(err)
+				}
+				body := rawFrame[virtioNetHdrLen:]
+				body[0], body[8], body[9] = 0x45, 64, proto
+				binary.BigEndian.PutUint16(body[2:], uint16(len(body)))
+				binary.BigEndian.PutUint16(body[4:], 0xfff8)
+				copy(body[12:20], []byte{192, 0, 2, 10, 198, 51, 100, 42})
+				if proto == unix.IPPROTO_TCP {
+					body[32], body[33] = 0x50, 0x19
+					binary.BigEndian.PutUint32(body[24:], 0xfffff800)
+				}
+				for i := hlen; i < len(body); i++ {
+					body[i] = byte(i * 13)
+				}
+				want := make([][]byte, segments)
+				out := make([][]byte, width)
+				wantSizes, sizes := make([]int, segments), make([]int, width)
+				for i := range want {
+					want[i] = make([]byte, 1500)
+				}
+				for i := range out {
+					out[i] = make([]byte, 1510)
+				}
+				count, e := handleVirtioRead(bytes.Clone(rawFrame), want, wantSizes, 0)
+				if e != nil || count != len(want) {
+					t.Fatalf("fixture split %d %v", count, e)
+				}
+				if _, e = other.Write(rawFrame); e != nil {
+					t.Fatal(e)
+				}
+				next := make([]byte, virtioNetHdrLen+42)
+				next[virtioNetHdrLen] = 0x45
+				next[virtioNetHdrLen+3] = 42
+				next[len(next)-1] = 7
+				if _, e = other.Write(next); e != nil {
+					t.Fatal(e)
+				}
+				want = append(want, next[virtioNetHdrLen:])
+				wantSizes = append(wantSizes, len(next)-virtioNetHdrLen)
+				for seen := 0; seen < len(want); {
+					var n, at int
+					if width == 1 || seen == width {
+						sizes[0], e = dev.Read(out[0])
+						n = 1
+					} else {
+						at = virtioNetHdrLen
+						n, e = dev.BatchRead(out, at, sizes)
+					}
+					if e != nil || n < 1 || n > width || seen+n > len(want) {
+						t.Fatalf("unfinished receive at %d: count=%d error=%v", seen, n, e)
+					}
+					for i := 0; i < n; i++ {
+						if sizes[i] != wantSizes[seen] || !bytes.Equal(out[i][at:at+sizes[i]], want[seen][:wantSizes[seen]]) {
+							t.Fatalf("segment %d changed or skipped", seen)
+						}
+						seen++
+					}
+				}
+				if dev.pendingLength != 0 {
+					t.Fatal("completed frame still retained")
+				}
+			})
 		}
 	}
 }

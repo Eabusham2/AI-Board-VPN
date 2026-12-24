@@ -391,6 +391,10 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 		}
 		if hints.ReadyOwners[0] != "" {
 			graph = wireguard.RouterVPNWithReadyPackets(graph, hints.ReadyOwners[:]...)
+			// A connected UoT stream can contain eight complete authenticated
+			// frames. The reader only consumes a ready suffix, never a second record.
+			graph = wireguard.RouterVPNWithPhysicalSSBurst(graph)
+			graph = routervpnamnezia.WithPhysicalSSBurst(graph)
 		}
 		// Keep operating-system routing and offload changes restricted to
 		// the captured protected node, as before.
@@ -438,11 +442,14 @@ func routerVPNRunLinuxTypedFamilyControlledPurpose(parent context.Context, direc
 						}
 						graph = wireguard.RouterVPNWithPhysicalPackets(graph)
 						graph = routervpnamnezia.WithPhysicalReceive(graph)
-						// Reserve extra receive slots only on the bare physical
-						// endpoint. The socket decides whether a burst is ready.
+						// The protected socket returns only data already available.
+						// Raw SS finishes authentication in its own smaller vector.
 						if root.Tag == meta.FinalTag && root.Family == "endpoints" {
 							graph = wireguard.RouterVPNWithPhysicalBurst(graph)
 							graph = routervpnamnezia.WithPhysicalBurst(graph)
+						} else if root.Tag == hints.DatagramRoot && root.Type == "shadowsocks" {
+							graph = wireguard.RouterVPNWithPhysicalSSBurst(graph)
+							graph = routervpnamnezia.WithPhysicalSSBurst(graph)
 						}
 					}
 				}

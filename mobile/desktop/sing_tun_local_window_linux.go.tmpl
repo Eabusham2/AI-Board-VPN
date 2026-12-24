@@ -4,8 +4,10 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 
 	"golang.org/x/sys/unix"
 
@@ -283,4 +285,99 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 		err = io.ErrShortWrite
 	}
 	return true, err
+}
+
+// One virtio frame can describe more data than the caller has receive
+// slots. Keep the original frame until its last segment is delivered.
+// Both Read and BatchRead share readAccess and the same continuation.
+func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int, fast func([]byte, GSOOptions) (bool, error)) (int, error) {
+	if len(buffers) == 0 || offset < 0 || len(sizes) < len(buffers) {
+		return 0, io.ErrShortBuffer
+	}
+	t.readAccess.Lock()
+	defer t.readAccess.Unlock()
+	used := 0
+	for used < len(buffers) {
+		if t.pendingLength == 0 {
+			var n int
+			var err error
+			if used == 0 {
+				n, err = t.tunFile.Read(t.writeBuffer)
+			} else {
+				n, err = t.readNonblocking(t.writeBuffer)
+				if n == 0 || err != nil {
+					break
+				}
+			}
+			if err != nil {
+				return 0, err
+			}
+			if n == 0 {
+				return 0, io.ErrNoProgress
+			}
+			t.writeBuffer, t.pendingBuffer = t.pendingBuffer, t.writeBuffer
+			t.pendingLength = n
+			t.routervpnSegment = 0
+		}
+		frame := t.pendingBuffer[:t.pendingLength]
+		payload, opt, err := parseVirtioRead(frame)
+		if err == nil && (len(payload) < int(opt.HdrLen) || (opt.GSOType != GSONone && opt.GSOSize == 0)) {
+			err = os.ErrInvalid
+		}
+		if err != nil {
+			// Report the failure on the next call after a successful prefix.
+			if used != 0 {
+				break
+			}
+			t.pendingLength, t.routervpnSegment = 0, 0
+			return 0, err
+		}
+		if fast != nil && opt.GSOType == GSOTCPv4 && t.routervpnSegment == 0 {
+			// Preserve the ordering of earlier ordinary traffic. Never offer a
+			// partially consumed packet to the whole-frame path a second time.
+			if used > 0 {
+				break
+			}
+			if handled, e := fast(frame, opt); handled || e != nil {
+				t.pendingLength = 0
+				return 0, e
+			}
+		}
+		count := gsoSegmentCount(payload, opt)
+		room := min(count-t.routervpnSegment, len(buffers)-used)
+		if room <= 0 {
+			t.pendingLength, t.routervpnSegment = 0, 0
+			return used, os.ErrInvalid
+		}
+		for i, b := range buffers[used : used+room] {
+			need := len(payload)
+			if count > 1 {
+				segment := t.routervpnSegment + i
+				need = min(int(opt.HdrLen)+int(opt.GSOSize), len(payload)-segment*int(opt.GSOSize))
+			}
+			if offset > len(b) || len(b)-offset < need {
+				if used > 0 {
+					return used, nil
+				}
+				return 0, io.ErrShortBuffer
+			}
+		}
+		n, err := routervpnSplitFrom(payload, opt, t.routervpnSegment, buffers[used:], sizes[used:], offset)
+		if errors.Is(err, ErrTooManySegments) && n == room {
+			t.routervpnSegment += n
+			return used + n, nil
+		}
+		if err != nil && used != 0 {
+			break
+		}
+		t.pendingLength, t.routervpnSegment = 0, 0
+		if err != nil {
+			return n, err
+		}
+		if n != room {
+			return used, io.ErrUnexpectedEOF
+		}
+		used += n
+	}
+	return used, nil
 }

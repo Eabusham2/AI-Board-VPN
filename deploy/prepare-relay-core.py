@@ -252,7 +252,237 @@ BURST_HY2['patches'][_BBR_SENDER] = (
 )
 
 
+# Restore the saved desktop transport's QUIC send scheduling from
+# github.com/sagernet/quic-go v0.61.0-sing-box-mod.16. Keep our existing
+# packet transforms, stream credit and cancellation on the pinned module.
+_PRE_SEND_QUIC = BURST_QUIC
+_SEND_SCHEDULING = {
+    'framer.go': ('ff10a5d9916d50e3931efaae33bd2495ec361666', (
+        ('''	activeStreams            map[protocol.StreamID]streamFrameGetter
+	streamQueue              ringbuffer.RingBuffer[protocol.StreamID]
+''',
+         '''	activeStreams            map[protocol.StreamID]streamFrameGetter
+	blockedStreams           map[protocol.StreamID]struct{}
+	streamQueue              ringbuffer.RingBuffer[protocol.StreamID]
+'''),
+        ('''		activeStreams:            make(map[protocol.StreamID]streamFrameGetter),
+		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
+''',
+         '''		activeStreams:            make(map[protocol.StreamID]streamFrameGetter),
+		blockedStreams:           make(map[protocol.StreamID]struct{}),
+		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
+'''),
+        ('''	}
+}
+''',
+         '''	}
+}
+
+func (f *framer) HasUnblockedStreamData() bool {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return len(f.activeStreams) > len(f.blockedStreams)
+}
+'''),
+        ('''	f.mutex.Lock()
+	if _, ok := f.activeStreams[id]; !ok {
+''',
+         '''	f.mutex.Lock()
+	delete(f.blockedStreams, id)
+	if _, ok := f.activeStreams[id]; !ok {
+'''),
+        ('''	delete(f.activeStreams, id)
+	// We don't delete the stream from the streamQueue,
+''',
+         '''	delete(f.activeStreams, id)
+	delete(f.blockedStreams, id)
+	// We don't delete the stream from the streamQueue,
+'''),
+        ('''		f.streamQueue.PushBack(id)
+	} else { // no more data to send. Stream is not active
+		delete(f.activeStreams, id)
+	}
+''',
+         '''		f.streamQueue.PushBack(id)
+		if frame.Frame == nil {
+			f.blockedStreams[id] = struct{}{}
+		} else {
+			delete(f.blockedStreams, id)
+		}
+	} else { // no more data to send. Stream is not active
+		delete(f.activeStreams, id)
+		delete(f.blockedStreams, id)
+	}
+'''),
+        ('''	}
+	clear(f.streamsWithControlFrames)
+''',
+         '''	}
+	clear(f.blockedStreams)
+	clear(f.streamsWithControlFrames)
+'''),
+    )),
+    'internal/congestion/cubic_sender.go': ('39057b613302bd8edc3d9aed300bf7032239998d', (
+        (''') {
+	c.pacer.SentPacket(sentTime, bytes)
+	if !isRetransmittable {
+''',
+         ''') {
+	if !isRetransmittable {
+'''),
+        ('''	}
+	c.largestSentPacketNumber = packetNumber
+''',
+         '''	}
+	c.pacer.SentPacket(sentTime, bytes)
+	c.largestSentPacketNumber = packetNumber
+'''),
+    )),
+    'internal/ackhandler/interfaces.go': ('118af3d968e2c52162acfcf8cf6a6499e67a866c', (
+        ('''
+	// MaybeNotifyAppLimited records that the packer has no data to send. The congestion
+	// controller is notified on the next sent packet.
+	MaybeNotifyAppLimited()
+}
+''',
+         '''
+	// UpdateAppLimited is called after every attempt to send packets. The congestion
+	// controller is notified on the packets sent while the connection is application-limited.
+	UpdateAppLimited(now monotime.Time, hasPendingData bool)
+}
+'''),
+    )),
+    'internal/ackhandler/sent_packet_handler.go': ('852ed7629017c3ebacacb8f89f8a8dc42cc0c79d', (
+        ('''	nextCongestionPacketNumber atomic.Int64
+	packerEmptyTime            monotime.Time
+
+''',
+         '''	nextCongestionPacketNumber atomic.Int64
+	appLimitedSince            monotime.Time
+
+'''),
+        ('''	if cc.injected {
+		if !h.packerEmptyTime.IsZero() {
+			if cc.extended != nil && t.Sub(h.packerEmptyTime) >= appLimitedThreshold && cc.CanSend(priorInFlight) {
+				cc.extended.OnAppLimited(priorInFlight)
+			}
+			h.packerEmptyTime = 0
+		}
+''',
+         '''	if cc.injected {
+		if cc.extended != nil && !h.appLimitedSince.IsZero() && t.Sub(h.appLimitedSince) >= appLimitedThreshold && cc.CanSend(priorInFlight) {
+			cc.extended.OnAppLimited(priorInFlight)
+		}
+'''),
+        ('''
+// Chromium reports application-limited from QuicConnection::CheckIfApplicationLimited while
+// its stream send buffers still hold everything the application queued, so an empty packet
+// creator there means the application is out of data. SendStream.Write hands the packer one
+// call's worth of data at a time, so the packer also runs empty between the Write calls of a
+// sender that keeps up with the pacer. The report is made on the next packet sent, when the
+// packer has stayed empty for longer than the burst the pacer allows.
+func (h *sentPacketHandler) MaybeNotifyAppLimited() {
+	if h.packerEmptyTime.IsZero() {
+		h.packerEmptyTime = monotime.Now()
+	}
+''',
+         '''
+// Chromium runs QuicConnection::CheckIfApplicationLimited after every flush, including the
+// flushes that only carry acknowledgements and control frames, and reports application-limited
+// when no packet is buffered in the writer and no stream is willing to write. Streams blocked by
+// flow control are not willing to write, and the stream send buffers there hold everything the
+// application queued. SendStream.Write hands the framer one call's worth of data at a time, so
+// a sender that keeps up with the pacer also runs out of stream data between its Write calls;
+// the report is therefore only made once the connection has stayed application-limited for
+// longer than the burst the pacer allows.
+func (h *sentPacketHandler) UpdateAppLimited(now monotime.Time, hasPendingData bool) {
+	if hasPendingData || h.SendMode(now) != SendAny {
+		h.appLimitedSince = 0
+	} else if h.appLimitedSince.IsZero() {
+		h.appLimitedSince = now
+	}
+'''),
+    )),
+    'connection.go': ('3df2ac2a8c64a9504c5843b49e3138318e734894', (
+        ('''			break runLoop
+		}
+		if c.sendQueue.WouldBlock() {
+''',
+         '''			break runLoop
+		}
+		c.sentPacketHandler.UpdateAppLimited(now, c.sendQueue.WouldBlock() || c.framer.HasUnblockedStreamData() || c.datagramQueue.Peek() != nil)
+		if c.sendQueue.WouldBlock() {
+'''),
+        ('''			if err == errNothingToPack {
+				buf.Release()
+				c.sentPacketHandler.MaybeNotifyAppLimited()
+				return nil
+''',
+         '''			if err == errNothingToPack {
+				buf.Release()
+				return nil
+'''),
+        ('''			}
+			c.sentPacketHandler.MaybeNotifyAppLimited()
+			if buf.Len() == 0 {
+''',
+         '''			}
+			if buf.Len() == 0 {
+'''),
+    )),
+}
+
+
+def _desktop_sender(spec, relative):
+    result = HY2.OWNER.previous_module_copy(spec)
+    guard, edits = _SEND_SCHEDULING[relative]
+    if result['guards'].get(relative, guard) != guard:
+        raise ValueError('QUIC sender source guard changed')
+    result['guards'][relative] = guard
+    result['patches'][relative] = result['patches'].get(relative, ()) + edits
+    return result
+
+
+for _sender_file in _SEND_SCHEDULING:
+    BURST_QUIC = _desktop_sender(BURST_QUIC, _sender_file)
+
+
 def prepare_desktop_hy2(vendor):
+    vendor = Path(vendor).resolve()
+    directory = vendor / BURST_QUIC['copy']
+    owner = HY2.OWNER
+    if directory.exists():
+        marker = HY2.owned(directory, 'framer.go')
+        if owner.git_blob(marker.read_bytes()) != BURST_QUIC['guards']['framer.go']:
+            if not HY2.plan(vendor)[4]:
+                raise ValueError('Desktop Hysteria2 routing is missing')
+            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            return
+
+    _prepare_before_sender(vendor)
+    # The previous verifier checked every file in both modules. Only
+    # advance from complete verified states and unwind our own edits if
+    # a later file cannot be adopted.
+    prior = _PRE_SEND_QUIC
+    changes = []
+    try:
+        for name in _SEND_SCHEDULING:
+            following = _desktop_sender(prior, name)
+            path = HY2.owned(directory, name)
+            old = path.read_bytes()
+            source = owner.transform(prior, name, old, reverse=True)
+            changes.append((path, old, owner.transform(following, name, source)))
+            owner.upgrade_prepared_file(following, prior, directory, name)
+            prior = following
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        for path, original, expected in reversed(changes):
+            if not path.is_symlink() and path.read_bytes() == expected:
+                path.write_bytes(original)
+        raise
+
+
+def _prepare_before_sender(vendor):
     vendor = Path(vendor).resolve()
     directory = vendor / BURST_HY2['copy']
     owner = HY2.OWNER
@@ -261,7 +491,7 @@ def prepare_desktop_hy2(vendor):
         if owner.git_blob(sender.read_bytes()) != BURST_HY2['guards'][_BBR_SENDER]:
             if not HY2.plan(vendor)[4]:
                 raise ValueError('Desktop Hysteria2 routing is missing')
-            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            owner.verify(vendor, modules=(_PRE_SEND_QUIC, BURST_HY2))
             return
 
     # Validate the full previous representation, even for an older build
@@ -272,7 +502,7 @@ def prepare_desktop_hy2(vendor):
     wanted = owner.transform(BURST_HY2, _BBR_SENDER, before)
     try:
         owner.upgrade_prepared_file(BURST_HY2, PRE_PACING_HY2, directory, _BBR_SENDER)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_SEND_QUIC, BURST_HY2))
     except BaseException:
         if not sender.is_symlink() and sender.read_bytes() == wanted:
             sender.write_bytes(before)
@@ -281,13 +511,13 @@ def prepare_desktop_hy2(vendor):
 
 def _prepare_before_pacing(vendor):
     vendor = Path(vendor).resolve()
-    directory = vendor / BURST_QUIC['copy']
+    directory = vendor / _PRE_SEND_QUIC['copy']
     owner = HY2.OWNER
-    if directory.exists() and owner.git_blob(HY2.owned(directory, 'buffer_pool.go').read_bytes()) != BURST_QUIC['guards']['buffer_pool.go']:
+    if directory.exists() and owner.git_blob(HY2.owned(directory, 'buffer_pool.go').read_bytes()) != _PRE_SEND_QUIC['guards']['buffer_pool.go']:
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
         try:
-            owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
+            owner.verify(vendor, modules=(_PRE_SEND_QUIC, PRE_PACING_HY2))
         except ValueError:
             # A compact receive pool can predate this credit adjustment.
             # Verify that entire revision before replacing just its flow file.
@@ -296,10 +526,10 @@ def _prepare_before_pacing(vendor):
             path = HY2.owned(directory, name)
             old = path.read_bytes()
             source = owner.transform(_BEFORE_RECOVERY, name, old, reverse=True)
-            wanted = owner.transform(BURST_QUIC, name, source)
+            wanted = owner.transform(_PRE_SEND_QUIC, name, source)
             try:
-                owner.upgrade_prepared_file(BURST_QUIC, _BEFORE_RECOVERY, directory, name)
-                owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
+                owner.upgrade_prepared_file(_PRE_SEND_QUIC, _BEFORE_RECOVERY, directory, name)
+                owner.verify(vendor, modules=(_PRE_SEND_QUIC, PRE_PACING_HY2))
             except BaseException:
                 if not path.is_symlink() and path.read_bytes() == wanted:
                     path.write_bytes(old)
@@ -310,13 +540,13 @@ def _prepare_before_pacing(vendor):
     changes = []
     try:
         for prior, new, name in ((DISPATCH_QUIC, POOL_QUIC, 'buffer_pool.go'),
-                                 (POOL_QUIC, BURST_QUIC, 'sys_conn.go')):
+                                 (POOL_QUIC, _PRE_SEND_QUIC, 'sys_conn.go')):
             path = HY2.owned(directory, name)
             original = path.read_bytes()
             source = owner.transform(prior, name, original, reverse=True)
             changes.append((path, original, owner.transform(new, name, source)))
             owner.upgrade_prepared_file(new, prior, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, PRE_PACING_HY2))
+        owner.verify(vendor, modules=(_PRE_SEND_QUIC, PRE_PACING_HY2))
     except BaseException:
         for path, original, expected in reversed(changes):
             if not path.is_symlink() and path.read_bytes() == expected:

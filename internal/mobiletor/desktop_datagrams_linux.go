@@ -34,8 +34,9 @@ const desktopFixedWidth = 4
 // Scalar consumers still take a single datagram per read.
 const desktopKernelReadWidth = 2 * desktopFixedWidth
 
-// Draining more packets from the socket never widens the caller's
-// eight-packet delivery vector. The private suffix stays quarantined.
+// Only an admitted physical tunnel can offer this many receive slots.
+// The individual path budget still determines how many records to fetch.
+// Transmit vectors and the local Naive socket remain bounded at eight.
 const desktopFetchLimit = 24
 
 type desktopFixedReader struct {
@@ -223,6 +224,11 @@ func (r *desktopFixedReader) fill(limit int) error {
 	// not grow the reserve or enlarge a peer's packet authority.
 	r.coalesced = false
 	if r.targetBytes > 0 {
+		if largest < 256 {
+			// Consecutive short control packets cannot establish bulk demand.
+			r.resetBurst()
+			return nil
+		}
 		r.nextSlots = max(desktopFixedWidth, min(desktopFetchLimit, r.targetBytes/max(1024, int(largest))))
 	}
 	previous := r.readyPrefix
@@ -290,9 +296,15 @@ func (c *desktopConnectedPacket) RouterVPNFixedDatagrams(ctx context.Context, ex
 		p.readMu.Unlock()
 		return nil
 	}
+	limit := desktopKernelReadWidth
+	if r.targetBytes > 0 {
+		// fixedSocket has verified the bare data peer. The raw SS peer has
+		// no tunnel target, and no stream or QUIC socket can enter here.
+		limit = desktopFetchLimit
+	}
 	p.readMu.Unlock()
 	return func(packets [][]byte, sizes []int) (int, error) {
-		if len(packets) == 0 || len(packets) > desktopKernelReadWidth || len(sizes) < len(packets) {
+		if len(packets) == 0 || len(packets) > limit || len(sizes) < len(packets) {
 			return 0, io.ErrShortBuffer
 		}
 		// The admitted readers each offer full-size frames.
@@ -415,7 +427,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 	if r.fallback {
 		return 0, errDesktopFixedUnsupported
 	}
-	var eligible [desktopKernelReadWidth][]byte
+	var eligible [desktopFetchLimit][]byte
 	for left := DesktopSocketPeerLimit; left > 0; {
 		if r.head < r.end {
 			if err := r.checkReadDeadline(s); err != nil {
@@ -433,7 +445,11 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 			return 0, s.packetReadError(e)
 		}
 		count := 0
+		bytesReady := 0
 		for r.head < r.end && count < width && left > 0 {
+			if width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes {
+				break
+			}
 			left--
 			peer, packet := r.take()
 			if peer != r.peer {
@@ -451,6 +467,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 			}
 			p.samplePressure()
 			eligible[count] = packet
+			bytesReady += len(packet)
 			count++
 		}
 		if count == 0 {
@@ -467,7 +484,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 			return 0, net.ErrClosed
 		}
 		if sink != nil {
-			err := sink.write(eligible, count)
+			err := sink.write(eligible[:count])
 			for _, b := range eligible[:count] {
 				clear(b)
 			}
@@ -619,8 +636,39 @@ func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact
 		if ctx.Err() != nil || p.socket.packet != udp || p.socket.remote != target || !p.connected {
 			return net.ErrClosed
 		}
-		return p.sendFixed(ctx, raw, target, packets, offset, desktopSendMMsg)
+		if len(packets) > desktopKernelReadWidth {
+			policy, ok := p.socket.broker.policy.(*DesktopLinuxSocketPolicy)
+			if !ok || policy == nil || p.socket.broker.source != policy || policy.options.receiveTarget(target) == 0 {
+				return io.ErrShortBuffer
+			}
+		}
+		return p.sendPhysical(ctx, raw, target, packets, offset, desktopSendMMsg)
 	}
+}
+
+// The bind reserves a larger inbound vector. If the device uses that
+// capacity for an outgoing group, verify the entire shape before sending
+// any prefix and retain the existing send pressure and grant checks.
+func (p *desktopSocketPacket) sendPhysical(ctx context.Context, raw syscall.RawConn, peer netip.AddrPort, packets [][]byte, offset int, send desktopSendCall) error {
+	if len(packets) > desktopKernelReadWidth {
+		if len(packets) > desktopFetchLimit || offset < 0 {
+			return io.ErrShortBuffer
+		}
+		for _, b := range packets {
+			if len(b) <= offset || len(b)-offset > 65507 {
+				return io.ErrShortBuffer
+			}
+		}
+		for len(packets) > desktopKernelReadWidth {
+			// Leave at least two records for the final vector.
+			n := min(desktopKernelReadWidth, len(packets)-2)
+			if err := p.sendFixed(ctx, raw, peer, packets[:n], offset, send); err != nil {
+				return err
+			}
+			packets = packets[n:]
+		}
+	}
+	return p.sendFixed(ctx, raw, peer, packets, offset, send)
 }
 
 type desktopSendCall func(uintptr, []desktopFixedMessage) (int, syscall.Errno)

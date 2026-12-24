@@ -117,7 +117,11 @@ type desktopNaiveSink struct {
 	live func() bool
 }
 
-func (s *desktopNaiveSink) write(frames [desktopKernelReadWidth][]byte, n int) error {
+func (s *desktopNaiveSink) write(frames [][]byte) error {
+	n := len(frames)
+	if n > desktopKernelReadWidth {
+		return io.ErrShortBuffer
+	}
 	var sizes [desktopKernelReadWidth]int
 	for i := range n {
 		sizes[i] = len(frames[i])
@@ -216,6 +220,7 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 		return nil, nil
 	}
 	peer := s.remote
+	budget := s.broker.policy.(*DesktopLinuxSocketPolicy).options.receiveTarget(peer)
 	return receive, func() error {
 		// The Unix reader also has to wake when the owner is revoked while
 		// the engine has nothing to send. Closing either endpoint is terminal.
@@ -234,7 +239,7 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 			return ctx.Err() == nil && s.ctx.Err() == nil && p.connected && s.packet == udp && s.remote == peer && s.allowed(peer)
 		}
 		// Linux only, no GRO on AF_UNIX. Every record remains separate.
-		reader := &desktopFixedReader{raw: rx}
+		reader := &desktopFixedReader{raw: rx, targetBytes: budget}
 		reader.receive = reader.poll
 		defer reader.wipe()
 		scalar := false
@@ -256,7 +261,7 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 				clear(data[:n])
 				continue
 			}
-			if err := reader.fill(desktopFixedWidth); err != nil {
+			if err := reader.fill(reader.readWidth(desktopKernelReadWidth, desktopKernelReadWidth)); err != nil {
 				if err == errDesktopFixedUnsupported {
 					scalar = true
 					continue
@@ -266,14 +271,14 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 			if !live() {
 				return net.ErrClosed
 			}
-			var frames [desktopFixedWidth][]byte
+			var frames [desktopKernelReadWidth][]byte
 			vector := reader.end > 1
 			for i := range reader.end {
 				h := &reader.frames[i]
 				if h.header.Flags&unix.MSG_CTRUNC != 0 || h.size > 65507 {
 					return os.ErrInvalid
 				}
-				frames[i] = reader.wire[i][:h.size:h.size]
+				frames[i] = reader.record(i)[:h.size:h.size]
 				if h.size == 0 {
 					vector = false
 				}
@@ -294,7 +299,13 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 					}
 				}
 			}
-			reader.erase()
+			// Forget every payload without resetting the measured receive
+			// width. A sparse read resets it inside fill.
+			for i := range reader.end {
+				clear(frames[i])
+				clear(reader.names[i][:])
+			}
+			reader.head, reader.end = 0, 0
 		}
 		return net.ErrClosed
 	}

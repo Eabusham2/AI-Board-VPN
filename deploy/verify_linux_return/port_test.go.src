@@ -96,7 +96,7 @@ func TestDesktopPortReadyPhysical(t *testing.T) {
 		ctx context.Context
 		n   int
 	}{
-		{root, 1}, {RouterVPNWithPhysicalBurst(root), 1}, {direct, 4}, {RouterVPNWithPhysicalBurst(direct), 8},
+		{root, 1}, {RouterVPNWithPhysicalBurst(root), 1}, {direct, 4}, {RouterVPNWithPhysicalBurst(direct), 24}, {RouterVPNWithPhysicalSSBurst(direct), 8}, {RouterVPNWithPhysicalSSBurst(root), 1},
 	} {
 		b := &ClientBind{ctx: row.ctx, isConnect: true, connectAddr: address}
 		if got := b.BatchSize(); got != row.n {
@@ -108,6 +108,14 @@ func TestDesktopPortReadyPhysical(t *testing.T) {
 		}
 	}
 	private := netip.MustParseAddrPort("10.0.1.2:3456")
+	ordered := &ClientBind{ctx: routerVPNOrderedReceive(RouterVPNWithPhysicalSSBurst(root)), isConnect: true, connectAddr: private}
+	if ordered.BatchSize() != 8 {
+		t.Fatal("short connected record capacity")
+	}
+	ordered.connectAddr = address
+	if ordered.BatchSize() != 1 {
+		t.Fatal("public peer accepted connected stream")
+	}
 	b := &ClientBind{ctx: RouterVPNWithDirectReceive(root), isConnect: true, connectAddr: private}
 	if b.BatchSize() != 4 {
 		t.Fatal("changed protected relay contract")

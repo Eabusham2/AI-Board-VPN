@@ -36,6 +36,15 @@ COMPLETION_PATCHES = (
     (b'\t\t<-c.writeDone\n\t\treturn 0, net.ErrClosed', b'\t\t<-c.writeDone\n\t\treturn c.writeCompletionBefore(len(p), net.ErrClosed)'),
     (b'func (c *BidirectionalConn) Done() <-chan struct{} {', b'// The existing direction semaphore permits one outstanding operation. A\n// completion mailbox holds only its count/token, never another payload. Native\n// callbacks can therefore return without waiting for the application goroutine.\n// If that callback precedes a terminal callback, preserve its completed I/O\n// before exposing the terminal error, as the original rendezvous did.\nfunc (c *BidirectionalConn) readCompletionBefore(terminal error) (int, error) {\n\tselect {\n\tcase n := <-c.read:\n\t\treturn n, nil\n\tdefault:\n\t\treturn 0, terminal\n\t}\n}\n\nfunc (c *BidirectionalConn) writeCompletionBefore(length int, terminal error) (int, error) {\n\tselect {\n\tcase <-c.write:\n\t\treturn length, nil\n\tdefault:\n\t\treturn 0, terminal\n\t}\n}\n\nfunc (c *BidirectionalConn) Done() <-chan struct{} {'),
 )
+# The earlier Cronet binding first consumed an already-open ready gate.
+# Retain this build's completion mailboxes and shutdown checks. A concurrent
+# close is rechecked under access before a Read or Write is submitted.
+MAILBOX_SHA256 = '06b7ff0c27560f8ea8f30798e86ce1729ae2748710d73274549dcd0e37166192'
+MAILBOX_PATCHES = COMPLETION_PATCHES
+COMPLETION_PATCHES += (
+    (b'\tselect {\n\tcase <-gate:\n\t\treturn nil\n',
+     b'\tselect {\n\tcase <-gate:\n\t\tselect {\n\t\tcase <-deadline:\n\t\t\treturn os.ErrDeadlineExceeded\n\t\tdefault:\n\t\t\treturn nil\n\t\t}\n\tdefault:\n\t}\n\tselect {\n\tcase <-gate:\n\t\treturn nil\n'),
+)
 OLD = b'\tparamsError := params.SetAsyncDNS(true)\n'
 NEW = (b'\trules, paramsError := routerVPNNaiveLiteralRule(c.serverAddress, c.serverName, c.quicEnabled)\n'
        b'\tif paramsError == nil && rules != "" {\n'
@@ -330,7 +339,8 @@ def transform(relative, raw, *, reverse=False, prior=False):
     elif relative == STREAM_SOURCE:
         digest, patches = STREAM_SHA256, STREAM_PATCHES
     elif relative == COMPLETION_SOURCE:
-        digest, patches = COMPLETION_SHA256, COMPLETION_PATCHES
+        digest = COMPLETION_SHA256
+        patches = MAILBOX_PATCHES if prior == MAILBOX_SHA256 else COMPLETION_PATCHES
     else:
         return raw
     original = raw
@@ -389,6 +399,8 @@ def verify_tree(directory, *, allow_previous_completion=False):
         else:
             if allow_previous_completion and name == SOURCE and hashlib.sha256(raw).hexdigest() in (PREVIOUS_NAIVE_SOURCE, RECEIVE_SOURCE):
                 original = transform(name, raw, reverse=True, prior=hashlib.sha256(raw).hexdigest())
+            elif allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == MAILBOX_SHA256:
+                original = transform(name, raw, reverse=True, prior=MAILBOX_SHA256)
             elif allow_previous_completion and name == COMPLETION_SOURCE and hashlib.sha256(raw).hexdigest() == COMPLETION_SHA256:
                 original = raw
             else:
@@ -468,13 +480,14 @@ def prepare(vendor):
     if target.exists() or target.is_symlink():
         records = verify_tree(target, allow_previous_completion=True)
         edits = {}
-        for name, prior in ((SOURCE, PREVIOUS_NAIVE_SOURCE), (SOURCE, RECEIVE_SOURCE), (COMPLETION_SOURCE, COMPLETION_SHA256)):
+        for name, prior in ((SOURCE, PREVIOUS_NAIVE_SOURCE), (SOURCE, RECEIVE_SOURCE),
+                            (COMPLETION_SOURCE, MAILBOX_SHA256), (COMPLETION_SOURCE, COMPLETION_SHA256)):
             if records[name] == prior:
                 path = target / name
                 old = path.read_bytes()
                 if hashlib.sha256(old).hexdigest() != prior:
                     raise ValueError('Cronet input changed during preparation')
-                origin = transform(name, old, reverse=True, prior=prior) if name == SOURCE else old
+                origin = old if prior == COMPLETION_SHA256 else transform(name, old, reverse=True, prior=prior)
                 edits[path] = (old, transform(name, origin))
         written = []
         try:

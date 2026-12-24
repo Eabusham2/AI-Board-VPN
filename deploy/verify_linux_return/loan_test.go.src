@@ -295,7 +295,7 @@ func TestRouterVPNLoanPhysical(t *testing.T) {
 		ctx context.Context
 		n   int
 	}{
-		{root, 1}, {WithPhysicalBurst(root), 1}, {bare, 4}, {WithPhysicalBurst(bare), 8},
+		{root, 1}, {WithPhysicalBurst(root), 1}, {bare, 4}, {WithPhysicalBurst(bare), 24}, {WithPhysicalSSBurst(bare), 8}, {WithPhysicalSSBurst(root), 1},
 	} {
 		b := &peerBind{ctx: row.ctx, target: peer}
 		if got := b.BatchSize(); got != row.n {
@@ -305,6 +305,14 @@ func TestRouterVPNLoanPhysical(t *testing.T) {
 		if b.BatchSize() != 1 {
 			t.Fatal("invalid peer eligible")
 		}
+	}
+	ordered := &peerBind{ctx: WithPhysicalSSBurst(root), ordered: true, target: netip.MustParseAddrPort("10.0.1.2:3456")}
+	if ordered.BatchSize() != 8 {
+		t.Fatal("short connected record capacity")
+	}
+	ordered.ordered = false
+	if ordered.BatchSize() != 1 {
+		t.Fatal("unbound stream widened")
 	}
 	b := &peerBind{ctx: WithPhysicalBurst(bare), ordered: true, target: peer}
 	if b.BatchSize() != peerReceiveLimit {
