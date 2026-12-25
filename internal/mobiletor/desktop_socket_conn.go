@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -233,6 +234,10 @@ func (c *desktopSocketConn) SetWriteDeadline(t time.Time) error {
 // write deadline and post-write checks run for every operation as usual.
 // Overlap invalidates the estimate until all outstanding writes finish.
 type desktopSendRoom struct {
+	// Linux may submit several complete tunnel datagrams as one GSO
+	// message. A device rejecting segmentation disables it on this
+	// socket only. Concurrent writers share that decision.
+	segment   atomic.Bool
 	mu        sync.Mutex
 	writers   int
 	slots     int

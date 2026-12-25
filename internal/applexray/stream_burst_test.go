@@ -414,3 +414,157 @@ func TestStreamReturnAvailableSuffix(t *testing.T) {
 		}
 	}
 }
+
+type readyStreamTest interface {
+	RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error)) (int64, bool, error)
+}
+
+func (b *ownedTestChunk) AppendStreamBuffers(v net.Buffers) net.Buffers {
+	for part := b.data; len(part) > 0; {
+		n := min(len(part), 8192)
+		v = append(v, part[:n:n])
+		part = part[n:]
+	}
+	return v
+}
+
+func TestNativeTCPRecordTransfer(t *testing.T) {
+	front, back := net.Pipe()
+	defer back.Close()
+	src := &batchTestTransport{Conn: front, input: make(chan *ownedTestChunk, 2), quit: make(chan struct{}), reads: make(chan struct{}, 3)}
+	c := NewStreamConn(t.Context(), &pairedBatchReader{src}, front.RemoteAddr())
+	defer c.Close()
+	out, ok := any(c).(readyStreamTest)
+	if !ok {
+		t.Fatal("native stream has no whole-record transfer")
+	}
+	data := bytes.Repeat([]byte("abcdefgh"), 11001)
+	item := &ownedTestChunk{data: data, released: make(chan struct{})}
+	src.input <- item
+	var prefix [7]byte
+	if _, e := io.ReadFull(c, prefix[:]); e != nil {
+		t.Fatal(e)
+	}
+	if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, e := out.RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error) { t.Fatal("expired read forwarded bytes"); return 0, nil }); !ok || n != 0 || !errors.Is(e, os.ErrDeadlineExceeded) {
+		t.Fatal(n, ok, e)
+	}
+	if err := c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	second := &ownedTestChunk{data: []byte("tail"), released: make(chan struct{})}
+	src.input <- second
+	close(src.input)
+	timeout := time.After(time.Second)
+	for len(c.available) == 0 {
+		select {
+		case <-timeout:
+			t.Fatal("second ready record missing")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	got := 0
+	n, handled, e := out.RouterVPNWriteReadyTCP(func(v net.Buffers) (int64, error) {
+		select {
+		case <-item.released:
+			t.Fatal("released before write")
+		default:
+		}
+		for _, part := range v {
+			if got < len(data)-7 && &part[0] != &data[7+got] {
+				t.Fatal("flat copy")
+			}
+			got += len(part)
+		}
+		if string(v[len(v)-1]) != "tail" {
+			t.Fatal("already available tail was split")
+		}
+		// net.Buffers.WriteTo may overwrite the descriptors it owns.
+		clear(v)
+		return int64(got), nil
+	})
+	if !handled || e != nil || n != int64(len(data)-7+4) || int(n) != got {
+		t.Fatal(n, got, handled, e)
+	}
+	for _, b := range []*ownedTestChunk{item, second} {
+		select {
+		case <-b.released:
+		case <-time.After(time.Second):
+			t.Fatal("lost release")
+		}
+	}
+	if n, ok, e = out.RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error) { t.Fatal("phantom batch"); return 0, nil }); !ok || n != 0 || !errors.Is(e, io.EOF) {
+		t.Fatal(n, ok, e)
+	}
+}
+
+func TestNativeTCPRecordCloseAndShortWrite(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		front, back := net.Pipe()
+		src := &batchTestTransport{Conn: front, input: make(chan *ownedTestChunk, 1), quit: make(chan struct{}), reads: make(chan struct{}, 3)}
+		c := NewStreamConn(t.Context(), &pairedBatchReader{src}, front.RemoteAddr())
+		out, ok := any(c).(readyStreamTest)
+		if !ok {
+			t.Fatal("native stream missing")
+		}
+		chunk := &ownedTestChunk{data: []byte("stable"), released: make(chan struct{})}
+		src.input <- chunk
+		n, used, err := out.RouterVPNWriteReadyTCP(func(v net.Buffers) (int64, error) {
+			if cancel {
+				closed := make(chan struct{})
+				go func() { _ = c.Close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-time.After(time.Second):
+					t.Fatal("Close blocked behind downstream socket")
+				}
+				select {
+				case <-chunk.released:
+					t.Fatal("close recycled in-flight data")
+				default:
+				}
+				if string(v[0]) != "stable" {
+					t.Fatal("bytes changed")
+				}
+				return 2, net.ErrClosed
+			}
+			return 2, nil
+		})
+		want := io.ErrShortWrite
+		if cancel {
+			want = net.ErrClosed
+		}
+		if !used || n != 2 || !errors.Is(err, want) {
+			t.Fatal(used, n, err)
+		}
+		select {
+		case <-chunk.released:
+		case <-time.After(time.Second):
+			t.Fatal("missing transfer release")
+		}
+		_ = c.Close()
+		_ = back.Close()
+	}
+}
+
+func TestNativeTCPScalarFallback(t *testing.T) {
+	a, b := net.Pipe()
+	c := NewStreamConn(t.Context(), a, a.RemoteAddr())
+	defer c.Close()
+	defer b.Close()
+	out, ok := any(c).(readyStreamTest)
+	if !ok {
+		t.Fatal("missing API")
+	}
+	n, handled, e := out.RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error) { t.Fatal("unexpected invocation"); return 0, nil })
+	if n != 0 || handled || e != nil {
+		t.Fatal(n, handled, e)
+	}
+	go func() { _, _ = b.Write([]byte("ok")) }()
+	var v [2]byte
+	if _, e := io.ReadFull(c, v[:]); e != nil || string(v[:]) != "ok" {
+		t.Fatal(e, v)
+	}
+}

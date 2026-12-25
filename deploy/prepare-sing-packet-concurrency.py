@@ -772,6 +772,63 @@ func (c *Conn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
 ))
 PATCHES.update(UOT_FILES)
 
+# Keep an existing native vector on the TCP leg only. Plain streams,
+# packet flows and sessions with an outstanding handshake stay upstream.
+_STREAM_UNWRAP = ('\trefreshUnwrap := func() {\n'
+                  '\t\tsourceReader, readCounters = N.UnwrapCountReader(sourceReader, readCounters)')
+STREAM_COPY_FILES = {
+    'common/bufio/copy.go': ('fe34fdbb705bea5d4d10a5902b5eb2b67bcdff7c', (
+        (_STREAM_UNWRAP, '''	// A native, authenticated record has already passed through the
+	// transport. Preserve its original scatter list when the remaining
+	// destination is a plain TCP socket. Never bypass a writer wrapper,
+	// cached prefix, pending handshake or transfer counters.
+	if tcp, ok := destinationWriter.(*net.TCPConn); ok && !session.options.Handshake.Upgradable() {
+		if ready, ok := sourceReader.(interface {
+			RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error)) (int64, bool, error)
+		}); ok {
+			deliver := func(parts net.Buffers) (int64, error) {
+				var written int64
+				var writeErr error
+				if len(parts) == 1 {
+					count, e := tcp.Write(parts[0])
+					written, writeErr = int64(count), e
+				} else {
+					written, writeErr = parts.WriteTo(tcp)
+				}
+				if writeErr != nil && n == 0 {
+					writeErr = N.ReportHandshakeFailure(originSource, writeErr)
+				}
+				return written, writeErr
+			}
+			for {
+				count, handled, readErr := ready.RouterVPNWriteReadyTCP(deliver)
+				if !handled {
+					break
+				}
+				if count > 0 {
+					n += count
+					if err = session.Transfer(count); err != nil {
+						return n, err
+					}
+				}
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) {
+						return n, nil
+					}
+					return n, readErr
+				}
+				if count == 0 {
+					return n, io.ErrNoProgress
+				}
+			}
+		}
+	}
+''' + _STREAM_UNWRAP),
+    )),
+}
+PATCHES.update(STREAM_COPY_FILES)
+
+
 
 def git_blob(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
@@ -858,7 +915,7 @@ def verify_tree(directory, allow_packet_only=False):
             uot_versions[relative] = state
             if state != 'current':
                 upgrades[relative] = transform(relative, original)
-        elif allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES) and git_blob(data) == PATCHES[relative][0]:
+        elif allow_packet_only and relative in (BUFFER_FILES | ASSOCIATION_FILES | AUTH_FILES | UDPNAT_FILES | CONNECT_FILES | STREAM_COPY_FILES) and git_blob(data) == PATCHES[relative][0]:
             # A prior owned copy may predate either complete fix group. Only
             # exact pristine files may be upgraded, and only after every group
             # and the entire module reverse to the original pinned checksum.
@@ -892,7 +949,7 @@ def verify_tree(directory, allow_packet_only=False):
         pair = uot_versions['common/uot/conn.go'], uot_versions['common/uot/conn_wait.go']
         if pair not in (('original', 'original'), ('previous', 'original'), ('scalar', 'current'), ('send', 'current'), ('connected', 'current'), ('current', 'current')):
             raise ValueError('Prepared sing has a partial UoT policy')
-    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES):
+    for group in (BUFFER_FILES, ASSOCIATION_FILES, AUTH_FILES, UDPNAT_FILES, CONNECT_FILES, STREAM_COPY_FILES):
         changed = pristine_upgrades.intersection(group)
         if changed and changed != set(group):
             raise ValueError('Prepared sing has a partial UDP capacity, association or authentication policy')

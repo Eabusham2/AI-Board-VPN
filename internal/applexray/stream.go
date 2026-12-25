@@ -45,6 +45,8 @@ type StreamConn struct {
 	once      sync.Once
 	closeErr  error
 
+	readSerial sync.Mutex
+	vectors    net.Buffers
 	readMu     sync.Mutex
 	pending    streamRead
 	available  chan streamRead
@@ -153,75 +155,29 @@ func (c *StreamConn) receive() {
 	}
 }
 
-func (c *StreamConn) Read(b []byte) (int, error) {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
+// awaitLocked checks a current deadline both before and after waiting.
+// A racing timeout leaves the original pending bytes for the next read.
+func (c *StreamConn) awaitLocked(empty bool) (time.Time, <-chan struct{}, error) {
 	for {
 		select {
 		case <-c.done:
-			return 0, c.readErr
+			return time.Time{}, nil, c.readErr
 		default:
 		}
 		c.deadlineMu.Lock()
 		due, changed := c.deadline, c.changed
 		c.deadlineMu.Unlock()
 		if !due.IsZero() && !due.After(time.Now()) {
-			return 0, os.ErrDeadlineExceeded
+			return time.Time{}, nil, os.ErrDeadlineExceeded
 		}
-		if len(b) == 0 {
-			return 0, nil
-		}
-		if batch := c.pending.batch; batch != nil {
-			n, drained := batch.Take(b)
-			if !drained {
-				return n, nil
-			}
-			batch.Release()
-			c.pending = streamRead{}
-			c.consumed <- struct{}{}
-			if n < len(b) && cap(c.available) != 0 {
-				// Never wait for more data. Take only the already queued
-				// batch under the same read deadline. Leave any tail pinned.
-				select {
-				case <-c.done:
-				case <-changed:
-				case c.pending = <-c.available:
-					select {
-					case <-c.done:
-						return n, nil
-					case <-changed:
-						return n, nil
-					default:
-					}
-					if !due.IsZero() && !due.After(time.Now()) {
-						return n, nil
-					}
-					m, done := c.pending.batch.Take(b[n:])
-					n += m
-					if done {
-						c.pending.batch.Release()
-						c.pending = streamRead{}
-						c.consumed <- struct{}{}
-					}
-				default:
-				}
-			}
-			return n, nil
-		}
-		if len(c.pending.data) > 0 {
-			n := copy(b, c.pending.data)
-			c.pending.data = c.pending.data[n:]
-			if len(c.pending.data) == 0 {
-				c.pending = streamRead{}
-				c.consumed <- struct{}{}
-			}
-			return n, nil
+		if empty || c.pending.batch != nil || len(c.pending.data) != 0 {
+			return due, changed, nil
 		}
 		tick, stop := timer(due)
 		select {
 		case <-c.done:
 			stop()
-			return 0, c.readErr
+			return time.Time{}, nil, c.readErr
 		case <-changed:
 		case <-tick:
 		case c.pending = <-c.available:
@@ -230,6 +186,148 @@ func (c *StreamConn) Read(b []byte) (int, error) {
 		// Recheck closure and deadline. A racing timeout cannot discard data.
 	}
 }
+func (c *StreamConn) Read(b []byte) (int, error) {
+	c.readSerial.Lock()
+	defer c.readSerial.Unlock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	due, changed, err := c.awaitLocked(len(b) == 0)
+	if err != nil || len(b) == 0 {
+		return 0, err
+	}
+	if batch := c.pending.batch; batch != nil {
+		n, drained := batch.Take(b)
+		if !drained {
+			return n, nil
+		}
+		batch.Release()
+		c.pending = streamRead{}
+		c.consumed <- struct{}{}
+		if n < len(b) && cap(c.available) != 0 {
+			// Never wait for more data. Take only the already queued
+			// batch under the same read deadline. Leave any tail pinned.
+			select {
+			case <-c.done:
+			case <-changed:
+			case c.pending = <-c.available:
+				select {
+				case <-c.done:
+					return n, nil
+				case <-changed:
+					return n, nil
+				default:
+				}
+				if !due.IsZero() && !due.After(time.Now()) {
+					return n, nil
+				}
+				m, done := c.pending.batch.Take(b[n:])
+				n += m
+				if done {
+					c.pending.batch.Release()
+					c.pending = streamRead{}
+					c.consumed <- struct{}{}
+				}
+			default:
+			}
+		}
+		return n, nil
+	}
+	n := copy(b, c.pending.data)
+	c.pending.data = c.pending.data[n:]
+	if len(c.pending.data) == 0 {
+		c.pending = streamRead{}
+		c.consumed <- struct{}{}
+	}
+	return n, nil
+
+}
+
+// A native stream owns the buffers until Release. Only a synchronous
+// destination may borrow them. The net.Buffers descriptors are private to
+// this reader because WriteTo consumes its slice as bytes are accepted.
+type tcpRecord interface {
+	StreamBatch
+	AppendStreamBuffers(net.Buffers) net.Buffers
+}
+
+// RouterVPNWriteReadyTCP transfers one native read and, when already
+// ready, its independent successor. The consumer never sees a descriptor
+// for either physical socket. Ordinary reads and this call share one
+// ordered cursor, including a partially consumed first record.
+func (c *StreamConn) RouterVPNWriteReadyTCP(write func(net.Buffers) (int64, error)) (int64, bool, error) {
+	if cap(c.available) == 0 || write == nil {
+		return 0, false, nil
+	}
+	c.readSerial.Lock()
+	defer c.readSerial.Unlock()
+	c.readMu.Lock()
+	due, changed, err := c.awaitLocked(false)
+	if err != nil {
+		c.readMu.Unlock()
+		return 0, true, err
+	}
+	first, ok := c.pending.batch.(tcpRecord)
+	if !ok {
+		c.readMu.Unlock()
+		return 0, false, nil
+	}
+	c.pending = streamRead{}
+	var second tcpRecord
+	select {
+	case item := <-c.available:
+		c.pending = item
+		select {
+		case <-c.done:
+		case <-changed:
+		default:
+			if due.IsZero() || time.Now().Before(due) {
+				if ready, ok := item.batch.(tcpRecord); ok {
+					second = ready
+					c.pending = streamRead{}
+				}
+			}
+		}
+	default:
+	}
+	// Release the close-side lock before the potentially blocking write.
+	// Neither detached slot is reusable until the producer gets its
+	// acknowledgment. Concurrent Close owns only the unread remainder.
+	c.readMu.Unlock()
+	v := first.AppendStreamBuffers(c.vectors[:0])
+	if second != nil {
+		v = second.AppendStreamBuffers(v)
+	}
+	defer func() {
+		clear(v)
+		if cap(v) <= 64 {
+			c.vectors = v[:0]
+		} else {
+			c.vectors = nil
+		}
+		first.Release()
+		c.consumed <- struct{}{}
+		if second != nil {
+			second.Release()
+			c.consumed <- struct{}{}
+		}
+	}()
+	var expected int64
+	for _, part := range v {
+		expected += int64(len(part))
+	}
+	if expected == 0 {
+		return 0, true, io.ErrNoProgress
+	}
+	written, err := write(v)
+	if written < 0 || written > expected {
+		return 0, true, io.ErrShortWrite
+	}
+	if err == nil && written != expected {
+		err = io.ErrShortWrite
+	}
+	return written, true, err
+}
+
 func (c *StreamConn) SetReadDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()

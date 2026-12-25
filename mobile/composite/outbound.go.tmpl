@@ -281,6 +281,10 @@ func (s *compositeRecords) ReadStreamBatch() (applexray.StreamBatch, error) {
 	slot.data = b
 	return slot, nil
 }
+func (b *compositeRecord) AppendStreamBuffers(v net.Buffers) net.Buffers {
+	return append(v, b.data.Bytes())
+}
+
 func (b *compositeRecord) Take(dst []byte) (int, bool) {
 	n := copy(dst, b.data.Bytes())
 	b.data.Advance(n)
@@ -423,6 +427,15 @@ type ownedStream struct {
 	err     error
 	release func(error)
 	stop    func() bool
+}
+
+// Split retains its own cancellation and close ownership. Only an
+// existing native stream child can lend a completed TCP record.
+func (c *ownedStream) RouterVPNWriteReadyTCP(write func(net.Buffers) (int64, error)) (int64, bool, error) {
+	if child, ok := c.Conn.(*applexray.StreamConn); ok && child != nil {
+		return child.RouterVPNWriteReadyTCP(write)
+	}
+	return 0, false, nil
 }
 
 func (c *ownedStream) Close() error {

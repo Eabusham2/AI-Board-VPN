@@ -625,11 +625,25 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 
 // RouterVPNFixedWriter retains the protected socket and cancellation
 // context. The caller already owns each complete encrypted datagram.
-// There is no timer or coalescing of distinct wire packets.
+// Only already available packets to the same peer may share a kernel
+// submission. UDP_SEGMENT preserves all wire lengths, including a short tail.
 func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, int) error {
 	raw, udp := c.fixedSocket(ctx, exact, target)
 	if udp == nil {
 		return nil
+	}
+	// This is the dedicated WireGuard/AmneziaWG bind. Ordinary
+	// proxies and the local Naive relay do not request a fixed writer.
+	p := c.packet
+	if policy, ok := p.socket.broker.policy.(*DesktopLinuxSocketPolicy); ok && p.room != nil && policy.options.receiveTarget(target) > 0 {
+		var supported bool
+		err := raw.Control(func(fd uintptr) {
+			segment, e := unix.GetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_SEGMENT)
+			supported = e == nil && segment == 0
+		})
+		if err == nil && supported {
+			p.room.segment.Store(true)
+		}
 	}
 	return func(packets [][]byte, offset int) error {
 		p := c.packet
@@ -682,6 +696,11 @@ func desktopSendMMsg(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
 // holds the syscall, address and callback state through that retry. Clear
 // every reference before another connection can acquire the vector.
 type desktopWriteVector struct {
+	control [desktopKernelReadWidth / 2]struct {
+		header unix.Cmsghdr
+		stride uint16
+		_      [6]byte
+	}
 	frames            [desktopKernelReadWidth]desktopFixedMessage
 	vec               [desktopKernelReadWidth]unix.Iovec
 	name              [unix.SizeofSockaddrInet6]byte
@@ -735,6 +754,46 @@ func (w *desktopWriteVector) write(raw syscall.RawConn, first, last int) (int, s
 	return w.sent, w.errno, nil
 }
 
+// Build the sendmmsg array from the first unsent datagram. A GSO
+// message gathers equal-size records and at most one shorter final
+// record. No data is copied or resliced outside the caller's payloads.
+// Each message's Iovlen is the exact number of original datagrams.
+func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment bool) int {
+	count, controls := 0, 0
+	for at := first; at < last; {
+		stride := w.vec[at].Len
+		end, total := at+1, stride
+		if segment {
+			for end < last {
+				n := w.vec[end].Len
+				if n > stride || total+n > 65507 {
+					break
+				}
+				total += n
+				end++
+				if n != stride {
+					break
+				}
+			}
+		}
+		h := unix.Msghdr{Name: &w.name[0], Namelen: nameLen, Iov: &w.vec[at], Iovlen: uint64(end - at)}
+		if end > at+1 {
+			control := &w.control[controls]
+			controls++
+			control.header.Level = unix.SOL_UDP
+			control.header.Type = unix.UDP_SEGMENT
+			control.header.SetLen(unix.CmsgLen(2))
+			control.stride = uint16(stride)
+			h.Control = (*byte)(unsafe.Pointer(control))
+			h.SetControllen(unix.CmsgSpace(2))
+		}
+		w.frames[count] = desktopFixedMessage{header: h}
+		count++
+		at = end
+	}
+	return count
+}
+
 // A successful prefix belongs to the kernel even if a later write fails.
 // Resume only from the first unsent record, checking the live grant again
 // after a write wait, a partial send or cancellation.
@@ -765,7 +824,6 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 		}
 		largest = max(largest, len(b)-offset)
 		iov[i] = unix.Iovec{Base: &b[offset], Len: uint64(len(b) - offset)}
-		frames[i].header = unix.Msghdr{Name: &name[0], Namelen: size, Iov: &iov[i], Iovlen: 1}
 	}
 	s := p.socket
 	if !p.connected || s.remote != peer || ctx.Err() != nil {
@@ -790,13 +848,22 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 				return err
 			}
 		}
-		sent, errno, err := v.write(raw, pos, len(packets))
+		segment := p.room != nil && p.room.segment.Load()
+		messages := v.messages(pos, len(packets), size, segment)
+		sent, errno, err := v.write(raw, 0, messages)
 		runtime.KeepAlive(packets)
 		if err != nil {
 			return err
 		}
 		reserved = false
 		if errno != 0 {
+			if sent <= 0 && segment && frames[0].header.Iovlen > 1 &&
+				(errno == unix.EIO || errno == unix.EINVAL || errno == unix.EMSGSIZE || errno == unix.ENOPROTOOPT || errno == unix.EOPNOTSUPP) {
+				// Nothing in this call was submitted. Recheck writability and
+				// ownership and rebuild only the unsent suffix without GSO.
+				p.room.segment.Store(false)
+				continue
+			}
 			if pos == 0 && sent <= 0 && (errno == unix.ENOSYS || errno == unix.EOPNOTSUPP || errno == unix.EPERM) {
 				// Unsupported kernel and no bytes submitted. Use the existing guard
 				// for each record without changing the peer or creating a new socket.
@@ -816,15 +883,23 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 			}
 			return os.NewSyscallError("sendmmsg", errno)
 		}
-		if sent < 1 || sent > len(packets)-pos {
+		if sent < 1 || sent > messages {
 			return io.ErrShortWrite
 		}
-		for i := pos; i < pos+sent; i++ {
-			if frames[i].size != uint32(len(packets[i])-offset) {
+		for _, frame := range frames[:sent] {
+			n := int(frame.header.Iovlen)
+			if n < 1 || n > len(packets)-pos {
 				return io.ErrShortWrite
 			}
+			var expected uint32
+			for _, b := range iov[pos : pos+n] {
+				expected += uint32(b.Len)
+			}
+			if frame.size != expected {
+				return io.ErrShortWrite
+			}
+			pos += n
 		}
-		pos += sent
 	}
 	return nil
 }

@@ -147,3 +147,42 @@ func TestCompositeUnrecognizedChild(t *testing.T) {
 		t.Fatal("cancel did not release")
 	}
 }
+
+func TestCompositeWholeRecord(t *testing.T) {
+	for _, mode := range []string{"ss-v2ray", "split", "max"} {
+		a, b := net.Pipe()
+		r := &testRecordReader{Conn: a, queue: make(chan *buf.Buffer, 2), retired: make(chan struct{})}
+		holder := &ownedStream{Conn: r, stop: func() bool { return true }, release: func(error) {}}
+		stream, _ := compositeStream(t.Context(), "ss-v2ray", holder, b.RemoteAddr())
+		if mode != "ss-v2ray" {
+			owner := &ownedStream{Conn: stream, stop: func() bool { return true }, release: func(error) {}}
+			stream, _ = compositeStream(t.Context(), mode, owner, b.RemoteAddr())
+		}
+		payload := bytes.Repeat([]byte("single record"), 3090)
+		r.queue <- buf.As(payload)
+		close(r.queue)
+		target, ok := stream.(interface {
+			RouterVPNWriteReadyTCP(func(net.Buffers) (int64, error)) (int64, bool, error)
+		})
+		if !ok {
+			t.Fatal(mode, "missing writer")
+		}
+		if err := stream.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		n, used, err := target.RouterVPNWriteReadyTCP(func(data net.Buffers) (int64, error) {
+			if len(data) != 1 || len(data[0]) != len(payload) || &data[0][0] != &payload[0] {
+				t.Fatal(mode, "detached payload")
+			}
+			return int64(len(payload)), nil
+		})
+		if n != int64(len(payload)) || !used || err != nil {
+			t.Fatal(n, used, err)
+		}
+		_ = stream.Close()
+		_ = b.Close()
+		if r.closed.Load() != 1 {
+			t.Fatal(mode, "lost transport owner")
+		}
+	}
+}

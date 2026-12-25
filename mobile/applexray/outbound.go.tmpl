@@ -367,6 +367,17 @@ func (c *streamRay) ReadStreamBatch() (applexray.StreamBatch, error) {
 	return slot, err
 }
 
+// Keep the native Xray MultiBuffer as a vector for the local TCP
+// handoff. ReleaseMulti remains with the existing stream owner.
+func (b *streamBatch) AppendStreamBuffers(v net.Buffers) net.Buffers {
+	for _, part := range b.pending {
+		if part != nil && !part.IsEmpty() {
+			v = append(v, part.Bytes())
+		}
+	}
+	return v
+}
+
 func (b *streamBatch) Take(p []byte) (int, bool) {
 	var n int
 	b.pending, n = xbuf.SplitBytes(b.pending, p)

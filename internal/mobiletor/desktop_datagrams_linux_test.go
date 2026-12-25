@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -1372,5 +1373,236 @@ func TestFixedBudgetSeparateSendBound(t *testing.T) {
 			cancel()
 			s.cancel()
 		}
+	}
+}
+
+// Use the same protected socket setup as a Linux WG or AWG tunnel.
+// The kernel stub below can see both the pre-syscall scatter list and
+// each accepted record. No test peer or outstanding bytes leave loopback.
+func physicalGSOTestSocket(t *testing.T, target netip.AddrPort, options DesktopLinuxSocketOptions) (*desktopSocketPacket, syscall.RawConn) {
+	t.Helper()
+	udp := naiveTestSocket(t)
+	options.BufferTunnelUDP, options.UnwrappedTunnelUDP = true, true
+	options.PressurePeer, options.PhysicalBatchPeer = target, target
+	if options.AWGFastUDP || options.AWGStrongUDP {
+		options.BurstDataPeer = target
+	}
+	policy := &DesktopLinuxSocketPolicy{options: options}
+	c := fixedBurstSocket(t.Context(), policy, udp, udp.LocalAddr().(*net.UDPAddr).AddrPort(), target)
+	p, s := c.packet, c.packet.socket
+	t.Cleanup(s.cancel)
+	policy.owner, policy.capture = s.broker.owner, s.broker.capture
+	s.broker.source = policy
+	policy.current.Store(true)
+	policy.observed.Store(time.Now().UnixMilli())
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.waitWritable = policy.sendReadiness(target, raw)
+	policy.prepareSendRoom(p, raw)
+	if p.room == nil || c.RouterVPNFixedWriter(t.Context(), c, target) == nil {
+		t.Fatal("missing fixed writer")
+	}
+	return p, raw
+}
+
+func TestFixedPhysicalSegmentation(t *testing.T) {
+	for _, o := range []DesktopLinuxSocketOptions{{}, {AWGFastUDP: true}, {AWGStrongUDP: true}, {PQWireGuardUDP: true}, {AWGPQPressure: true}} {
+		peer := netip.MustParseAddrPort("192.0.2.65:12900")
+		p, raw := physicalGSOTestSocket(t, peer, o)
+		payloads := [][]byte{bytes.Repeat([]byte{1}, 1410), bytes.Repeat([]byte{2}, 1410), bytes.Repeat([]byte{3}, 62), bytes.Repeat([]byte{4}, 995), bytes.Repeat([]byte{5}, 995)}
+		calls := 0
+		e := p.sendPhysical(t.Context(), raw, peer, payloads, 2, func(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+			calls++
+			if len(m) != 2 || m[0].header.Iovlen != 3 || m[1].header.Iovlen != 2 {
+				t.Fatalf("missing Linux segmentation, saw %d messages", len(m))
+			}
+			start := 0
+			for i := range m {
+				h := m[i].header
+				if h.Control == nil || h.Controllen != uint64(unix.CmsgSpace(2)) {
+					t.Fatal("missing UDP_SEGMENT")
+				}
+				ctrl, data, rest, err := unix.ParseOneSocketControlMessage(unsafe.Slice(h.Control, h.Controllen))
+				if err != nil || ctrl.Level != unix.SOL_UDP || ctrl.Type != unix.UDP_SEGMENT || len(data) != 2 || len(rest) != 0 || int(binary.NativeEndian.Uint16(data)) != len(payloads[start])-2 {
+					t.Fatal("segment control", err)
+				}
+				for _, v := range unsafe.Slice(h.Iov, h.Iovlen) {
+					if v.Base != &payloads[start][2] || v.Len != uint64(len(payloads[start])-2) {
+						t.Fatal("moved or merged a wire record")
+					}
+					m[i].size += uint32(v.Len)
+					start++
+				}
+			}
+			return len(m), 0
+		})
+		if e != nil || calls != 1 {
+			t.Fatal("submit", e, calls)
+		}
+	}
+}
+
+func TestFixedSegmentedSuffix(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		rejection syscall.Errno
+	}{
+		{"partial", 0}, {"no-checksum", unix.EIO}, {"path-mtu", unix.EINVAL}, {"protocol", unix.ENOPROTOOPT},
+		{"oversize", unix.EMSGSIZE}, {"unsupported", unix.EOPNOTSUPP}, {"again", unix.EAGAIN},
+		{"interrupt", unix.EINTR}, {"busy", unix.ENOBUFS}, {"revoked", 0}, {"short", 0}, {"invalid", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			peer := netip.MustParseAddrPort("192.0.2.80:9988")
+			p, raw := physicalGSOTestSocket(t, peer, DesktopLinuxSocketOptions{AWGPQPressure: true})
+			parts := make([][]byte, 8)
+			for i, size := range []int{83, 83, 82, 1338, 1338, 1011, 1054, 1054} {
+				parts[i] = bytes.Repeat([]byte{byte(i)}, size)
+			}
+			if test.name == "invalid" {
+				parts[7] = nil
+			}
+			calls, received := 0, 0
+			send := func(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				if calls > 5 {
+					t.Fatal("unexpected retry")
+				}
+				accept := len(m)
+				switch calls {
+				case 1:
+					if len(m) != 3 || m[0].header.Iovlen != 3 {
+						t.Fatal("unsegmented prefix", len(m))
+					}
+					accept = 1
+				case 2:
+					if len(m) != 2 || *m[0].header.Iov.Base != 3 {
+						t.Fatal("wrong suffix")
+					}
+					if test.rejection != 0 {
+						return -1, test.rejection
+					}
+				case 3:
+					if test.rejection == unix.EAGAIN || test.rejection == unix.EINTR {
+						if len(m) != 2 {
+							t.Fatal("readiness disabled offload")
+						}
+					} else {
+						if len(m) != 5 {
+							t.Fatal("unsupported grouping not removed")
+						}
+						for _, s := range m {
+							if s.header.Iovlen != 1 || s.header.Control != nil || s.header.Controllen != 0 {
+								t.Fatal("stale control on fallback")
+							}
+						}
+					}
+				}
+				for i := range m[:accept] {
+					h := &m[i].header
+					for _, v := range unsafe.Slice(h.Iov, h.Iovlen) {
+						if received >= len(parts) || *v.Base != byte(received) || v.Len != uint64(len(parts[received])) {
+							t.Fatal("omitted or replayed segment", received)
+						}
+						m[i].size += uint32(v.Len)
+						received++
+					}
+				}
+				if test.name == "revoked" {
+					p.socket.mu.Lock()
+					delete(p.socket.peers, peer)
+					p.socket.mu.Unlock()
+				}
+				if test.name == "short" {
+					m[0].size--
+				}
+				return accept, 0
+			}
+			err := p.sendPhysical(t.Context(), raw, peer, parts, 0, send)
+			switch test.name {
+			case "invalid":
+				if calls != 0 || err == nil {
+					t.Fatal(calls, err)
+				}
+			case "revoked":
+				if calls != 1 || received != 3 || !errors.Is(err, net.ErrClosed) {
+					t.Fatal(calls, received, err)
+				}
+			case "short":
+				if calls != 1 || received != 3 || !errors.Is(err, io.ErrShortWrite) {
+					t.Fatal(calls, received, err)
+				}
+			case "busy":
+				if calls != 2 || received != 3 || !errors.Is(err, unix.ENOBUFS) {
+					t.Fatal(calls, received, err)
+				}
+			default:
+				if err != nil || received != 8 {
+					t.Fatal("suffix", calls, received, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFixedPhysicalKernelSegments(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1", "::1"} {
+		t.Run(addr, func(t *testing.T) {
+			listen := func() *net.UDPConn {
+				c, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(addr)})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			tx, rx := listen(), listen()
+			src, dst := tx.LocalAddr().(*net.UDPAddr).AddrPort(), rx.LocalAddr().(*net.UDPAddr).AddrPort()
+			raw, e := tx.SyscallConn()
+			if e != nil {
+				t.Fatal(e)
+			}
+			c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), tx, src, dst)
+			p := c.packet
+			t.Cleanup(p.socket.cancel)
+			p.room = &desktopSendRoom{available: func() int { return 8 }}
+			p.room.segment.Store(true)
+			input := make([][]byte, 24)
+			for i := range input {
+				size := 1312
+				if i%8 == 3 {
+					size = 107
+				}
+				input[i] = bytes.Repeat([]byte{byte(12 + i)}, size+2)
+			}
+			calls := 0
+			err := p.sendPhysical(t.Context(), raw, dst, input, 2, func(fd uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				if len(m) != 2 || m[0].header.Iovlen != 4 || m[1].header.Iovlen != 4 {
+					t.Fatal("missing segmentation on Linux", len(m))
+				}
+				return desktopSendMMsg(fd, m)
+			})
+			if err != nil || calls != 3 {
+				t.Fatal("submission", err, calls)
+			}
+			var out [2048]byte
+			for index, packet := range input {
+				n, peer, e := rx.ReadFromUDPAddrPort(out[:])
+				if e != nil || peer != src || !bytes.Equal(out[:n], packet[2:]) {
+					t.Fatal("bad delivery", index, n, peer, e)
+				}
+			}
+			if err := rx.SetReadDeadline(time.Now().Add(8 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, e = rx.ReadFromUDPAddrPort(out[:]); !errors.Is(e, os.ErrDeadlineExceeded) {
+				t.Fatal("duplicate suffix", e)
+			}
+		})
 	}
 }

@@ -3,10 +3,14 @@ package routervpnxray
 import (
 	"bytes"
 	"errors"
+	"github.com/sagernet/sing-box/experimental/libbox/routervpn/applexray"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	xbuf "github.com/xtls/xray-core/common/buf"
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 type countedReader struct {
@@ -58,5 +62,78 @@ func TestOwnedTCPSparse(t *testing.T) {
 	defer xbuf.ReleaseMulti(m)
 	if e != nil || r.calls != 1 || len(m) != 1 || string(m[0].Bytes()) != "now" {
 		t.Fatal("sparse frame was delayed", e)
+	}
+}
+
+type tcpPayloadReader struct{ data []byte }
+
+func (r *tcpPayloadReader) ReadMultiBuffer() (xbuf.MultiBuffer, error) {
+	if r.data == nil {
+		return nil, io.EOF
+	}
+	parts := xbuf.MergeBytes(nil, r.data)
+	r.data = nil
+	return parts, nil
+}
+
+type tcpWriteOwner struct {
+	net.Conn
+	writes int
+}
+
+func (c *tcpWriteOwner) Write(p []byte) (int, error) { c.writes++; return c.Conn.Write(p) }
+
+func TestOwnedTCPNativeVectors(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		ln, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer ln.Close()
+		reader, e := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer reader.Close()
+		sink, e := ln.AcceptTCP()
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer sink.Close()
+		deadline := time.Now().Add(3 * time.Second)
+		if reader.SetDeadline(deadline) != nil || sink.SetDeadline(deadline) != nil {
+			t.Fatal("socket deadline")
+		}
+		a, b := net.Pipe()
+		defer b.Close()
+		payload := bytes.Repeat([]byte("native vector, no dropped tail"), 3213)
+		src := &streamRay{rayConn: &rayConn{Conn: a, stop: func() bool { return true }, cancel: func() {}, release: func() {}}, reader: &tcpPayloadReader{data: payload}}
+		session := applexray.NewStreamConn(t.Context(), src, a.RemoteAddr())
+		defer session.Close()
+		if err := session.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		var readerCount, writerCount int64
+		groups := 0
+		guard := &tcpWriteOwner{Conn: sink}
+		var target io.Writer = guard
+		if plain {
+			target = sink
+		}
+		got := make(chan []byte, 1)
+		go func() { data, _ := io.ReadAll(reader); got <- data }()
+		n, err := bufio.CopyWithCounters(target, session, session, []N.CountFunc{func(n int64) { readerCount += n; groups++ }}, []N.CountFunc{func(n int64) { writerCount += n }}, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+		if err != nil || n != int64(len(payload)) || readerCount != n || writerCount != n {
+			t.Fatal(n, readerCount, writerCount, err)
+		}
+		if sink.CloseWrite() != nil || !bytes.Equal(<-got, payload) {
+			t.Fatal("delivery mismatch")
+		}
+		if plain && groups != 1 {
+			t.Fatal("split complete native vector", groups)
+		}
+		if !plain && (guard.writes == 0 || guard.writes != groups) {
+			t.Fatal("write wrapper bypassed", guard.writes)
+		}
 	}
 }
