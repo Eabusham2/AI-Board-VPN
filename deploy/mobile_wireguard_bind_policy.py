@@ -1184,7 +1184,7 @@ func RouterVPNWithPhysicalSSBurst(ctx context.Context) context.Context {
 )
 
 
-def patch(source):
+def _receive_capacity(source):
     original = source
     installed = 'RouterVPNWithPhysicalSSBurst' in source
     if installed:
@@ -1199,6 +1199,77 @@ def patch(source):
         source = source.replace(old, new, 1)
     if installed and original != source:
         raise ValueError('Changed WireGuard receive capacity')
+    return source
+
+
+# Accept the complete prior physical projection on upgrade. The
+# underlying bind policy still validates the unmodified dependency.
+_PHYSICAL_SEND_GROUPS = (
+    ('''	var writeReady func([][]byte, int) error
+	if grant, ok := udpConn.PacketConn.(*routerVPNPhysicalPacket); ok && destination == c.connectAddr && len(bufs) > 1 && len(bufs) <= c.BatchSize() {
+		writeReady = grant.writeReady
+	}''',
+     '''	var writeReady func([][]byte, int) error
+	var writeWidth int
+	if grant, ok := udpConn.PacketConn.(*routerVPNPhysicalPacket); ok && grant.writeReady != nil &&
+		destination == c.connectAddr && len(bufs) > 1 && len(bufs) <= conn.IdealBatchSize {
+		// InputPackets forms send groups up to IdealBatchSize. The
+		// protected reader's smaller capacity is a per-call limit only.
+		writeWidth = c.BatchSize()
+		if writeWidth >= 3 {
+			if offset < 0 {
+				return errors.New("invalid WireGuard physical offset")
+			}
+			for _, b := range bufs {
+				if len(b) <= offset || len(b)-offset > 65507 {
+					return errors.New("invalid WireGuard physical datagram")
+				}
+			}
+			writeReady = grant.writeReady
+		}
+	}'''),
+    ('''	if writeReady != nil {
+		if err = writeReady(bufs, offset); err != nil {
+			udpConn.Close()
+		}
+		return err
+	}''',
+     '''	if writeReady != nil {
+		// Preserve order and leave at least two datagrams for the
+		// final call. Never submit an accepted prefix a second time.
+		for len(bufs) != 0 {
+			if err := g.ctx.Err(); err != nil {
+				return errors.Join(net.ErrClosed, err)
+			}
+			n := min(len(bufs), writeWidth)
+			if len(bufs)-n == 1 {
+				n--
+			}
+			if err = writeReady(bufs[:n:n], offset); err != nil {
+				udpConn.Close()
+				return err
+			}
+			bufs = bufs[n:]
+		}
+		return nil
+	}'''),
+)
+
+def patch(source):
+    original = source
+    installed = 'var writeWidth int' in source
+    if installed:
+        for old, new in reversed(_PHYSICAL_SEND_GROUPS):
+            if source.count(new) != 1:
+                raise ValueError('Incomplete WireGuard physical send group')
+            source = source.replace(new, old, 1)
+    source = _receive_capacity(source)
+    for old, new in _PHYSICAL_SEND_GROUPS:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected WireGuard physical send group input')
+        source = source.replace(old, new, 1)
+    if installed and original != source:
+        raise ValueError('Changed WireGuard physical send group')
     return source
 
 

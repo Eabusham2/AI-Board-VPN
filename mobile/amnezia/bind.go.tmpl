@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	awgconn "github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -19,15 +20,16 @@ import (
 // A client bind dials only the captured peer through the existing protected
 // platform/entry dialer. It exposes no OS listener, hostname lookup or fallback.
 type peerBind struct {
-	ordered    bool
-	ctx        context.Context
-	dialer     N.Dialer
-	target     netip.AddrPort
-	mu         sync.Mutex
-	generation uint64
-	conn       net.Conn
-	writeReady func([][]byte, int) error
-	cancel     context.CancelFunc
+	ordered     bool
+	ctx         context.Context
+	dialer      N.Dialer
+	target      netip.AddrPort
+	mu          sync.Mutex
+	generation  uint64
+	conn        net.Conn
+	writeReady  func([][]byte, int) error
+	outputWidth *atomic.Int32
+	cancel      context.CancelFunc
 }
 
 var _ awgconn.Bind = (*peerBind)(nil)
@@ -82,6 +84,11 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			RouterVPNFixedWriter(context.Context, net.Conn, netip.AddrPort) func([][]byte, int) error
 		}); ok {
 			b.writeReady = owner.RouterVPNFixedWriter(ctx, c, b.target)
+			// Publish only the width that this exact socket can send.
+			// A read capability alone does not authorize a grouped write.
+			if b.writeReady != nil && b.outputWidth != nil {
+				b.outputWidth.Store(int32(min(b.BatchSize(), readyStreamLimit)))
+			}
 		}
 	}
 	// The target is fixed for the lifetime of this protected dial. Box the
@@ -155,6 +162,9 @@ func (b *peerBind) Close() error {
 	c, cancel := b.conn, b.cancel
 	b.conn = nil
 	b.writeReady = nil
+	if b.outputWidth != nil {
+		b.outputWidth.Store(0)
+	}
 	b.cancel = nil
 	b.mu.Unlock()
 	if cancel != nil {

@@ -21,9 +21,9 @@ SUITES = [
     ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),
      '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits|TestDesktopSplitResume)$', 8),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
-     '^TestRouterVPNLoan', 6),
+     '^TestRouterVPNLoan', 7),
     ('./transport/wireguard', 'transport/wireguard', ('port',),
-     '^TestDesktopPortReady', 3),
+     '^TestDesktopPortReady', 4),
     ('github.com/sagernet/wireguard-go/device', 'routervpn-patched-wireguard/device', ('queue',),
      '^TestRouterVPNReadyReturn', 3),
 ]

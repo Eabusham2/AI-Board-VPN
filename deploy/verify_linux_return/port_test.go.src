@@ -2,6 +2,11 @@ package wireguard
 
 import (
 	"context"
+	"errors"
+	"github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
+	"io"
+	"net"
 	"net/netip"
 	"testing"
 
@@ -119,5 +124,76 @@ func TestDesktopPortReadyPhysical(t *testing.T) {
 	b := &ClientBind{ctx: RouterVPNWithDirectReceive(root), isConnect: true, connectAddr: private}
 	if b.BatchSize() != 4 {
 		t.Fatal("changed protected relay contract")
+	}
+}
+
+type fixedPortProbe struct {
+	net.Conn
+	calls int
+}
+
+func (p *fixedPortProbe) Write(b []byte) (int, error) { p.calls++; return len(b), nil }
+func (p *fixedPortProbe) Close() error                { return nil }
+func TestDesktopPortReadyPhysicalSend(t *testing.T) {
+	for _, count := range []int{25, 2, 24, 47, 48, 49, 128} {
+		for _, fail := range []string{"", "invalid", "cancel", "rejected"} {
+			ctx, cancel := context.WithCancel(RouterVPNWithPhysicalBurst(RouterVPNWithPhysicalPackets(t.Context())))
+			dst := netip.MustParseAddrPort("192.0.2.201:3777")
+			probe := new(fixedPortProbe)
+			raw := bufio.NewUnbindPacketConnWithAddr(probe, M.SocksaddrFromNetIP(dst)).(*bufio.UnbindPacketConn)
+			sent, groups := 0, 0
+			grant := &routerVPNPhysicalPacket{UnbindPacketConn: raw, writeReady: func(v [][]byte, offset int) error {
+				if len(v) < 2 || len(v) > 24 || offset != 2 {
+					t.Fatalf("bad writer group: %d/%d", len(v), offset)
+				}
+				groups++
+				if fail == "rejected" && groups == 2 {
+					return io.ErrClosedPipe
+				}
+				for _, wire := range v {
+					if len(wire) != 7 || wire[2] != byte(sent) || wire[3] != 1 || wire[4] != 2 || wire[5] != 3 || wire[6] != byte(sent) {
+						t.Fatalf("altered packet or prefix replay at %d", sent)
+					}
+					sent++
+				}
+				if fail == "cancel" {
+					cancel()
+				}
+				return nil
+			}}
+			w := &wireConn{PacketConn: grant, conn: probe, done: make(chan struct{})}
+			gen := &clientBindGeneration{ctx: ctx, cancel: cancel, conn: w}
+			bind := &ClientBind{ctx: ctx, isConnect: true, connectAddr: dst, generation: gen, reserved: [3]byte{1, 2, 3}}
+			packets := make([][]byte, count)
+			for i := range packets {
+				packets[i] = []byte{42, 43, byte(i), 0, 0, 0, byte(i)}
+			}
+			if fail == "invalid" {
+				packets[count-1] = packets[count-1][:2]
+			}
+			err := bind.Send(packets, remoteEndpoint(dst), 2)
+			cancel()
+			if probe.calls != 0 {
+				t.Fatalf("%d-packet physical group fell through to %d scalar sends", count, probe.calls)
+			}
+			switch {
+			case fail == "invalid":
+				if err == nil || groups != 0 {
+					t.Fatal("invalid suffix reached the socket")
+				}
+			case fail == "cancel" && count > 24:
+				if err == nil || groups != 1 {
+					t.Fatal("sent through canceled generation")
+				}
+			case fail == "rejected" && count > 24:
+				if !errors.Is(err, io.ErrClosedPipe) || groups != 2 || sent > 24 {
+					t.Fatal("failed group was replayed")
+				}
+			default:
+				if err != nil || sent != count || groups != (count+23)/24 {
+					t.Fatal("incomplete write", sent, groups, err)
+				}
+			}
+		}
 	}
 }

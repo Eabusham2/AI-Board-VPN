@@ -107,7 +107,7 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	e.stack = wrapTun(stack)
-	e.bind = &peerBind{ctx: ctx, dialer: owned, target: runtime.Remote}
+	e.bind = &peerBind{ctx: ctx, dialer: owned, target: runtime.Remote, outputWidth: &e.stack.outputWidth}
 	if ready, ok := stack.(interface{ RouterVPNOrderedFrames() bool }); ok {
 		e.bind.ordered = ready.RouterVPNOrderedFrames()
 	}

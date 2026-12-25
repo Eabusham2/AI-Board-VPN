@@ -7,6 +7,8 @@ import (
 	"errors"
 	wg "github.com/sagernet/sing-box/transport/wireguard"
 	"github.com/sagernet/sing-tun"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"net"
 	"net/netip"
 	"runtime"
@@ -317,5 +319,113 @@ func TestRouterVPNLoanPhysical(t *testing.T) {
 	b := &peerBind{ctx: WithPhysicalBurst(bare), ordered: true, target: peer}
 	if b.BatchSize() != peerReceiveLimit {
 		t.Fatal("changed ordered carrier contract")
+	}
+}
+
+type outputProbeDevice struct{ fakeIncoming }
+
+func (*outputProbeDevice) MTU() (int, error) { return 1400, nil }
+
+type outputProbeConn struct {
+	net.Conn
+	allow bool
+	ready int
+}
+
+func (c *outputProbeConn) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, int) error {
+	if exact != c || !c.allow {
+		return nil
+	}
+	return func(packets [][]byte, offset int) error {
+		if ctx.Err() != nil || offset != 0 {
+			return net.ErrClosed
+		}
+		c.ready += len(packets)
+		return nil
+	}
+}
+
+type outputProbeDialer struct {
+	N.Dialer
+	socket net.Conn
+}
+
+func (d *outputProbeDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return d.socket, nil
+}
+func TestRouterVPNLoanQueuedPhysical(t *testing.T) {
+	for _, width := range []int{4, 8, 24} {
+		for _, ready := range []bool{true, false} {
+			ctx := WithPhysicalReceive(t.Context())
+			switch width {
+			case 8:
+				ctx = WithPhysicalSSBurst(ctx)
+			case 24:
+				ctx = WithPhysicalBurst(ctx)
+			}
+			x, y := net.Pipe()
+			defer y.Close()
+			raw := &outputProbeConn{Conn: x, allow: ready}
+			peer := netip.MustParseAddrPort("192.0.2.201:3030")
+			tun := &nativeTun{Device: new(outputProbeDevice), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+			if err := tun.configuredPadding(32); err != nil {
+				t.Fatal(err)
+			}
+			b := &peerBind{ctx: ctx, dialer: &outputProbeDialer{socket: raw}, target: peer}
+			b.outputWidth = &tun.outputWidth
+			if _, _, err := b.Open(0); err != nil {
+				t.Fatal(err)
+			}
+			packets := make([][]byte, 10)
+			for i := range packets {
+				p := make([]byte, 64)
+				p[0] = 0x45
+				p[48] = byte(i)
+				packets[i] = p
+			}
+			if e := tun.inject(packets, ctx.Done()); e != nil {
+				t.Fatal(e)
+			}
+			slots := make([][]byte, b.BatchSize())
+			sizes := make([]int, len(slots))
+			for i := range slots {
+				slots[i] = make([]byte, 1520)
+			}
+			want := 1
+			if ready {
+				want = min(width, readyStreamLimit)
+			}
+			first := true
+			for seen := 0; seen < len(packets); {
+				n, err := tun.Read(slots, sizes, 48)
+				if err != nil || n != min(want, len(packets)-seen) {
+					t.Fatalf("ready bind %d got %d queued packets instead of %d: %v", width, n, want, err)
+				}
+				for i := 0; i < n; i++ {
+					if sizes[i] != 64 || slots[i][96] != byte(seen+i) {
+						t.Fatal("wrong padding offset or packet order")
+					}
+				}
+				if first && n > 1 {
+					if e := b.Send(slots[:n], peerEndpoint(peer)); e != nil || raw.ready != n {
+						t.Fatal("physical batch bypassed", e)
+					}
+				}
+				first = false
+				seen += n
+			}
+			if err := b.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if e := tun.inject(packets[:2], ctx.Done()); e != nil {
+				t.Fatal(e)
+			}
+			if n, e := tun.Read(slots, sizes, 48); n != 1 || e != nil {
+				t.Fatal("stale sender eligibility", n, e)
+			}
+			for len(tun.output) != 0 {
+				tun.releaseOutput(<-tun.output)
+			}
+		}
 	}
 }
