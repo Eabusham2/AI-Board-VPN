@@ -447,7 +447,11 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 		count := 0
 		bytesReady := 0
 		for r.head < r.end && count < width && left > 0 {
-			if width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes {
+			// The target sizes the fetch, not an already received GRO
+			// record. Finish its remaining segments before starting another
+			// record. The caller's slot bound and peer limit still apply.
+			if width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes &&
+				(r.gro == nil || r.gro.offset == 0) {
 				break
 			}
 			left--

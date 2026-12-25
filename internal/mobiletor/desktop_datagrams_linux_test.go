@@ -1606,3 +1606,55 @@ func TestFixedPhysicalKernelSegments(t *testing.T) {
 		})
 	}
 }
+
+// A per-path fetch target is not a packet boundary. Like the original
+// Linux bind, finish a GRO record that is already in hand when the
+// caller can take it. A short final segment must stay a short segment.
+func TestCompleteCapturedGRORecord(t *testing.T) {
+	for _, budget := range []int{16 << 10, 20 << 10, 24 << 10} {
+		c, r, udp, source := fixedTransfer(t)
+		defer c.packet.socket.cancel()
+		r.gro = new(desktopUDPGRO)
+		r.targetBytes = budget
+		native := int(budget/1360) + 2
+		reads := 0
+		source.load = func() error {
+			reads++
+			r.limit = 2
+			r.group(true)
+			r.frames[0].size = uint32((native-1)*1360 + 53)
+			r.frames[1].size = 97
+			for k := 0; k < native; k++ {
+				r.record(0)[1360*k] = byte(k + 1)
+			}
+			r.record(1)[0] = 222
+			ctl := segmentControl(unix.UDP_GRO, 4, 1360)
+			copy(r.gro.control[0][:], ctl)
+			r.frames[0].header.SetControllen(len(ctl))
+			r.frames[1].header.SetControllen(0)
+			return nil
+		}
+		var out [desktopFetchLimit][]byte
+		var sizes [desktopFetchLimit]int
+		for k := range out {
+			out[k] = make([]byte, 65535)
+		}
+		n, e := r.read(t.Context(), c.packet, udp, out[:], sizes[:])
+		if e != nil || n != native || reads != 1 {
+			t.Fatalf("cut a received GRO record at the byte target: budget=%d n=%d want=%d reads=%d err=%v", budget, n, native, reads, e)
+		}
+		for k := range n {
+			expected := 1360
+			if k == n-1 {
+				expected = 53
+			}
+			if sizes[k] != expected || out[k][0] != byte(k+1) {
+				t.Fatal("wrong record", k, sizes[k])
+			}
+		}
+		if n, e = r.read(t.Context(), c.packet, udp, out[:], sizes[:]); e != nil || n != 1 || reads != 1 || sizes[0] != 97 || out[0][0] != 222 {
+			t.Fatal("read past the next boundary", n, reads, e)
+		}
+		fixedCheckClean(t, r)
+	}
+}
