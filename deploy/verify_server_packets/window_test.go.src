@@ -1,0 +1,276 @@
+package listener
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"github.com/sagernet/sing/common/buf"
+	sBufio "github.com/sagernet/sing/common/bufio"
+	M "github.com/sagernet/sing/common/metadata"
+	"golang.org/x/sys/unix"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type ssBufferCredit struct {
+	syscall.RawConn
+	window      *ssReadyWindow
+	calls, fail int
+}
+
+func (c *ssBufferCredit) Write(f func(uintptr) bool) error {
+	c.calls++
+	if c.calls == c.fail {
+		return os.ErrDeadlineExceeded
+	}
+	c.window.remaining = 2 * (4096 + 2*1400)
+	return nil
+}
+
+type ssConsume struct {
+	indices []int
+	calls   int
+	fail    int
+}
+
+func (w *ssConsume) WritePacketBatch(frames []*buf.Buffer, peers []M.Socksaddr) error {
+	defer buf.ReleaseMulti(frames)
+	w.calls++
+	for i, b := range frames {
+		if len(peers) != len(frames) || int(b.Bytes()[0]) != int(peers[i].Port)-4000 {
+			return os.ErrInvalid
+		}
+		w.indices = append(w.indices, int(b.Bytes()[0]))
+	}
+	if w.calls == w.fail {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+func ssTestPackets(n int) ([]*buf.Buffer, []M.Socksaddr) {
+	v := make([]*buf.Buffer, n)
+	peers := make([]M.Socksaddr, n)
+	for i := range v {
+		v[i] = buf.NewSize(1400)
+		v[i].Extend(1400)[0] = byte(i)
+		peers[i] = M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), uint16(4000+i))
+	}
+	return v, peers
+}
+func TestSSOutputOwnership(t *testing.T) {
+	for _, want := range []struct {
+		label       string
+		admit, send int
+		indices     []int
+		failure     error
+		calls       int
+	}{
+		{"complete", 0, 0, []int{0, 1, 2, 3, 4}, nil, 3},
+		{"poll-deadline", 2, 0, []int{0, 1}, os.ErrDeadlineExceeded, 2},
+		{"write-failed", 0, 2, []int{0, 1, 2, 3}, io.ErrClosedPipe, 2},
+	} {
+		w := &ssConsume{fail: want.send}
+		k := &ssBufferCredit{fail: want.admit}
+		p := &ssReadyWindow{raw: k, output: w}
+		k.window = p
+		frames, peers := ssTestPackets(5)
+		err := p.WritePacketBatch(frames, peers)
+		if !errors.Is(err, want.failure) || k.calls != want.calls || !reflect.DeepEqual(w.indices, want.indices) {
+			t.Fatal(want.label, err, k.calls, w.indices)
+		}
+	}
+}
+func TestSSOutputKernel(t *testing.T) {
+	a, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	b, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer b.Close()
+	if e = a.SetWriteBuffer(8192); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.SetReadBuffer(1 << 20); e != nil {
+		t.Fatal(e)
+	}
+	writer := ssPacketWriter(a, sBufio.NewPacketBatchWriter(sBufio.NewPacketConn(a)))
+	deadline := time.Now().Add(2 * time.Second)
+	b.SetReadDeadline(deadline)
+	a.SetWriteDeadline(deadline)
+	for i := 0; i < 4; i++ {
+		frames, peers := ssTestPackets(24)
+		for j := range peers {
+			peers[j] = M.SocksaddrFromNet(b.LocalAddr())
+		}
+		if e := writer.WritePacketBatch(frames, peers); e != nil {
+			t.Fatal(e)
+		}
+		data := make([]byte, 1500)
+		for j := range frames {
+			n, remote, e := b.ReadFromUDPAddrPort(data)
+			if e != nil || n != 1400 || int(data[0]) != j || remote != a.LocalAddr().(*net.UDPAddr).AddrPort() {
+				t.Fatal(j, n, e)
+			}
+		}
+	}
+	a.Close()
+	frames, peers := ssTestPackets(8)
+	if writer.WritePacketBatch(frames, peers) == nil {
+		t.Fatal("accepted after shutdown")
+	}
+}
+
+func ssSocketCounters(t *testing.T) map[string]int {
+	data, err := os.ReadFile("/proc/net/snmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var udp []string
+	r := map[string]int{}
+	for _, l := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(l, "Udp:") {
+			continue
+		}
+		parts := strings.Fields(l)
+		if udp == nil {
+			udp = parts
+			continue
+		}
+		for i := 1; i < len(parts); i++ {
+			r[udp[i]], err = strconv.Atoi(parts[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, ok := r["SndbufErrors"]; !ok {
+		t.Fatal("no socket errors counter")
+	}
+	return r
+}
+
+// The verifier starts this test inside a disposable, rate-limited
+// loopback namespace. No interface on the board or the host is modified.
+func TestSSOutputBackpressure(t *testing.T) {
+	if os.Getenv("ROUTERVPN_PRIVATE_QUEUE_CHECK") != "isolated-loopback" {
+		t.Skip("requires the isolated verifier")
+	}
+	self, e := os.Stat("/proc/self/ns/net")
+	if e != nil {
+		t.Fatal(e)
+	}
+	init, e := os.Stat("/proc/1/ns/net")
+	if e != nil || os.SameFile(self, init) {
+		t.Fatal("not an isolated network namespace")
+	}
+	nics, e := net.Interfaces()
+	if e != nil || len(nics) != 1 || nics[0].Name != "lo" {
+		t.Fatal("expected only the temporary loopback device")
+	}
+	var hits int
+	makeSocket := func() *net.UDPConn {
+		c, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	for _, cap := range []int{106496, 16384} {
+		for _, budget := range []bool{false, true, true, false} {
+			tx, rx := makeSocket(), makeSocket()
+			if tx.SetWriteBuffer(cap) != nil || rx.SetReadBuffer(1048576) != nil {
+				t.Fatal("grants")
+			}
+			raw, e := rx.SyscallConn()
+			if e != nil {
+				t.Fatal(e)
+			}
+			var room int
+			if raw.Control(func(fd uintptr) {
+				room, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+				if room < 8<<20 {
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 5<<20)
+					room, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+				}
+			}) != nil || room < 8<<20 {
+				t.Fatal("insufficient private receiver grant", room)
+			}
+			until := time.Now().Add(7 * time.Second)
+			if tx.SetWriteDeadline(until) != nil || rx.SetReadDeadline(until) != nil {
+				t.Fatal("timeouts")
+			}
+			dst := M.SocksaddrFromNet(rx.LocalAddr())
+			writer := sBufio.NewPacketBatchWriter(sBufio.NewPacketConn(tx))
+			if budget {
+				writer = ssPacketWriter(tx, writer)
+			}
+			const batches = 12
+			const count = udpOutputBatchSize
+			before := ssSocketCounters(t)
+			started := time.Now()
+			done := make(chan error, 1)
+			go func() {
+				p := make([]byte, 1600)
+				for seq := 0; seq < count*batches; seq++ {
+					n, peer, e := rx.ReadFromUDPAddrPort(p)
+					if e != nil || n != 1400 || peer != tx.LocalAddr().(*net.UDPAddr).AddrPort() || p[0] != byte(seq>>8) || p[1] != byte(seq) || !bytes.Equal(p[2:6], []byte{1, 2, 3, 4}) {
+						done <- fmt.Errorf("sequence %d got %d len %d: %v", seq, int(p[0])*256+int(p[1]), n, e)
+						return
+					}
+				}
+				done <- nil
+			}()
+			for i := 0; i < batches; i++ {
+				frames := make([]*buf.Buffer, count)
+				targets := make([]M.Socksaddr, count)
+				for j := range frames {
+					seq := i*count + j
+					b := buf.NewSize(1400)
+					payload := b.Extend(1400)
+					clear(payload)
+					copy(payload, []byte{byte(seq >> 8), byte(seq), 1, 2, 3, 4})
+					frames[j] = b
+					targets[j] = dst
+				}
+				if e := writer.WritePacketBatch(frames, targets); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if e := <-done; e != nil {
+				t.Fatal(e, ssSocketCounters(t), before)
+			}
+			dt := time.Since(started)
+			after := ssSocketCounters(t)
+			txErrors := after["SndbufErrors"] - before["SndbufErrors"]
+			rxerr := after["RcvbufErrors"] - before["RcvbufErrors"]
+			t.Logf("burst cap_request=%d guard=%v count=%d tx=%d rx=%d micros=%d", cap, budget, batches*count, txErrors, rxerr, dt.Microseconds())
+			if budget && txErrors != 0 {
+				t.Fatal("guarded send exhausted UDP space", txErrors)
+			}
+			if !budget {
+				hits += txErrors
+			}
+			if rxerr != 0 || after["InDatagrams"]-before["InDatagrams"] != batches*count {
+				t.Fatal("UDP delivery")
+			}
+			tx.Close()
+			rx.Close()
+		}
+	}
+	if hits == 0 {
+		t.Fatal("unrestricted comparison did not exercise send-buffer pressure")
+	}
+}

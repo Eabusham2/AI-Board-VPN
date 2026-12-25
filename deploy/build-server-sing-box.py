@@ -228,6 +228,11 @@ type Router struct {'''),
 	}'''),
         ),
         'common/listener/listener_udp.go': (
+            ('	"github.com/sagernet/sing-box/common/redir"', '\t"github.com/sagernet/sing-box/common/redir"\n\t"golang.org/x/sys/unix"'),
+            ('	batchWriter := sBufio.NewPacketBatchWriter(packetConn)', '''	batchWriter := sBufio.NewPacketBatchWriter(packetConn)
+	if l.ssReplies != nil {
+		batchWriter = ssPacketWriter(l.udpConn, batchWriter)
+	}'''),
             ('''func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {''',
              '''// Only the tagged single-user SS2022 UDP listener uses this option.
 // Size its persistent receive queue in the listener's namespace before
@@ -300,7 +305,89 @@ func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 				l.releasePacketOutbound()
 			}'''),
             ('''type packetWriter Listener''',
-             '''// Keep one FIFO and its existing batched sender. Backpressure stays in the
+             '''// Restrict admission to the SS2022 reply loop. It has one ordered writer.
+// A whole 128-entry vector can exceed a Linux UDP send grant even when the
+// first packet fits. Recheck kernel writability only after spending the
+// conservative allowance, never wait for another packet or alter the grant.
+type ssReadyWindow struct {
+	raw       syscall.RawConn
+	output    N.PacketBatchWriter
+	remaining int
+	disabled  bool
+}
+
+func ssPacketWriter(conn *net.UDPConn, writer N.PacketBatchWriter) N.PacketBatchWriter {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return writer
+	}
+	return &ssReadyWindow{raw: raw, output: writer}
+}
+
+func (w *ssReadyWindow) room(fd uintptr) bool {
+	fds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+	for {
+		n, err := unix.Poll(fds[:], 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			w.disabled = true
+			return true
+		}
+		if n == 0 {
+			return false
+		}
+		if fds[0].Revents&unix.POLLOUT == 0 {
+			w.remaining = 1
+			return true
+		}
+		grant, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+		if err != nil || grant <= 1 {
+			w.disabled = true
+			return true
+		}
+		w.remaining = grant / 2
+		return true
+	}
+}
+
+func (w *ssReadyWindow) WritePacketBatch(frames []*buf.Buffer, peers []M.Socksaddr) error {
+	if len(frames) == 0 || len(frames) != len(peers) {
+		buf.ReleaseMulti(frames)
+		return os.ErrInvalid
+	}
+	for len(frames) > 0 {
+		if !w.disabled && w.remaining < 4096+2*frames[0].Len() {
+			if err := w.raw.Write(w.room); err != nil {
+				buf.ReleaseMulti(frames)
+				return err
+			}
+		}
+		if w.disabled {
+			return w.output.WritePacketBatch(frames, peers)
+		}
+		count := 0
+		for _, frame := range frames {
+			cost := 4096 + 2*frame.Len()
+			if count > 0 && cost > w.remaining {
+				break
+			}
+			w.remaining -= cost
+			count++
+		}
+		// An admitted vector belongs to the underlying batch writer, even on
+		// failure. Only unsent entries remain ours. Never retry a sent prefix.
+		if err := w.output.WritePacketBatch(frames[:count:count], peers[:count:count]); err != nil {
+			buf.ReleaseMulti(frames[count:])
+			return err
+		}
+		frames, peers = frames[count:], peers[count:]
+	}
+	return nil
+}
+
+// Keep one FIFO and its existing batched sender. Backpressure stays in the
 // caller, so cipher state and packet counters remain ordered. A temporary
 // stall must not return a deadline error and tear down the UDP association.
 type ssReplyWriter struct {
