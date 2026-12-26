@@ -19,6 +19,8 @@ import (
 )
 
 // Run go test . in the pinned work directory produced by build-naive-caddy.py.
+// Linux HTTP/2 socket limits use the same pinned work directory.
+// go test -run '^TestRouterVPNHTTP2UnsentLimit$' github.com/caddyserver/caddy/v2/modules/caddyhttp
 // A UDP CONNECT with no response must not keep Caddy alive after the client
 // closes its request or cancels while the first packet is incomplete.
 func TestNaiveUDPSessionEnds(t *testing.T) {

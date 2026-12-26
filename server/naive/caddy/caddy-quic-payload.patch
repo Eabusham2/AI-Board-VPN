@@ -201,7 +201,7 @@
  	for _, f := range s.onShutdownFuncs {
  		server.RegisterOnShutdown(f)
  	}
-@@ -1669,3 +1683,89 @@
+@@ -1669,3 +1683,91 @@
  	}
  	return h3Network, nil
  }
@@ -253,7 +253,9 @@
 +		// Leave room for a complete 64 KiB write and TLS framing at wakeup.
 +		const unsent = 192 << 10
 +		before, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
-+		if err == nil && (before == 0 || before > unsent) {
++		// GetsockoptInt sign-extends the unsigned Linux byte limit.
++		// In particular, an unlimited socket can report -1.
++		if err == nil && (before == 0 || uint32(before) > unsent) {
 +			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, unsent)
 +		}
 +	})
@@ -327,3 +329,93 @@
  		server.ReadTimeout = opts.ReadTimeout
  		server.ReadHeaderTimeout = opts.ReadHeaderTimeout
  		server.ReadIdleTimeout = opts.ReadIdleTimeout
+--- a/modules/caddyhttp/server_test.go
++++ b/modules/caddyhttp/server_test.go
+@@ -6,0 +7 @@
++	"crypto/tls"
+@@ -14,0 +16 @@
++	"runtime"
+@@ -25,0 +28 @@
++	"golang.org/x/sys/unix"
+@@ -1874,0 +1878,81 @@
++
++// The Linux option is an unsigned 32-bit byte count, even on a 64-bit machine.
++// Exercise a real accepted connection without pre-setting the fresh case.
++func TestRouterVPNHTTP2UnsentLimit(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("Linux TCP write readiness")
++	}
++	for _, tc := range []struct {
++		name  string
++		limit int
++	}{
++		{"fresh", 0}, {"inherit", 0}, {"smaller", 32 << 10},
++		{"larger", 320 << 10}, {"unlimited", -1}, {"high-bit", -1 << 31},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++			require.NoError(t, err)
++			defer listener.Close()
++			require.NoError(t, listener.SetDeadline(time.Now().Add(2*time.Second)))
++			client, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
++			require.NoError(t, err)
++			defer client.Close()
++			server, err := listener.AcceptTCP()
++			require.NoError(t, err)
++			defer server.Close()
++
++			read := func(c *net.TCPConn, set bool, limit int) (int, int) {
++				t.Helper()
++				raw, err := c.SyscallConn()
++				require.NoError(t, err)
++				var value, size int
++				controlErr := raw.Control(func(fd uintptr) {
++					if set {
++						err = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, limit)
++					}
++					if err == nil {
++						value, err = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
++					}
++					if err == nil {
++						size, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
++					}
++				})
++				require.NoError(t, controlErr)
++				require.NoError(t, err)
++				return value, size
++			}
++			start, buf := read(server, tc.name != "fresh", tc.limit)
++			if tc.name != "fresh" {
++				require.Equal(t, tc.limit, start)
++			}
++			peer, peerBuf := read(client.(*net.TCPConn), false, 0)
++			ctx := routerVPNHTTP2Context(context.Background(), tls.Server(server, &tls.Config{}))
++			for _, other := range []*http.Request{
++				{Method: "GET", ProtoMajor: 2, TLS: &tls.ConnectionState{NegotiatedProtocol: "h2"}},
++				{Method: "CONNECT", ProtoMajor: 3, TLS: &tls.ConnectionState{NegotiatedProtocol: "h3"}},
++				{Method: "CONNECT", ProtoMajor: 2},
++			} {
++				RouterVPNAdmitHTTP2(other.WithContext(ctx))
++				got, _ := read(server, false, 0)
++				require.Equal(t, start, got)
++			}
++			req := (&http.Request{Method: http.MethodConnect, ProtoMajor: 2, TLS: &tls.ConnectionState{NegotiatedProtocol: "h2"}}).WithContext(ctx)
++			RouterVPNAdmitHTTP2(req)
++			require.True(t, RouterVPNPrivateHTTP2(req))
++			got, gotBuf := read(server, false, 0)
++			want := 192 << 10
++			if start > 0 && start < want {
++				want = start
++			}
++			require.Equal(t, want, got, "wrong write threshold after verified HTTP/2 admission")
++			require.Equal(t, buf, gotBuf, "send buffer changed")
++			got, gotBuf = read(client.(*net.TCPConn), false, 0)
++			require.Equal(t, peer, got)
++			require.Equal(t, peerBuf, gotBuf)
++			read(server, true, 8192)
++			RouterVPNAdmitHTTP2(req)
++			got, _ = read(server, false, 0)
++			require.Equal(t, 8192, got, "a second stream changed the socket again")
++		})
++	}
++}
