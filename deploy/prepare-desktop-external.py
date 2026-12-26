@@ -408,9 +408,60 @@ def prepare_node_capture(vendor):
     path.write_bytes(node_capture_source(path.read_text(encoding='utf-8')))
 
 
+def linux_socket_creator():
+    """Project the authenticated, single-use socket creator before loading transports."""
+    sources = ROOT / 'internal/mobiletor'
+    bodies = []
+
+    def take(name, starts):
+        path = sources/name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Missing original desktop socket policy')
+        contents = path.read_text()
+        for line in starts:
+            anchor = '\n'+line
+            if contents.count(anchor) != 1:
+                raise ValueError('Unexpected socket source boundary '+line)
+            start = contents.index(anchor)+1
+            end = contents.index('\n}', start)+2
+            bodies.append(contents[start:end])
+
+    take('desktop_socket_broker.go', (
+        'type DesktopSocketCapture struct {', 'type DesktopSocketKernelOwner struct {',
+        'type DesktopSocketBinding struct {', 'type DesktopSocketGrant struct {',
+        'type DesktopSocketReceipt struct {', 'func desktopSocketHex(',
+        'func (c DesktopSocketCapture) valid()', 'func (o DesktopSocketKernelOwner) valid()'))
+    take('desktop_socket_source.go', ('type DesktopSocketCreation struct {',))
+    take('desktop_socket_linux_policy.go', (
+        'type DesktopLinuxSocketInterface struct {', 'type DesktopLinuxSocketDestination struct {',
+        'type DesktopLinuxSocketOptions struct {'))
+    take('desktop_socket_linux_socks.go', ('type desktopLinuxSOCKSAssociation struct {',))
+    take('desktop_socket_linux_nft.go', ('type desktopLinuxNFT struct {',))
+    # Only exported fields can appear on the control wire. Do not link the
+    # guardian's private netlink transaction state into the socket creator.
+    bodies[-1] = '\n'.join(line for line in bodies[-1].splitlines()
+                           if not line.startswith(('\ttupleNetlink ', '\tappGrantKey ')))
+    take('desktop_socket_linux_helper.go', (
+        'type desktopLinuxRequest struct {', 'type desktopLinuxReply struct {',
+        'func desktopLinuxHelperChannel(', 'func desktopLinuxSend(',
+        'func desktopLinuxReceive(', 'func desktopLinuxCreator('))
+    source = (sources/'desktop_socket_linux_helper.go').read_text()
+    start = source.index('\nfunc RunDesktopLinuxSocketHelper(')+1
+    end = source.index('\n\tif role != "guardian"', start)
+    bodies.append(source[start:end]+'\n\treturn errors.New("invalid creator role")\n}')
+    projection = '\n\n'.join(bodies)
+    if hashlib.sha256(projection.encode()).hexdigest() != '4b29458593e7b64485d1087280bf7a6f0be035e631818259903d593e0fbf1b07':
+        raise ValueError('Recheck the native socket creator against its guardian before changing their shared protocol')
+    template = ROOT / 'mobile/desktop/socket_creator_linux.go.tmpl'
+    if template.is_symlink() or not template.is_file():
+        raise ValueError('Missing Linux creator entry')
+    return template.read_bytes()+b'\n'+projection.encode()+b'\n'
+
+
 def prepare(vendor, go='go', *, env=None):
     vendor = checked_vendor(vendor)
     RELAY.NAIVE.prepare(vendor)
+    creator = linux_socket_creator()
     pfabi = PFABI.checked_files(ROOT/'internal/mobiletor')
     prepare_desktop_pt(vendor, go, env=env)
     # These pure policy types are shared by the Box's external and Tor proof
@@ -433,6 +484,7 @@ def prepare(vendor, go='go', *, env=None):
         write(vendor, 'routervpn_tor_padding'+('_test' if name.endswith('_test.go') else '')+'.go',
               (ROOT/'mobile/toroutbound'/(name+'.tmpl')).read_bytes())
     MTU.prepare(vendor, mobile=False)
+    write(vendor, 'cmd/sing-box/internal/socketcreator/creator_linux.go', creator)
     DESKTOP_MTU.prepare(vendor)
     STRATEGY.prepare(vendor, mobile=False)
     NODE_CHAIN.prepare(vendor, mobile=False)

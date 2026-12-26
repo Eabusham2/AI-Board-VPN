@@ -5,6 +5,8 @@ package main
 import (
 	"errors"
 
+	// Initialize the isolated one-shot socket role before transport plugins.
+	_ "github.com/sagernet/sing-box/cmd/sing-box/internal/socketcreator"
 	"github.com/sagernet/sing-box/routervpn/mobiletor"
 	"github.com/spf13/cobra"
 )

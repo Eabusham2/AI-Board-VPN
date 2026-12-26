@@ -1,0 +1,41 @@
+//go:build linux && !android
+
+// Package socketcreator serves only the native Linux executable.
+// The builder supplies the guardian’s own request types and channel checks.
+package socketcreator
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"syscall"
+	"time"
+)
+
+func init() {
+	// The guardian launches exactly this unprivileged child with a fixed
+	// environment. Every other invocation follows normal initialization.
+	if len(os.Args) != 3 || os.Args[0] != "/proc/self/exe" ||
+		os.Args[1] != "routervpn-owned-socket-helper" || os.Args[2] != "creator" ||
+		os.Getuid() == 0 || os.Getuid() != os.Geteuid() || os.Getgid() != os.Getuid() ||
+		os.Getgid() != os.Getegid() {
+		return
+	}
+	env := os.Environ()
+	if len(env) != 3 || env[0] != "PATH=/usr/sbin:/usr/bin:/sbin:/bin" ||
+		env[1] != "LC_ALL=C" || env[2] != "GORACE=atexit_sleep_ms=0" {
+		return
+	}
+	// Arguments select initialization only. The original inherited channel,
+	// parent credentials and request validation still authorize the operation.
+	if RunDesktopLinuxSocketHelper("creator") != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
