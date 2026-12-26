@@ -494,25 +494,158 @@ BURST_QUIC['patches']['sys_conn.go'] += (
 )
 
 
+# A protected connection has no OOB descriptor. Keep a kernel receive
+# group together only when its owner explicitly admits the exact peer.
+_PRE_LISTENER_QUIC = BURST_QUIC
+BURST_QUIC = HY2.OWNER.previous_module_copy(_PRE_LISTENER_QUIC)
+BURST_QUIC['guards']['transport.go'] = 'f335ca1945ccebf0248ba36d9292377098d3813a'
+BURST_QUIC['patches']['transport.go'] = (
+    ('	"github.com/sagernet/quic-go/internal/protocol"',
+     '''	"github.com/sagernet/quic-go/internal/monotime"
+	"github.com/sagernet/quic-go/internal/protocol"'''),
+    ('''func (t *Transport) listen(conn rawConn) {
+	for {''', '''// The listener alone owns these immediately available packets. A batch
+// never survives listener exit and does not replace the transport socket.
+type routerVPNReceiveGroup struct {
+	*basicConnectedConn
+	read      func([][]byte, []int) (int, error)
+	current   func() error
+	buffers   [8]*packetBuffer
+	wire      [8][]byte
+	sizes     [8]int
+	next, end int
+}
+
+func routerVPNListenReader(conn rawConn) (rawConn, *routerVPNReceiveGroup) {
+	upstream := conn
+	transform, masked := conn.(*packetTransformConn)
+	if masked {
+		upstream = transform.rawConn
+	}
+	basic, ok := upstream.(*basicConnectedConn)
+	if !ok {
+		return conn, nil
+	}
+	owner, ok := basic.Conn.(interface {
+		RouterVPNQUICReadBatch(net.Conn) (func([][]byte, []int) (int, error), func() error)
+	})
+	if !ok {
+		return conn, nil
+	}
+	read, current := owner.RouterVPNQUICReadBatch(basic.Conn)
+	if read == nil || current == nil {
+		return conn, nil
+	}
+	group := &routerVPNReceiveGroup{basicConnectedConn: basic, read: read, current: current}
+	if masked {
+		// Keep the original decoder, per-datagram accounting, short-packet
+		// rejection and wire size. The writer keeps using the original socket.
+		replica := *transform
+		replica.rawConn = group
+		return &replica, group
+	}
+	return group, group
+}
+
+func (r *routerVPNReceiveGroup) release() {
+	for i, b := range r.buffers {
+		if b != nil {
+			clear(b.Data)
+			b.Release()
+			r.buffers[i] = nil
+			r.wire[i] = nil
+		}
+	}
+}
+
+func (r *routerVPNReceiveGroup) ReadPacket() (receivedPacket, error) {
+	if r.next == r.end {
+		for i, b := range r.buffers {
+			if b == nil {
+				b = connectedReadBuffer(r.packetReadSize)
+				r.buffers[i], r.wire[i] = b, b.Data
+			}
+		}
+		clear(r.sizes[:])
+		n, err := r.read(r.wire[:], r.sizes[:])
+		if err != nil {
+			return receivedPacket{}, err
+		}
+		if n <= 0 || n > len(r.wire) {
+			return receivedPacket{}, net.ErrClosed
+		}
+		for i, size := range r.sizes[:n] {
+			if size < 0 || size > len(r.buffers[i].Data) {
+				return receivedPacket{}, net.ErrClosed
+			}
+		}
+		r.next, r.end = 0, n
+	}
+	// A read deadline can expire, or a grant can be revoked, while the
+	// transport processes an earlier packet. Never release a stale suffix.
+	if err := r.current(); err != nil {
+		return receivedPacket{}, err
+	}
+	i := r.next
+	r.next++
+	b := r.buffers[i]
+	r.buffers[i], r.wire[i] = nil, nil
+	return receivedPacket{remoteAddr: r.remoteAddr, rcvTime: monotime.Now(), data: b.Data[:r.sizes[i]], buffer: b}, nil
+}
+
+func (t *Transport) listen(conn rawConn) {
+	conn, batch := routerVPNListenReader(conn)
+	if batch != nil {
+		defer batch.release()
+	}
+	for {'''),
+)
+
+
 def prepare_desktop_hy2(vendor):
     vendor = Path(vendor).resolve()
     owner = HY2.OWNER
     directory = vendor / BURST_QUIC['copy']
+    name = 'transport.go'
+    if directory.exists() and b'routerVPNListenReader' in HY2.owned(directory, name).read_bytes():
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop QUIC listener has no verified routing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+
+    _prepare_before_group(vendor)
+    path = HY2.owned(directory, name)
+    original = path.read_bytes()
+    pristine = owner.transform(_PRE_LISTENER_QUIC, name, original, reverse=True)
+    expected = owner.transform(BURST_QUIC, name, pristine)
+    try:
+        owner.upgrade_prepared_file(BURST_QUIC, _PRE_LISTENER_QUIC, directory, name)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not path.is_symlink() and path.read_bytes() == expected:
+            path.write_bytes(original)
+        raise
+
+
+def _prepare_before_group(vendor):
+    vendor = Path(vendor).resolve()
+    owner = HY2.OWNER
+    directory = vendor / _PRE_LISTENER_QUIC['copy']
     name = 'sys_conn.go'
     if directory.exists() and b'RouterVPNQUICSegments' in HY2.owned(directory, name).read_bytes():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, BURST_HY2))
         return
 
     _prepare_before_socket(vendor)
     path = HY2.owned(directory, name)
     original = path.read_bytes()
     pristine = owner.transform(_PRE_SOCKET_QUIC, name, original, reverse=True)
-    expected = owner.transform(BURST_QUIC, name, pristine)
+    expected = owner.transform(_PRE_LISTENER_QUIC, name, pristine)
     try:
-        owner.upgrade_prepared_file(BURST_QUIC, _PRE_SOCKET_QUIC, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.upgrade_prepared_file(_PRE_LISTENER_QUIC, _PRE_SOCKET_QUIC, directory, name)
+        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, BURST_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)

@@ -1956,3 +1956,76 @@ func TestReadySingleSubmissionAccounting(t *testing.T) {
 	q.finish()
 	q.finish()
 }
+
+func TestDesktopQUICReceiveAuthority(t *testing.T) {
+	up := naiveTestSocket(t)
+	peer := netip.MustParseAddrPort("192.0.2.21:4443")
+	c, policy := naiveTestReceiver(t, up, peer)
+	v, ok := any(c).(interface {
+		RouterVPNQUICReadBatch(net.Conn) (func([][]byte, []int) (int, error), func() error)
+	})
+	if !ok {
+		t.Fatal("protected QUIC reader missing")
+	}
+	if r, h := v.RouterVPNQUICReadBatch(c); r != nil || h != nil {
+		t.Fatal("Naive entered QUIC reader")
+	}
+	policy.options.NaiveH3UDP = false
+	policy.options.NativeQUICSocket = true
+	if r, h := v.RouterVPNQUICReadBatch(up); r != nil || h != nil {
+		t.Fatal("foreign owner allowed")
+	}
+	r := c.packet.ready.(*desktopFixedReader)
+	if r.gro == nil {
+		r.gro = new(desktopUDPGRO)
+	}
+	get, check := v.RouterVPNQUICReadBatch(c)
+	if get == nil || check == nil || check() != nil {
+		t.Fatal("no eligible fixed socket")
+	}
+	out := make([][]byte, 8)
+	sizes := make([]int, len(out))
+	for i := range out {
+		out[i] = make([]byte, 1460)
+	}
+	if n, e := get(out, sizes[:2]); n != 0 || !errors.Is(e, io.ErrShortBuffer) {
+		t.Fatal("short sizes consumed data")
+	}
+	k := new(fixedModelSource)
+	k.load = func() error {
+		r.group(true)
+		for i := range r.end {
+			r.frames[i].header.SetControllen(0)
+		}
+		return nil
+	}
+	r.raw = k
+	if n, e := get(out, sizes); n != 4 || e != nil {
+		t.Fatal(n, e)
+	}
+	for i := range 4 {
+		if sizes[i] != 3 || out[i][1] != byte(i) {
+			t.Fatal("order", i)
+		}
+	}
+	s := c.packet.socket
+	s.mu.Lock()
+	s.readUntil = time.Now().Add(-time.Second)
+	s.mu.Unlock()
+	if !errors.Is(check(), os.ErrDeadlineExceeded) {
+		t.Fatal("expired deadline hidden")
+	}
+	s.mu.Lock()
+	s.readUntil = time.Time{}
+	delete(s.peers, peer)
+	s.mu.Unlock()
+	if !errors.Is(check(), net.ErrClosed) {
+		t.Fatal("revoked held suffix")
+	}
+	if n, e := get(out, sizes); n != 0 || !errors.Is(e, net.ErrClosed) {
+		t.Fatal(n, e)
+	}
+	if fresh, h := v.RouterVPNQUICReadBatch(c); fresh != nil || h != nil {
+		t.Fatal("revoked reader rebound")
+	}
+}

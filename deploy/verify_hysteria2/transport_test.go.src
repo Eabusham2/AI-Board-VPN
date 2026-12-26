@@ -451,3 +451,105 @@ func TestRouterVPNDesktopProtectedSegments(t *testing.T) {
 		}
 	}
 }
+
+// The protected Linux reader reports a complete group to the single
+// transport receive goroutine. The normal mask still sees each packet.
+type desktopReceiveOwner struct {
+	guardedSegmentOwner
+	reads, scalar, checks int
+	fault                 string
+}
+
+func (s *desktopReceiveOwner) Read([]byte) (int, error) { s.scalar++; return 0, net.ErrClosed }
+func (s *desktopReceiveOwner) RouterVPNQUICReadBatch(c net.Conn) (func([][]byte, []int) (int, error), func() error) {
+	if c != s || s.fault == "ordinary" {
+		return nil, nil
+	}
+	return func(bufs [][]byte, lengths []int) (int, error) {
+			s.reads++
+			if s.reads > 1 {
+				return 0, net.ErrClosed
+			}
+			if len(bufs) != 8 || len(lengths) != 8 {
+				return 0, net.ErrClosed
+			}
+			for i := range 3 {
+				if len(bufs[i]) != protocol.MaxPacketBufferSize+8 {
+					return 0, net.ErrClosed
+				}
+				lengths[i] = copy(bufs[i], []byte{1, 2, 3, 4, 5, 6, 7, 8, byte(i + 1)})
+			}
+			lengths[1] = 1 // invalid middle packet
+			if s.fault == "size" {
+				lengths[2] = len(bufs[2]) + 1
+			}
+			if s.fault == "count" {
+				return 9, nil
+			}
+			if s.fault == "error" {
+				return 3, net.ErrClosed
+			}
+			return 3, nil
+		}, func() error {
+			s.checks++
+			if s.fault == "revoked" && s.checks >= 2 {
+				return net.ErrClosed
+			}
+			return nil
+		}
+}
+
+type guardedTransform struct{ markerPackets }
+
+func (s *guardedTransform) QUICDecodePacket(b []byte) ([]byte, error) {
+	s.seq++
+	if len(b) < 9 {
+		return nil, net.ErrClosed
+	}
+	return b[8:], nil
+}
+func TestRouterVPNDesktopProtectedReceive(t *testing.T) {
+	for _, fault := range []string{"", "revoked", "ordinary", "size", "error", "count"} {
+		s := &desktopReceiveOwner{fault: fault}
+		m := &guardedTransform{markerPackets{Conn: s}}
+		conn, err := wrapNetConn(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := &Transport{nonQUICPackets: make(chan receivedPacket, 8), logger: utils.DefaultLogger}
+		tr.readingNonQUICPackets.Store(true)
+		tr.listen(conn)
+		var got []byte
+		for len(tr.nonQUICPackets) > 0 {
+			p := <-tr.nonQUICPackets
+			if p.remoteAddr.String() != s.RemoteAddr().String() || len(p.data) != 1 || p.buffer == nil {
+				t.Fatal("bad datagram boundary")
+			}
+			got = append(got, p.data[0])
+			p.buffer.Release()
+		}
+		if fault == "ordinary" {
+			if s.scalar != 1 || s.reads != 0 || len(got) > 0 {
+				t.Fatal("ordinary fallback changed")
+			}
+			continue
+		}
+		if s.scalar != 0 || s.reads < 1 {
+			t.Fatal("protected QUIC group not used")
+		}
+		switch fault {
+		case "":
+			if !bytes.Equal(got, []byte{1, 3}) || s.reads != 2 || m.seq != 3 {
+				t.Fatal("lost ordered suffix or skipped transform", got, s.reads, m.seq)
+			}
+		case "revoked":
+			if !bytes.Equal(got, []byte{1}) {
+				t.Fatal("released packet after revocation", got)
+			}
+		default:
+			if len(got) != 0 || m.seq != 0 {
+				t.Fatal("accepted malformed group", fault, got)
+			}
+		}
+	}
+}

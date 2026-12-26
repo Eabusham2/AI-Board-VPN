@@ -186,3 +186,87 @@ func TestDesktopResetLimits(t *testing.T) {
 		t.Fatal("terminal mapping accepted a new write")
 	}
 }
+
+// Reproduce a burst on the Linux packet return path with the original
+// map, tracker and checksum translation. Neither an old mapping nor a
+// previous frame may authorize the current packet.
+type desktopReturnCounts struct {
+	FlowTracker
+	bytes, started int
+}
+
+func (t *desktopReturnCounts) CountReverse(n int) { t.bytes += n }
+func (t *desktopReturnCounts) FlowEstablished()   { t.started++ }
+
+func TestDesktopEstablishedReturn(t *testing.T) {
+	d := new(ForwardDispatcher)
+	nat := newPortNAT(nil)
+	peer := netip.MustParseAddrPort("10.0.0.2:49985")
+	client := netip.MustParseAddrPort("172.29.94.1:33201")
+	original := tcpFlowFrame(peer, true)
+	parsed, ok := parseForwardPacket(original)
+	if !ok {
+		t.Fatal("header")
+	}
+	key := parsed.flowKey()
+	list := []*portNAT{nat}
+	rev := map[netip.Addr]*portNAT{peer.Addr(): nat}
+	newFlow := func(end netip.AddrPort) *forwardFlow {
+		f := &forwardFlow{protocol: 6, nat: nat, tracker: &desktopReturnCounts{}, clientAddress: end.Addr(), clientSelector: end.Port(), reverseKey: key}
+		f.reverseRule = rewriteRule{destinationAddress: addrToTCPIP(end.Addr()), rewriteDestinationPort: true, destinationPort: end.Port()}
+		f.routervpnPrepareTCP()
+		nat.insert(key, f)
+		return f
+	}
+	f := newFlow(client)
+	frame := make([]byte, 10+len(original))
+	invoke := func() returnDecision { return d.returnPath.routervpnBatchDecision(frame, list, rev, 10, 288, true) }
+	for i := 0; i <= 65535; i += 257 {
+		copy(frame[10:], original)
+		header.IPv4(frame[10:]).SetChecksum(uint16(i))
+		header.TCP(frame[30:]).SetChecksum(^uint16(i))
+		if i%2 == 1 {
+			frame[43] = 0x18
+		}
+		expected := bytes.Clone(frame)
+		decoded, _ := parseForwardPacket(expected[10:])
+		applyRewrite(&decoded, &f.reverseRule)
+		if invoke() != returnWrite || !bytes.Equal(frame, expected) {
+			t.Fatal("mapped bytes", i)
+		}
+	}
+	count := f.tracker.(*desktopReturnCounts)
+	if count.started != 1 || count.bytes != 256*len(original) || f.lastReverse.Load() != 288 {
+		t.Fatal("lost accounting")
+	}
+	for _, ix := range []int{6, 7, 9, 12, 16, 20, 22} {
+		copy(frame[10:], original)
+		frame[10+ix] ^= 1
+		plain := bytes.Clone(frame)
+		if invoke() != returnPass || !bytes.Equal(frame, plain) {
+			t.Fatal("accepted unrelated header", ix)
+		}
+	}
+	f.closed.Store(true)
+	copy(frame[10:], original)
+	if invoke() != returnDrop || !bytes.Equal(frame[10:], original) {
+		t.Fatal("revoked mapping")
+	}
+	nat.delete(key)
+	if invoke() != returnPass {
+		t.Fatal("old mapping survived deletion")
+	}
+	f = newFlow(netip.MustParseAddrPort("172.29.94.1:44771"))
+	if invoke() != returnWrite || binary.BigEndian.Uint16(frame[32:]) != 44771 {
+		t.Fatal("reused selector")
+	}
+	allocations := testing.AllocsPerRun(200, func() {
+		copy(frame[10:], original)
+		if invoke() != returnWrite {
+			panic("missing mapping")
+		}
+	})
+	if allocations >= 1 {
+		t.Fatalf("heap allocation per packet: %.2f", allocations)
+	}
+}

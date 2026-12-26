@@ -89,7 +89,7 @@ def desktop_flow_patch(raw):
 		writeBatch = packets[:0]
 	}
 	for i, raw := range packets {
-		decision := r.classifyReturn(raw, natList, revMap, headroom, now)
+		decision := r.routervpnBatchDecision(raw, natList, revMap, headroom, now, borrow)
 		if borrow && decision != returnWrite {
 			borrow = false
 			writeBatch = nil

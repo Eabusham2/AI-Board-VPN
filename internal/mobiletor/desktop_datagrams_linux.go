@@ -940,47 +940,98 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 	return nil
 }
 
-// RouterVPNQUICSegments lets the connected QUIC adapter submit an already
-// encoded group to this peer. The transport gets neither a raw descriptor
-// nor an address argument. Only the existing physical Hysteria2 socket
-// qualifies, including the same UDP carrier used in a layered graph.
-func (c *desktopConnectedPacket) RouterVPNQUICSegments(exact net.Conn) func([]byte, uint16) (int, error) {
+func (c *desktopConnectedPacket) quicPhysicalOwner(exact net.Conn) (*net.UDPConn, *desktopFixedReader) {
 	if c == nil || exact != c || c.remote == nil || c.packet == nil || !c.packet.connected || c.packet.socket == nil {
-		return nil
+		return nil, nil
 	}
 	p := c.packet
 	s := p.socket
 	peer := s.remote
 	if c.remote.Port != int(peer.Port()) || c.remote.AddrPort() != peer || s.network != "udp" || s.parent != nil ||
 		s.scopedPolicy != nil || s.applicationCurrent != nil || s.broker == nil || s.ctx == nil || s.ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	policy, ok := s.broker.policy.(*DesktopLinuxSocketPolicy)
 	if !ok || policy == nil || s.broker.source != policy || s.broker.owner != policy.owner || s.binding.Owner != policy.owner ||
 		s.broker.capture != policy.capture || policy.options.nativeSocketRequest(peer) != nativeQUICBufferRequest {
-		return nil
+		return nil, nil
 	}
 	up, ok := s.packet.(*net.UDPConn)
 	if !ok || up == nil || up.RemoteAddr() != nil || !s.allowed(peer) {
-		return nil
+		return nil, nil
 	}
 	p.readMu.Lock()
 	reader, _ := p.ready.(*desktopFixedReader)
 	ready := reader != nil && reader.peer == peer
 	p.readMu.Unlock()
 	if !ready {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	single := !s.closing && len(s.peers) == 1 && s.peers[peer] != nil
 	s.mu.Unlock()
 	if !single {
-		return nil
+		return nil, nil
 	}
 	local, ok := up.LocalAddr().(*net.UDPAddr)
 	if !ok || local == nil || local.AddrPort() != s.local || s.local.Port() == 0 || s.local.Addr() != s.binding.LocalAddress || s.local.Addr().Is4() != peer.Addr().Is4() {
+		return nil, nil
+	}
+	return up, reader
+}
+
+// RouterVPNQUICReadBatch lends only the fixed peer operation to the
+// connected Linux transport. No descriptor, address choice or alternate
+// read path leaves the broker. The second function checks any ready
+// suffix before the listener hands another packet to its decoder.
+func (c *desktopConnectedPacket) RouterVPNQUICReadBatch(exact net.Conn) (func([][]byte, []int) (int, error), func() error) {
+	up, reader := c.quicPhysicalOwner(exact)
+	if up == nil || reader.gro == nil {
+		return nil, nil
+	}
+	p := c.packet
+	s := p.socket
+	peer := s.remote
+	live := func() error {
+		if s.ctx.Err() != nil || !p.connected || s.remote != peer || s.packet != up || !s.allowed(peer) {
+			return net.ErrClosed
+		}
+		return reader.checkReadDeadline(s)
+	}
+	read := func(packets [][]byte, sizes []int) (int, error) {
+		if len(packets) < 1 || len(packets) > desktopKernelReadWidth || len(sizes) < len(packets) {
+			return 0, io.ErrShortBuffer
+		}
+		// QUIC keeps a separate buffer for each wire record, including its
+		// transform overhead. Oversized datagrams follow the same truncation
+		// rule as Read on this exact connection.
+		for _, slot := range packets {
+			if len(slot) < 1200 || len(slot) > 65535 {
+				return 0, io.ErrShortBuffer
+			}
+		}
+		p.readMu.Lock()
+		defer p.readMu.Unlock()
+		if p.ready != reader {
+			return 0, net.ErrClosed
+		}
+		return reader.read(s.ctx, p, up, packets, sizes)
+	}
+	return read, live
+}
+
+// RouterVPNQUICSegments lets the connected QUIC adapter submit an already
+// encoded group to this peer. The transport gets neither a raw descriptor
+// nor an address argument. Only the existing physical Hysteria2 socket
+// qualifies, including the same UDP carrier used in a layered graph.
+func (c *desktopConnectedPacket) RouterVPNQUICSegments(exact net.Conn) func([]byte, uint16) (int, error) {
+	up, _ := c.quicPhysicalOwner(exact)
+	if up == nil {
 		return nil
 	}
+	p := c.packet
+	s := p.socket
+	peer := s.remote
 	if disabled, _ := strconv.ParseBool(os.Getenv("QUIC_GO_DISABLE_GSO")); disabled {
 		return nil
 	}

@@ -68,18 +68,23 @@ func (d *routervpnTCPDelta) apply(p *forwardPacket, reverse bool) bool {
 		if tcp.DestinationPort() != d.port || [4]byte(ip[16:20]) != d.from {
 			return false
 		}
+	} else if tcp.SourcePort() != d.port || [4]byte(ip[12:16]) != d.from {
+		return false
+	}
+	d.replace(ip, tcp, reverse)
+	return true
+}
+
+func (d *routervpnTCPDelta) replace(ip header.IPv4, tcp header.TCP, reverse bool) {
+	if reverse {
 		copy(ip[16:20], d.to[:])
 		tcp.SetDestinationPort(d.mapped)
 	} else {
-		if tcp.SourcePort() != d.port || [4]byte(ip[12:16]) != d.from {
-			return false
-		}
 		copy(ip[12:16], d.to[:])
 		tcp.SetSourcePort(d.mapped)
 	}
 	ip.SetChecksum(^checksum.Combine(^ip.Checksum(), d.ip))
 	tcp.SetChecksum(^checksum.Combine(^tcp.Checksum(), d.tcp))
-	return true
 }
 
 // Linux can issue a FIN for an orderly local shutdown, then a bare RST
@@ -123,4 +128,58 @@ func (s *routervpnTCPFinish) earlierReset(p *forwardPacket, now int64) bool {
 	// the exception to one segment range and never renew the close timer.
 	behind := s.end - binary.BigEndian.Uint32(p.transport[4:])
 	return behind != 0 && behind <= 1<<16
+}
+
+// Only the synchronous Linux writer can take this shortcut. For any
+// other shape the original dispatcher also handles drops, pass-through
+// and ICMP errors. A mixed vector stops borrowing on its first exception.
+func (r *forwardReturn) routervpnBatchDecision(raw []byte, list []*portNAT, routes map[netip.Addr]*portNAT, headroom int, now int64, borrow bool) returnDecision {
+	if borrow && len(raw) >= headroom {
+		if decision, handled := routervpnTCPReturn(raw[headroom:], list, routes, now); handled {
+			return decision
+		}
+	}
+	return r.classifyReturn(raw, list, routes, headroom, now)
+}
+
+// The direct Linux tunnel hands each authenticated packet back through
+// the dispatcher. Keep ordinary TCP return headers on the stack instead
+// of allocating a header.Network interface for every packet. Lookup and
+// lifetime checks still run on every invocation, including within a burst.
+func routervpnTCPReturn(raw []byte, list []*portNAT, routes map[netip.Addr]*portNAT, now int64) (returnDecision, bool) {
+	const ihl = header.IPv4MinimumSize
+	if len(raw) < ihl+header.TCPMinimumSize || raw[0] != 0x45 || raw[9] != uint8(header.TCPProtocolNumber) {
+		return returnPass, false
+	}
+	ip := header.IPv4(raw)
+	if int(ip.TotalLength()) != len(raw) || ip.More() || ip.FragmentOffset() != 0 {
+		return returnPass, false
+	}
+	tcp := header.TCP(raw[ihl:])
+	flags := tcp.Flags()
+	if (flags != header.TCPFlagAck && flags != header.TCPFlagAck|header.TCPFlagPsh) || tcp.DataOffset() < header.TCPMinimumSize || int(tcp.DataOffset()) > len(tcp) {
+		return returnPass, false
+	}
+	key := flowKey{protocol: uint8(header.TCPProtocolNumber),
+		source:      netip.AddrPortFrom(ip.SourceAddr(), tcp.SourcePort()),
+		destination: netip.AddrPortFrom(ip.DestinationAddr(), tcp.DestinationPort())}
+	f := findReverseFlow(list, routes, key)
+	if f == nil {
+		return returnPass, true
+	}
+	if f.closed.Load() {
+		return returnDrop, true
+	}
+	// This delta is initialized only for the observed synchronous Linux
+	// writer on a simple IPv4 mapping. Other mappings use the full parser.
+	delta := &f.routervpnReverse
+	if delta.port == 0 || tcp.DestinationPort() != delta.port || [4]byte(ip[16:20]) != delta.from {
+		return returnPass, false
+	}
+	if f.tracker != nil {
+		f.tracker.CountReverse(len(raw))
+	}
+	f.observeReverse(&forwardPacket{protocol: key.protocol, tcpFlags: flags}, now)
+	delta.replace(ip, tcp, true)
+	return returnWrite, true
 }

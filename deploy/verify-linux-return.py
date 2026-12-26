@@ -19,7 +19,7 @@ SUITES = [
     ('github.com/mattn/go-runewidth', 'routervpn-display-width', ('width',),
      '^TestRouterVPNWidth$', 1),
     ('github.com/sagernet/sing-tun', 'routervpn-desktop-tun', ('frame', 'tun', 'flow'),
-     '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits|TestDesktopSplitResume)$', 8),
+     '^(TestDesktopAWGReturn|TestIntactReverseMapping|TestDesktopProxyTCP|TestDesktopFlowTranslation|TestDesktopLocalWriteReadiness|TestDesktopResetAfterFIN|TestDesktopResetLimits|TestDesktopSplitResume|TestDesktopEstablishedReturn)$', 9),
     ('./protocol/routervpnamnezia', 'protocol/routervpnamnezia', ('loan',),
      '^TestRouterVPNLoan', 7),
     ('./transport/wireguard', 'transport/wireguard', ('port',),

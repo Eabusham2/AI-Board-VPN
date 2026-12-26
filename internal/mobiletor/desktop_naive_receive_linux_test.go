@@ -55,6 +55,9 @@ func naiveTestReceiver(t *testing.T, up *net.UDPConn, peer netip.AddrPort) (*des
 	policy := new(DesktopLinuxSocketPolicy)
 	c := fixedBurstSocket(t.Context(), policy, up, up.LocalAddr().(*net.UDPAddr).AddrPort(), peer)
 	s := c.packet.socket
+	// A socket is a child of the broker. A local read cancellation must
+	// not cancel the mock broker and start a real firewall revocation.
+	s.broker.ctx = t.Context()
 	t.Cleanup(s.cancel)
 	policy.owner, policy.capture = s.broker.owner, s.broker.capture
 	s.broker.source = policy
