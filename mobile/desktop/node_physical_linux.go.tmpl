@@ -126,6 +126,7 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 				(meta.KillSwitchPolicy == "on-connect" || meta.KillSwitchPolicy == "always") &&
 				mobilemultihop.LinuxReadyQUICPeer(transport, captured.PhysicalRoots, options.PressurePeer) {
 				options.ProxyBatchPeer = options.PressurePeer
+				options.NativeQUICSocket = !options.NaiveH3UDP
 			}
 			fast := transport == "awg2-fast"
 			strong := transport == "awg2-strong"
@@ -163,6 +164,10 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 			if h.PacketExit && (root.Tag == "proxy" && root.Family == "endpoints" ||
 				h.DatagramRoot != "" && h.DatagramRoot == root.Tag && root.Type == "shadowsocks") {
 				options.PhysicalBatchPeer = options.PressurePeer
+				// A raw SS carrier also supplies a batch reader. It does not
+				// own the standalone packet endpoint's UDP buffer policy.
+				options.NativePacketTunnel = root.Tag == "proxy" && root.Family == "endpoints" &&
+					(root.Type == "wireguard" || root.Type == mobilemultihop.AmneziaType || root.Type == mobilemultihop.PQType)
 			}
 		}
 	}

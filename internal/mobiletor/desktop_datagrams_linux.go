@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -906,4 +907,110 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 		}
 	}
 	return nil
+}
+
+// RouterVPNQUICSegments lets the connected QUIC adapter submit an already
+// encoded group to this peer. The transport gets neither a raw descriptor
+// nor an address argument. Only the existing physical Hysteria2 socket
+// qualifies, including the same UDP carrier used in a layered graph.
+func (c *desktopConnectedPacket) RouterVPNQUICSegments(exact net.Conn) func([]byte, uint16) (int, error) {
+	if c == nil || exact != c || c.remote == nil || c.packet == nil || !c.packet.connected || c.packet.socket == nil {
+		return nil
+	}
+	p := c.packet
+	s := p.socket
+	peer := s.remote
+	if c.remote.Port != int(peer.Port()) || c.remote.AddrPort() != peer || s.network != "udp" || s.parent != nil ||
+		s.scopedPolicy != nil || s.applicationCurrent != nil || s.broker == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return nil
+	}
+	policy, ok := s.broker.policy.(*DesktopLinuxSocketPolicy)
+	if !ok || policy == nil || s.broker.source != policy || s.broker.owner != policy.owner || s.binding.Owner != policy.owner ||
+		s.broker.capture != policy.capture || policy.options.nativeSocketRequest(peer) != nativeQUICBufferRequest {
+		return nil
+	}
+	up, ok := s.packet.(*net.UDPConn)
+	if !ok || up == nil || up.RemoteAddr() != nil || !s.allowed(peer) {
+		return nil
+	}
+	p.readMu.Lock()
+	reader, _ := p.ready.(*desktopFixedReader)
+	ready := reader != nil && reader.peer == peer
+	p.readMu.Unlock()
+	if !ready {
+		return nil
+	}
+	s.mu.Lock()
+	single := !s.closing && len(s.peers) == 1 && s.peers[peer] != nil
+	s.mu.Unlock()
+	if !single {
+		return nil
+	}
+	local, ok := up.LocalAddr().(*net.UDPAddr)
+	if !ok || local == nil || local.AddrPort() != s.local || s.local.Port() == 0 || s.local.Addr() != s.binding.LocalAddress || s.local.Addr().Is4() != peer.Addr().Is4() {
+		return nil
+	}
+	if disabled, _ := strconv.ParseBool(os.Getenv("QUIC_GO_DISABLE_GSO")); disabled {
+		return nil
+	}
+	raw, err := up.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	var enabled bool
+	if raw.Control(func(fd uintptr) {
+		size, e := unix.GetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_SEGMENT)
+		enabled = e == nil && size == 0
+	}) != nil || !enabled {
+		return nil
+	}
+	return func(wire []byte, stride uint16) (int, error) {
+		if stride == 0 || len(wire) == 0 || len(wire) > 65507 || len(wire) > 64*int(stride) {
+			return 0, os.ErrInvalid
+		}
+		if s.ctx.Err() != nil || !p.connected || s.remote != peer || s.packet != up || !s.allowed(peer) {
+			return 0, net.ErrClosed
+		}
+		if len(wire) <= int(stride) {
+			return p.WriteTo(wire, net.UDPAddrFromAddrPort(peer))
+		}
+		if err := p.beginSend(peer); err != nil {
+			return 0, err
+		}
+		defer s.io.Done()
+		count := (len(wire)-1)/int(stride) + 1
+		reserved := false
+		if p.room != nil {
+			reserved = p.room.reserve(count, int(stride))
+			defer p.room.finish()
+		}
+		if p.waitWritable != nil && !reserved {
+			if err := p.waitWritable(); err != nil {
+				return 0, err
+			}
+		}
+		if s.ctx.Err() != nil || !s.allowed(peer) {
+			return 0, net.ErrClosed
+		}
+		// Each mask header is part of its own wire segment. One sendmsg is
+		// atomic. The standard QUIC sender owns fallback on unsupported GSO.
+		var control [3]uint64
+		bytes := unsafe.Slice((*byte)(unsafe.Pointer(&control[0])), unix.CmsgSpace(2))
+		h := (*unix.Cmsghdr)(unsafe.Pointer(&control[0]))
+		h.Level = unix.SOL_UDP
+		h.Type = unix.UDP_SEGMENT
+		h.SetLen(unix.CmsgLen(2))
+		binary.NativeEndian.PutUint16(bytes[unix.CmsgLen(0):], stride)
+		n, _, err := up.WriteMsgUDPAddrPort(wire, bytes, peer)
+		if s.ctx.Err() != nil || !s.allowed(peer) {
+			return max(n, 0), net.ErrClosed
+		}
+		if n > 0 && n != len(wire) {
+			return n, io.ErrShortWrite
+		}
+		if err == nil && n != len(wire) {
+			return 0, io.ErrShortWrite
+		}
+		return max(n, 0), err
+	}
 }

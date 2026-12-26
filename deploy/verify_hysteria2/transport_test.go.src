@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"context"
 	"github.com/sagernet/quic-go/internal/monotime"
 	"github.com/sagernet/quic-go/internal/protocol"
@@ -366,5 +367,87 @@ func TestRouterVPNDesktopPendingSender(t *testing.T) {
 	f.RemoveActiveStream(4)
 	if ready.HasUnblockedStreamData() {
 		t.Fatal("retired stream retained")
+	}
+}
+
+type guardedSegmentOwner struct {
+	net.Conn
+	enabled bool
+	writes  [][]byte
+	stride  uint16
+}
+
+func (s *guardedSegmentOwner) RouterVPNQUICSegments(exact net.Conn) func([]byte, uint16) (int, error) {
+	if !s.enabled || exact != s {
+		return nil
+	}
+	return func(b []byte, stride uint16) (int, error) {
+		s.writes = append(s.writes, bytes.Clone(b))
+		s.stride = stride
+		return len(b), nil
+	}
+}
+func (s *guardedSegmentOwner) Write(p []byte) (int, error) {
+	s.writes = append(s.writes, bytes.Clone(p))
+	return len(p), nil
+}
+func (s *guardedSegmentOwner) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 2443}
+}
+
+// A marker records packet boundaries. Each segment must pass through
+// the normal outer transform before any part of it reaches the writer.
+type markerPackets struct {
+	net.Conn
+	seq int
+}
+
+func (c *markerPackets) QUICConn() net.Conn      { return c.Conn }
+func (c *markerPackets) QUICPacketOverhead() int { return 8 }
+func (c *markerPackets) QUICEncodePacket(dst, src []byte) error {
+	c.seq++
+	for i := range 8 {
+		dst[i] = byte(c.seq)
+	}
+	copy(dst[8:], src)
+	return nil
+}
+func (c *markerPackets) QUICDecodePacket(b []byte) ([]byte, error) { return b[8:], nil }
+func TestRouterVPNDesktopProtectedSegments(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		s := &guardedSegmentOwner{enabled: enabled}
+		masked := &markerPackets{Conn: s}
+		conn, e := wrapNetConn(masked)
+		if e != nil {
+			t.Fatal(e)
+		}
+		flags := conn.capabilities()
+		if flags.GSO != enabled || flags.ECN {
+			t.Fatalf("protected grouping missing or widened: %v", flags)
+		}
+		if !enabled {
+			n, e := conn.WritePacket([]byte("one"), s.RemoteAddr(), nil, 0, protocol.ECNUnsupported)
+			if e != nil || n != 3 || len(s.writes) != 1 || !bytes.Equal(s.writes[0][8:], []byte("one")) {
+				t.Fatal("scalar socket changed")
+			}
+			continue
+		}
+		payload := bytes.Repeat([]byte{0x41}, 2*1256+57)
+		n, e := conn.WritePacket(payload, s.RemoteAddr(), nil, 1256, protocol.ECNUnsupported)
+		if n != len(payload) || e != nil || s.stride != 1264 || len(s.writes) != 1 || masked.seq != 3 {
+			t.Fatal(n, e, s.stride, len(s.writes), masked.seq)
+		}
+		wire := s.writes[0]
+		for id := byte(1); id <= 3; id++ {
+			length := min(1256, len(payload))
+			if !bytes.Equal(wire[:8], bytes.Repeat([]byte{id}, 8)) || !bytes.Equal(wire[8:8+length], payload[:length]) {
+				t.Fatal("transform skipped", id)
+			}
+			wire = wire[8+length:]
+			payload = payload[length:]
+		}
+		if len(wire) != 0 || len(payload) != 0 {
+			t.Fatal("extra packet")
+		}
 	}
 }

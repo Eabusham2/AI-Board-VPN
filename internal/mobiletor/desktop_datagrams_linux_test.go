@@ -1658,3 +1658,126 @@ func TestCompleteCapturedGRORecord(t *testing.T) {
 		fixedCheckClean(t, r)
 	}
 }
+
+func TestDesktopNativeSocketBudgets(t *testing.T) {
+	peer := netip.MustParseAddrPort("192.0.2.11:8443")
+	tunnel := DesktopLinuxSocketOptions{BufferTunnelUDP: true, UnwrappedTunnelUDP: true, NativePacketTunnel: true, PressurePeer: peer, PhysicalBatchPeer: peer}
+	quic := DesktopLinuxSocketOptions{BufferTunnelUDP: true, UnwrappedTunnelUDP: true, NativeQUICSocket: true, PressurePeer: peer, ProxyBatchPeer: peer}
+	for _, o := range []DesktopLinuxSocketOptions{tunnel, quic} {
+		want := 7 << 20
+		if o.NativeQUICSocket {
+			want = 8 << 20
+		}
+		if o.nativeSocketRequest(peer) != want {
+			t.Fatal("standalone grant not carried through")
+		}
+		if o.nativeSocketRequest(netip.MustParseAddrPort("192.0.2.11:8444")) != 0 {
+			t.Fatal("grant crossed peers")
+		}
+		for _, bad := range []string{"proxy", "dns", "direct-aes", "unverified", "other", "not-tunnel", "browser", "two-roles", "off"} {
+			copy := o
+			switch bad {
+			case "proxy":
+				copy.ProxyBatchPeer = peer
+				copy.PhysicalBatchPeer = peer
+			case "dns":
+				copy.PressurePeer = netip.MustParseAddrPort("192.0.2.11:53")
+				copy.ProxyBatchPeer = copy.PressurePeer
+				copy.PhysicalBatchPeer = copy.PressurePeer
+			case "direct-aes":
+				copy.PeakDirectUDP = true
+			case "unverified":
+				copy.NativePacketTunnel = false
+				copy.NativeQUICSocket = false
+			case "other":
+				copy.PressurePeer = netip.AddrPort{}
+			case "not-tunnel":
+				copy.UnwrappedTunnelUDP = false
+			case "browser":
+				copy.NaiveH3UDP = true
+			case "two-roles":
+				copy.NativePacketTunnel = true
+				copy.NativeQUICSocket = true
+			case "off":
+				copy.HostProtectionOff = true
+			}
+			if copy.nativeSocketRequest(peer) != 0 {
+				t.Fatal("unexpected authority", bad)
+			}
+		}
+	}
+	udp := naiveTestSocket(t)
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := raw.Control(func(fd uintptr) {
+		f := int(fd)
+		size, err := unix.GetsockoptInt(f, unix.SOL_SOCKET, unix.SO_SNDBUF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []int{-1, 0, 512, 1 << 20, 1 << 29} {
+			if growNativeSend(f, size, bad) {
+				t.Fatal("unexpected request")
+			}
+		}
+		if growNativeSend(f, size+1, 7<<20) || growNativeSend(f, 16<<20, 7<<20) {
+			t.Fatal("invalid or changed grant")
+		}
+		actual, e := unix.GetsockoptInt(f, unix.SOL_SOCKET, unix.SO_SNDBUF)
+		if e != nil || actual != size {
+			t.Fatal("unexpected resize", actual, e)
+		}
+	}); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestDesktopQUICGrantLifetime(t *testing.T) {
+	tx := naiveTestSocket(t)
+	peer := netip.MustParseAddrPort("192.0.2.21:4443")
+	c, policy := naiveTestReceiver(t, tx, peer)
+	if c.RouterVPNQUICSegments(c) != nil {
+		t.Fatal("Naive acquired the Hysteria2 writer")
+	}
+	policy.options.NaiveH3UDP = false
+	policy.options.NativeQUICSocket = true
+	if c.RouterVPNQUICSegments(tx) != nil {
+		t.Fatal("foreign handle")
+	}
+	if _, leaked := any(c).(syscall.Conn); leaked {
+		t.Fatal("raw socket exposed")
+	}
+	t.Setenv("QUIC_GO_DISABLE_GSO", "true")
+	if c.RouterVPNQUICSegments(c) != nil {
+		t.Fatal("ignored disabled offload")
+	}
+	t.Setenv("QUIC_GO_DISABLE_GSO", "false")
+	if c.packet.ready == nil {
+		t.Fatal("missing protected reader")
+	}
+	send := c.RouterVPNQUICSegments(c)
+	if send == nil {
+		t.Fatal("eligible writer missing")
+	}
+	for _, v := range [][]byte{nil, make([]byte, 65508), make([]byte, 65)} {
+		if n, e := send(v, 1); n != 0 || !errors.Is(e, os.ErrInvalid) {
+			t.Fatal("unbounded group", n, e)
+		}
+	}
+	c.packet.room = nil
+	c.packet.waitWritable = func() error {
+		s := c.packet.socket
+		s.mu.Lock()
+		delete(s.peers, peer)
+		s.mu.Unlock()
+		return nil
+	}
+	if n, e := send(make([]byte, 2520), 1260); n != 0 || !errors.Is(e, net.ErrClosed) {
+		t.Fatal("grant lost during readiness", n, e)
+	}
+	if c.RouterVPNQUICSegments(c) != nil {
+		t.Fatal("reacquired expired authorization")
+	}
+}

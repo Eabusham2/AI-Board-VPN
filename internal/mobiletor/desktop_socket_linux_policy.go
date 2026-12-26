@@ -38,6 +38,8 @@ type DesktopLinuxSocketDestination struct {
 
 type DesktopLinuxSocketOptions struct {
 	// Local tuning only. This must never change a guardian request or grant.
+	NativeQUICSocket   bool           `json:"-"`
+	NativePacketTunnel bool           `json:"-"`
 	PeerOnlyBuffer     bool           `json:"-"`
 	PhysicalBatchPeer  netip.AddrPort `json:"-"`
 	ProxyBatchPeer     netip.AddrPort `json:"-"`
@@ -313,6 +315,49 @@ func (p *DesktopLinuxSocketPolicy) sendReadiness(peer netip.AddrPort, raw syscal
 	}
 }
 
+// The standalone Linux WG and AWG bindings request 7 MiB for each
+// direction. Linux reports twice the request for buffer accounting. The
+// protected owner only uses that headroom when its existing pressure
+// check finds a busy socket. Never change an interface or a sysctl.
+const nativeTunnelBufferRequest = 7 << 20
+const nativeQUICBufferRequest = 8 << 20 // quic-go's UDP socket budget
+
+func (o *DesktopLinuxSocketOptions) nativeSocketRequest(peer netip.AddrPort) int {
+	if !o.UnwrappedTunnelUDP || !o.BufferTunnelUDP || o.HostProtectionOff ||
+		o.NaiveH3UDP || o.PeakDirectUDP || o.PressurePeer != peer || !peer.IsValid() ||
+		peer.Port() == 0 || peer.Port() == 53 || peer.Port() == 853 ||
+		!peer.Addr().IsGlobalUnicast() || peer.Addr().Is4In6() || peer.Addr().Zone() != "" {
+		return 0
+	}
+	switch {
+	case o.NativePacketTunnel && !o.NativeQUICSocket && !o.PeerOnlyBuffer &&
+		o.PhysicalBatchPeer == peer && !o.ProxyBatchPeer.IsValid():
+		return nativeTunnelBufferRequest
+	case o.NativeQUICSocket && !o.NativePacketTunnel &&
+		o.ProxyBatchPeer == peer && !o.PhysicalBatchPeer.IsValid():
+		return nativeQUICBufferRequest
+	default:
+		return 0
+	}
+}
+
+// Only the exact fixed tunnel owner asks to restore the send grant.
+// A socket which already has more headroom keeps it. A denied growth
+// request leaves the ordinary poller and its live grant checks in place.
+func growNativeSend(fd, current, request int) bool {
+	if (request != nativeTunnelBufferRequest && request != nativeQUICBufferRequest) || current <= 0 || current >= 2*request {
+		return false
+	}
+	size, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	if err != nil || size != current {
+		return false
+	}
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, request) == nil {
+		return true
+	}
+	return growOrdinaryTunnelBuffer(fd, current, request, unix.SO_SNDBUF, "/proc/sys/net/core/wmem_max")
+}
+
 // The original Linux path polled before every protected UDP send, even on
 // an empty socket. A short run of standard packets can instead use measured
 // free space. Leave half the kernel grant untouched, account for at least
@@ -335,6 +380,9 @@ func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, 
 	}
 	const maxReady = 8
 	charge := max(8192, 2*os.Getpagesize())
+	// available runs under desktopSendRoom.mu. One pressure event
+	// restores the native allowance; a failed request is not repeated.
+	restoreRequest := o.nativeSocketRequest(s.remote)
 	var observed int
 	inspect := func(fd uintptr) {
 		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
@@ -342,7 +390,15 @@ func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, 
 			return
 		}
 		queued, err := unix.IoctlGetInt(int(fd), unix.TIOCOUTQ)
-		if err != nil || queued < 0 || queued > size/4 {
+		if err != nil || queued < 0 {
+			return
+		}
+		if queued > size/4 {
+			if restoreRequest > 0 {
+				growNativeSend(int(fd), size, restoreRequest)
+				restoreRequest = 0
+			}
+			// Even after successful growth recheck actual readiness.
 			return
 		}
 		observed = min(maxReady, (size/2-queued)/charge)
@@ -366,7 +422,11 @@ func growTunnelReceive(fd, current, request int) bool {
 	if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, request) == nil {
 		return true
 	}
-	raw, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	return growOrdinaryTunnelBuffer(fd, current, request, syscall.SO_RCVBUF, "/proc/sys/net/core/rmem_max")
+}
+
+func growOrdinaryTunnelBuffer(fd, current, request, option int, limitFile string) bool {
+	raw, err := os.ReadFile(limitFile)
 	if err != nil {
 		return false
 	}
@@ -375,9 +435,9 @@ func growTunnelReceive(fd, current, request int) bool {
 		return false
 	}
 	grant := min(request, ceiling)
-	now, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	now, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, option)
 	return err == nil && now == current && 2*grant > now &&
-		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, grant) == nil
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, option, grant) == nil
 }
 
 // The broker has already bound and granted this concrete UDP socket. Sample
@@ -394,6 +454,7 @@ func (p *DesktopLinuxSocketPolicy) receivePressure(peer netip.AddrPort, raw sysc
 		// next read. Allow one more doubling only on observed pressure.
 		maximum *= 2
 	}
+	maximum = max(maximum, 2*p.options.nativeSocketRequest(peer))
 	return watchReceivePressure(raw, maximum)
 }
 

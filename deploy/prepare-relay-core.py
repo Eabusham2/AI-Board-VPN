@@ -447,16 +447,88 @@ for _sender_file in _SEND_SCHEDULING:
     BURST_QUIC = _desktop_sender(BURST_QUIC, _sender_file)
 
 
+# The standalone connected transport can submit complete encoded UDP
+# groups. A protected desktop connection deliberately has no raw FD.
+# Retain the same wire grouping only when its owner supplies that operation.
+_PRE_SOCKET_QUIC = BURST_QUIC
+BURST_QUIC = HY2.OWNER.previous_module_copy(_PRE_SOCKET_QUIC)
+BURST_QUIC['patches']['sys_conn.go'] += (
+    ('''		return &basicConnectedConn{Conn: c, remoteAddr: c.RemoteAddr(), supportsDF: true}, nil
+''', '''		basic := &basicConnectedConn{Conn: c, remoteAddr: c.RemoteAddr(), supportsDF: true}
+		if owner, ok := c.(interface {
+			RouterVPNQUICSegments(net.Conn) func([]byte, uint16) (int, error)
+		}); ok {
+			basic.writeSegments = owner.RouterVPNQUICSegments(c)
+		}
+		return basic, nil
+'''),
+    ('''type basicConnectedConn struct {
+	net.Conn
+''', '''type basicConnectedConn struct {
+	net.Conn
+	writeSegments func([]byte, uint16) (int, error)
+'''),
+    ('''	if gsoSize != 0 {
+		panic("cannot use GSO with a basicConnectedConn")
+	}
+	if ecn != protocol.ECNUnsupported {
+		panic("cannot use ECN with a basicConnectedConn")
+	}
+	return c.Write(b)
+''', '''	if ecn != protocol.ECNUnsupported {
+		panic("cannot use ECN with a basicConnectedConn")
+	}
+	if gsoSize != 0 {
+		if c.writeSegments == nil {
+			panic("cannot use GSO with a basicConnectedConn")
+		}
+		return c.writeSegments(b, gsoSize)
+	}
+	return c.Write(b)
+'''),
+    ('''func (c *basicConnectedConn) capabilities() connCapabilities {
+	return connCapabilities{DF: c.supportsDF}
+}''','''func (c *basicConnectedConn) capabilities() connCapabilities {
+	return connCapabilities{DF: c.supportsDF, GSO: c.writeSegments != nil}
+}'''),
+)
+
+
 def prepare_desktop_hy2(vendor):
     vendor = Path(vendor).resolve()
+    owner = HY2.OWNER
     directory = vendor / BURST_QUIC['copy']
+    name = 'sys_conn.go'
+    if directory.exists() and b'RouterVPNQUICSegments' in HY2.owned(directory, name).read_bytes():
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop Hysteria2 routing is missing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+
+    _prepare_before_socket(vendor)
+    path = HY2.owned(directory, name)
+    original = path.read_bytes()
+    pristine = owner.transform(_PRE_SOCKET_QUIC, name, original, reverse=True)
+    expected = owner.transform(BURST_QUIC, name, pristine)
+    try:
+        owner.upgrade_prepared_file(BURST_QUIC, _PRE_SOCKET_QUIC, directory, name)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not path.is_symlink() and path.read_bytes() == expected:
+            path.write_bytes(original)
+        raise
+
+
+def _prepare_before_socket(vendor):
+    vendor = Path(vendor).resolve()
+    directory = vendor / _PRE_SOCKET_QUIC['copy']
     owner = HY2.OWNER
     if directory.exists():
         marker = HY2.owned(directory, 'framer.go')
-        if owner.git_blob(marker.read_bytes()) != BURST_QUIC['guards']['framer.go']:
+        if owner.git_blob(marker.read_bytes()) != _PRE_SOCKET_QUIC['guards']['framer.go']:
             if not HY2.plan(vendor)[4]:
                 raise ValueError('Desktop Hysteria2 routing is missing')
-            owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+            owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, BURST_HY2))
             return
 
     _prepare_before_sender(vendor)
@@ -474,7 +546,7 @@ def prepare_desktop_hy2(vendor):
             changes.append((path, old, owner.transform(following, name, source)))
             owner.upgrade_prepared_file(following, prior, directory, name)
             prior = following
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, BURST_HY2))
     except BaseException:
         for path, original, expected in reversed(changes):
             if not path.is_symlink() and path.read_bytes() == expected:
