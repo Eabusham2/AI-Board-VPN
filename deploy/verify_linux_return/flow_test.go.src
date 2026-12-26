@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -286,17 +287,18 @@ func TestDesktopTunnelUploadFeedback(t *testing.T) {
 		packets             int
 		ack, ecn            byte
 	}{
-		{"loaded", false, true, true, 2, 14, 0, 16, 0x10, 2},
-		{"batch", true, true, true, 3, 22, 0, 16, 0x10, 2},
+		{"loaded", false, true, true, 2, 14, 0, 64, 0x10, 2},
+		{"batch", true, true, true, 3, 22, 0, 64, 0x10, 2},
+		{"one-segmented-write", true, true, false, 2, 14, 0, 53, 0x10, 2},
 		{"small-queue", true, true, false, 2, 14, 0, 3, 0x10, 2},
-		{"single-spike", true, true, false, 2, 14, 0, 16, 0x10, 2},
-		{"fast", false, true, false, 2, 4, 0, 16, 0x10, 2},
-		{"steady-long-path", true, true, false, 36, 39, 0, 16, 0x10, 2},
-		{"already-recovering", true, true, false, 2, 14, 0, 16, 0x50, 2},
-		{"idle", false, true, false, 2, 14, 340, 16, 0x10, 2},
-		{"other-stack", false, false, false, 2, 14, 0, 16, 0x10, 2},
-		{"non-ect", true, true, false, 2, 14, 0, 16, 0x10, 0},
-		{"ect-one", true, true, false, 2, 14, 0, 16, 0x10, 1},
+		{"single-spike", true, true, false, 2, 14, 0, 64, 0x10, 2},
+		{"fast", false, true, false, 2, 4, 0, 64, 0x10, 2},
+		{"steady-long-path", true, true, false, 36, 39, 0, 64, 0x10, 2},
+		{"already-recovering", true, true, false, 2, 14, 0, 64, 0x50, 2},
+		{"idle", false, true, false, 2, 14, 340, 64, 0x10, 2},
+		{"other-stack", false, false, false, 2, 14, 0, 64, 0x10, 2},
+		{"non-ect", true, true, false, 2, 14, 0, 64, 0x10, 0},
+		{"ect-one", true, true, false, 2, 14, 0, 64, 0x10, 1},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			d := new(ForwardDispatcher)
@@ -414,6 +416,27 @@ func TestDesktopTunnelFeedbackBounds(t *testing.T) {
 			t.Fatal("unmatched acknowledgment counted")
 		}
 	}
+	// Two distinct uploads can both cross the delay budget as the same
+	// queue fills. The second must send normally and need new evidence.
+	var deadline atomic.Int64
+	attempt := func(f *routervpnUploadFlight, now int64) bool {
+		packet := bytes.Clone(full)
+		return f.sentPacket(header.IPv4(packet), header.TCP(packet[20:]), now)
+	}
+	left := &routervpnUploadFlight{signal: true, observed: ms, linkDeadline: &deadline}
+	right := &routervpnUploadFlight{signal: true, observed: ms, linkDeadline: &deadline}
+	if !attempt(left, ms) || attempt(right, ms) || right.signal || right.high != 0 {
+		t.Fatal("repeated a shared signal")
+	}
+	if attempt(right, ms+routervpnFeedbackPeriod) {
+		t.Fatal("stale pressure survived the shared interval")
+	}
+	right.signal = true
+	right.observed = ms + routervpnFeedbackPeriod
+	if !attempt(right, right.observed) {
+		t.Fatal("fresh evidence did not resume after recovery")
+	}
+
 	// Independent receive and upload workers own the same flow.
 	f := new(routervpnUploadFlight)
 	complete := make(chan struct{})

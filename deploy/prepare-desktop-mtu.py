@@ -72,6 +72,7 @@ def desktop_flow_patch(raw):
 	if entry.action == ActionFlow && entry.routervpnFinish.waiting {
 		return now >= entry.routervpnFinish.until
 	}"""),
+        (b'type ForwardDispatcher struct {', b'type ForwardDispatcher struct {\n\troutervpnNextUploadSignal atomic.Int64'),
         (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta\n\troutervpnUpload *routervpnUploadFlight'),
         (b"""		entry.idle = d.flowIdle(flow)
 		entry.deadline = now + int64(entry.idle)
@@ -88,6 +89,9 @@ def desktop_flow_patch(raw):
 	if f.established.CompareAndSwap(false, true) && f.tracker != nil {"""),
         (b'\tnat.insert(reverseKey, flow)', b"""	if d.returnPath.routervpnSynchronous() {
 		flow.routervpnPrepareTCP()
+		if flight := flow.routervpnUpload; flight != nil {
+			flight.linkDeadline = &d.routervpnNextUploadSignal
+		}
 	}
 	nat.insert(reverseKey, flow)"""),
         (b'\t} else {\n\t\tapplyRewrite(packet, &flow.forwardRule)', b'\t} else if !flow.routervpnForward.apply(packet, false) {\n\t\tapplyRewrite(packet, &flow.forwardRule)'),

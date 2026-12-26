@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
@@ -194,8 +195,12 @@ func routervpnTCPReturn(raw []byte, list []*portNAT, routes map[netip.Addr]*port
 // the virtual interface. Queueing downstream of that read is invisible
 // to its qdisc. An upload can fill that queue with a second flow's short
 // acknowledgments behind it. Sample one outstanding upload range
-// on this mapping, matching its authenticated return ACK. Never retain data or delay a send.
+// on this mapping, matching its authenticated return ACK. The observer
+// holds no packets and never delays the sender.
 type routervpnUploadFlight struct {
+	// One virtual interface can carry concurrent uploads. Flow state
+	// stays private. Only the earliest next signal time is shared.
+	linkDeadline                  *atomic.Int64
 	mu                            sync.Mutex
 	sent, minimum, observed, next int64
 	end, latest                   uint32
@@ -242,14 +247,21 @@ func (f *routervpnUploadFlight) sentPacket(ip header.IPv4, tcp header.TCP, now i
 	if !f.signal || now < f.next || now-f.observed > routervpnFeedbackPeriod || len(ip) < 768 {
 		return false
 	}
-	f.next = now + routervpnFeedbackPeriod
 	f.high, f.signal = 0, false
+	if gate := f.linkDeadline; gate != nil {
+		next := gate.Load()
+		if now < next || !gate.CompareAndSwap(next, now+routervpnFeedbackPeriod) {
+			return false
+		}
+	}
+	f.next = now + routervpnFeedbackPeriod
 	// Change only ECT(0) to CE. The TCP pseudo-header omits the
 	// differentiated services byte. Adjust the IPv4 checksum in place.
 	ip[1] |= 1
 	ip.SetChecksum(^checksum.Combine(^ip.Checksum(), 1))
 	return true
 }
+
 func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	if f == nil || len(tcp) < header.TCPMinimumSize || int(tcp.DataOffset()) != len(tcp) || tcp[12]&0xf != 0 || (tcp[13] != 0x10 && tcp[13] != 0x50) {
 		return
@@ -273,11 +285,12 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	}
 	f.observed = now
 	// Use the existing LAN feedback budget. Two successive elevated
-	// samples must still have more than eight full-size packets worth of
-	// later data in flight. A delayed ACK, a remote long-RTT route or
+	// samples must still have more than a whole Linux segmentation
+	// buffer outstanding. The packets split from one write alone do
+	// not establish a persistent queue. A delayed ACK, a long path or
 	// active ECN recovery must not trigger a new notification.
 	if f.minimum >= routervpnDelayBudget || elapsed < max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget) ||
-		f.latest-ack < 8*1500 || tcp[13]&0x40 != 0 {
+		f.latest-ack <= 64<<10 || tcp[13]&0x40 != 0 {
 		f.high, f.signal = 0, false
 		return
 	}
