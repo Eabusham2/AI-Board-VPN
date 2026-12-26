@@ -351,6 +351,53 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 	return true, err
 }
 
+// The protected app reads both data and TCP acknowledgments on this one
+// descriptor. During a burst the shared Go poller can wake this reader
+// after a short TCP loss probe has already queued a second copy. Use
+// Linux readiness for the first idle edge only. Poll wakes on the first
+// packet. With no traffic we immediately return to the regular file
+// reader after the bounded wait, without a polling loop or another fd.
+func (t *NativeTun) routervpnReadFrame() (int, error) {
+	o := &t.options
+	life := o.RouterVPNNetworkLifetime
+	if t.readRawConn == nil || !t.vnetHdr || t.routervpnOwnedIndex <= 0 || life == nil ||
+		o.Name != "router-vpn" || !o.AutoRoute || !o.GSO || o.MTU < 1280 || o.MTU > 1500 ||
+		o.FileDescriptor != 0 || o.NetNs != "" || o.EXP_ExternalConfiguration ||
+		!(t.routervpnNaiveVNET && life.Value(routervpnNaiveTCPKey{}) == true ||
+			!t.routervpnNaiveVNET && life.Value(routerVPNRouteECNKey{}) == true) {
+		return t.tunFile.Read(t.writeBuffer)
+	}
+	if life.Err() != nil {
+		return 0, os.ErrClosed
+	}
+	// readAccess is held. RawConn pins the file and checks the read
+	// deadline. Never re-read a frame after consuming any of its bytes.
+	var n int
+	var readErr error
+	controlErr := t.readRawConn.Read(func(fd uintptr) bool {
+		n, readErr = unix.Read(int(fd), t.writeBuffer)
+		if n <= 0 && readErr == unix.EAGAIN {
+			// A single wait also bounds the time that Close could be waiting
+			// for this borrow. Do not re-enter poll after an interruption.
+			ready := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			_, _ = unix.Poll(ready[:], 16)
+		}
+		return true
+	})
+	if n > 0 {
+		return n, readErr
+	}
+	if life.Err() != nil {
+		return 0, os.ErrClosed
+	}
+	if controlErr == nil && readErr != nil && readErr != unix.EAGAIN && readErr != unix.EINTR {
+		return 0, readErr
+	}
+	// Re-enter through os.File after the wait. This honors deadlines
+	// and concurrent closure, including an already retired descriptor.
+	return t.tunFile.Read(t.writeBuffer)
+}
+
 // One virtio frame can describe more data than the caller has receive
 // slots. Keep the original frame until its last segment is delivered.
 // Both Read and BatchRead share readAccess and the same continuation.
@@ -366,7 +413,7 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 			var n int
 			var err error
 			if used == 0 {
-				n, err = t.tunFile.Read(t.writeBuffer)
+				n, err = t.routervpnReadFrame()
 			} else {
 				n, err = t.readNonblocking(t.writeBuffer)
 				if n == 0 || err != nil {

@@ -220,7 +220,15 @@ func (c *desktopConnectedPacket) RouterVPNNaiveRelay(ctx context.Context, exact 
 		return nil, nil
 	}
 	peer := s.remote
-	budget := s.broker.policy.(*DesktopLinuxSocketPolicy).options.receiveTarget(peer)
+	options := &s.broker.policy.(*DesktopLinuxSocketPolicy).options
+	budget := options.receiveTarget(peer)
+	// These are already complete QUIC datagrams from the verified Unix
+	// relay. A browser socket has no native QUIC segment callback. Only
+	// enable the same physical send path after confirming both endpoints.
+	if budget > 0 && options.NaiveH3UDP && !options.NativeQUICSocket &&
+		!options.NativePacketTunnel && !options.PeakDirectUDP && !options.PeerOnlyBuffer {
+		p.enableWireSegments(tx)
+	}
 	return receive, func() error {
 		// The Unix reader also has to wake when the owner is revoked while
 		// the engine has nothing to send. Closing either endpoint is terminal.

@@ -470,6 +470,45 @@ func testUploadRecovery(t *testing.T) {
 }
 
 func TestDesktopTunnelFeedbackBounds(t *testing.T) {
+	t.Run("cumulative-return", func(t *testing.T) {
+		const ms = int64(time.Millisecond)
+		const first uint32 = 0xffff9000
+		for _, step := range []struct {
+			name    string
+			advance int32
+			flags   byte
+			keep    bool
+		}{
+			{"still-busy", 30 << 10, 0x10, true},
+			{"drained", 64 << 10, 0x10, false},
+			{"later", 128 << 10, 0x10, false},
+			{"past-end", (128 << 10) + 1, 0x10, true},
+			{"stale", -1, 0x10, true},
+			{"echo", 0, 0x50, false},
+			{"unrelated", 64 << 10, 0x11, true},
+		} {
+			t.Run(step.name, func(t *testing.T) {
+				start := first
+				q := &routervpnUploadFlight{end: start, latest: start + (128 << 10), high: 1, sent: 31 * ms, observed: 26 * ms, minimum: ms}
+				ack := make([]byte, 20)
+				ack[12], ack[13] = 0x50, 0x10
+				binary.BigEndian.PutUint32(ack[8:], start)
+				q.acknowledged(header.TCP(ack), 45*ms)
+				if !q.signal || q.high != 2 || q.sent != 0 {
+					t.Fatal("no initial signal")
+				}
+				ack[13] = step.flags
+				binary.BigEndian.PutUint32(ack[8:], start+uint32(step.advance))
+				q.acknowledged(header.TCP(ack), 45*ms)
+				if q.signal != step.keep || q.high != 0 && !step.keep {
+					t.Fatal("ignored same-group cumulative ACK", q.high, q.signal)
+				}
+				if q.observed != 45*ms || q.sent != 0 || q.delivery.first != start {
+					t.Fatal("took a second sample")
+				}
+			})
+		}
+	})
 	t.Run("rate-recovery", testUploadRecovery)
 	t.Run("link-service", testLinkService)
 	const ms = int64(time.Millisecond)

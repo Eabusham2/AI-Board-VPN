@@ -432,3 +432,55 @@ func TestNaiveReceiveReadyVector(t *testing.T) {
 		t.Fatal("over-capacity vector not rejected", err)
 	}
 }
+
+func TestNaiveReadySegmentOwner(t *testing.T) {
+	for _, tc := range []string{"owner", "no-room", "foreign", "stream", "retired", "dns", "two-owners"} {
+		t.Run(tc, func(t *testing.T) {
+			up := naiveTestSocket(t)
+			peer := netip.MustParseAddrPort("192.0.2.47:443")
+			if tc == "dns" {
+				peer = netip.MustParseAddrPort("192.0.2.47:53")
+			}
+			c, policy := naiveTestReceiver(t, up, peer)
+			packet := c.packet
+			raw, err := up.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			packet.waitWritable = policy.sendReadiness(peer, raw)
+			if tc != "no-room" {
+				policy.prepareSendRoom(packet, raw)
+			}
+			if tc == "owner" && packet.room == nil {
+				t.Fatal("missing measured send space")
+			}
+			kind := unix.SOCK_DGRAM
+			if tc == "stream" {
+				kind = unix.SOCK_STREAM
+			}
+			pipe, _ := naiveLocalPair(t, kind)
+			exact := c
+			switch tc {
+			case "foreign":
+				other := *c
+				exact = &other
+			case "retired":
+				policy.current.Store(false)
+			case "two-owners":
+				policy.options.NativeQUICSocket = true
+			}
+			recv, send := c.RouterVPNNaiveRelay(t.Context(), exact, pipe)
+			enabled := packet.room != nil && packet.room.segment.Load()
+			if tc == "owner" {
+				if recv == nil || send == nil || !enabled {
+					t.Fatal("ready browser wire records missed Linux segmentation")
+				}
+				if policy.options.nativeSocketRequest(peer) != 0 || policy.options.receiveTarget(peer) != 10<<10 {
+					t.Fatal("changed browser buffer policy")
+				}
+			} else if enabled {
+				t.Fatal("unexpected batching permission")
+			}
+		})
+	}
+}

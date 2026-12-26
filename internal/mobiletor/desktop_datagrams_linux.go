@@ -630,6 +630,40 @@ func (r *desktopFixedReader) next(p *desktopSocketPacket, dst []byte) (int, neti
 
 // RouterVPNFixedWriter retains the protected socket and cancellation
 // context. The caller already owns each complete encrypted datagram.
+// Only a successful capability check on this socket can enable GSO.
+// No default segment size is installed. The ordinary sender still owns
+// grant checks, reservations, short writes, and unsupported-kernel fallback.
+func (p *desktopSocketPacket) enableWireSegments(raw syscall.RawConn) {
+	if p.room == nil || raw == nil {
+		return
+	}
+	var supported bool
+	err := raw.Control(func(fd uintptr) {
+		segment, e := unix.GetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_SEGMENT)
+		supported = e == nil && segment == 0
+	})
+	if err == nil && supported {
+		p.room.segment.Store(true)
+	}
+}
+
+// Linux can segment a ready vector of independent wire datagrams even
+// when the outer owner has its own receive policy. Only a raw SS root
+// bound to a packet exit gets both PeerOnlyBuffer and PhysicalBatchPeer.
+// The size of its authenticated read set and its buffer grants stay put.
+func (o *DesktopLinuxSocketOptions) fixedSegmentation(peer netip.AddrPort) bool {
+	if o.receiveTarget(peer) > 0 {
+		return true
+	}
+	return o.PeerOnlyBuffer && o.UnwrappedTunnelUDP && o.BufferTunnelUDP && !o.HostProtectionOff &&
+		!o.NativePacketTunnel && !o.NativeQUICSocket && !o.NaiveH3UDP && !o.PeakDirectUDP &&
+		!o.AWGFastUDP && !o.AWGStrongUDP && !o.PQWireGuardUDP && !o.AWGPQPressure &&
+		!o.ProxyBatchPeer.IsValid() && !o.BurstDataPeer.IsValid() &&
+		o.PressurePeer == peer && o.PhysicalBatchPeer == peer &&
+		peer.IsValid() && peer.Addr().IsGlobalUnicast() && !peer.Addr().Is4In6() && peer.Addr().Zone() == "" &&
+		peer.Port() != 0 && peer.Port() != 53 && peer.Port() != 853
+}
+
 // Only already available packets to the same peer may share a kernel
 // submission. UDP_SEGMENT preserves all wire lengths, including a short tail.
 func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, target netip.AddrPort) func([][]byte, int) error {
@@ -637,18 +671,11 @@ func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact
 	if udp == nil {
 		return nil
 	}
-	// This is the dedicated WireGuard/AmneziaWG bind. Ordinary
+	// The endpoint or its adjacent raw SS writer owns this bind. Ordinary
 	// proxies and the local Naive relay do not request a fixed writer.
 	p := c.packet
-	if policy, ok := p.socket.broker.policy.(*DesktopLinuxSocketPolicy); ok && p.room != nil && policy.options.receiveTarget(target) > 0 {
-		var supported bool
-		err := raw.Control(func(fd uintptr) {
-			segment, e := unix.GetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_SEGMENT)
-			supported = e == nil && segment == 0
-		})
-		if err == nil && supported {
-			p.room.segment.Store(true)
-		}
+	if policy, ok := p.socket.broker.policy.(*DesktopLinuxSocketPolicy); ok && p.room != nil && policy.options.fixedSegmentation(target) {
+		p.enableWireSegments(raw)
 	}
 	return func(packets [][]byte, offset int) error {
 		p := c.packet

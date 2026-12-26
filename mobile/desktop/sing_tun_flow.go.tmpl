@@ -276,7 +276,20 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	ack := binary.BigEndian.Uint32(tcp[8:])
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.sent == 0 || now <= f.sent || int32(ack-f.end) < 0 || int32(f.latest-ack) < 0 {
+	if int32(ack-f.end) < 0 || int32(f.latest-ack) < 0 {
+		return
+	}
+	if f.sent == 0 {
+		// One authenticated return group can have several ACKs for the
+		// same flow. Only its first matching ACK ends a timing sample.
+		// A later ACK can drain the queue before the next send. In that
+		// case cancel the pending signal, but never count a second sample.
+		if f.high != 0 && now >= f.observed && (tcp[13]&0x40 != 0 || uint64(f.latest-ack) <= max(64<<10, f.delivery.recent, f.delivery.prior)) {
+			f.high, f.signal = 0, false
+		}
+		return
+	}
+	if now <= f.sent {
 		return
 	}
 	elapsed := now - f.sent

@@ -2029,3 +2029,80 @@ func TestDesktopQUICReceiveAuthority(t *testing.T) {
 		t.Fatal("revoked reader rebound")
 	}
 }
+
+// The raw SS role already owns at most eight authenticated records. Giving
+// them to the existing Linux segmentation writer must not grant it a larger
+// read or write vector, a larger socket buffer, or a second destination.
+func TestFixedLayeredSegmentation(t *testing.T) {
+	peer := netip.MustParseAddrPort("192.0.2.65:12900")
+	p, raw := physicalGSOTestSocket(t, peer, DesktopLinuxSocketOptions{PeerOnlyBuffer: true})
+	o := p.socket.broker.policy.(*DesktopLinuxSocketPolicy).options
+	if o.nativeSocketRequest(peer) != 0 || o.receiveTarget(peer) != 0 {
+		t.Fatal("layered grant changed")
+	}
+	if !p.room.segment.Load() {
+		t.Fatal("ready SS wire records missed Linux segmentation")
+	}
+	for _, change := range []func(*DesktopLinuxSocketOptions){
+		func(o *DesktopLinuxSocketOptions) { o.PhysicalBatchPeer = netip.AddrPort{} },
+		func(o *DesktopLinuxSocketOptions) { o.PressurePeer = netip.AddrPort{} },
+		func(o *DesktopLinuxSocketOptions) { o.ProxyBatchPeer = peer },
+		func(o *DesktopLinuxSocketOptions) { o.BurstDataPeer = peer },
+		func(o *DesktopLinuxSocketOptions) { o.NativePacketTunnel = true },
+		func(o *DesktopLinuxSocketOptions) { o.NativeQUICSocket = true },
+		func(o *DesktopLinuxSocketOptions) { o.PeakDirectUDP = true },
+		func(o *DesktopLinuxSocketOptions) { o.AWGFastUDP = true },
+		func(o *DesktopLinuxSocketOptions) { o.AWGStrongUDP = true },
+		func(o *DesktopLinuxSocketOptions) { o.AWGPQPressure = true },
+		func(o *DesktopLinuxSocketOptions) { o.PQWireGuardUDP = true },
+		func(o *DesktopLinuxSocketOptions) { o.HostProtectionOff = true },
+		func(o *DesktopLinuxSocketOptions) { o.UnwrappedTunnelUDP = false },
+		func(o *DesktopLinuxSocketOptions) { o.BufferTunnelUDP = false },
+		func(o *DesktopLinuxSocketOptions) { o.NaiveH3UDP = true },
+	} {
+		copy := o
+		change(&copy)
+		if copy.fixedSegmentation(peer) {
+			t.Fatal("non-packet path obtained a segmentation grant")
+		}
+	}
+	for _, port := range []uint16{0, 53, 853} {
+		copy := o
+		target := netip.AddrPortFrom(peer.Addr(), port)
+		copy.PressurePeer, copy.PhysicalBatchPeer = target, target
+		if copy.fixedSegmentation(target) {
+			t.Fatal("unrelated target obtained batching", port)
+		}
+	}
+	frames := make([][]byte, 8)
+	for i := range frames {
+		frames[i] = bytes.Repeat([]byte{byte(i + 1)}, 1330)
+	}
+	frames[7] = frames[7][:166]
+	calls := 0
+	err := p.sendPhysical(t.Context(), raw, peer, frames, 0, func(_ uintptr, m []desktopFixedMessage) (int, syscall.Errno) {
+		calls++
+		if calls == 2 {
+			if len(m) != 8 {
+				t.Fatal("dropped suffix", len(m))
+			}
+			for i := range frames {
+				h := m[i].header
+				m[i].size = uint32(h.Iov.Len)
+				if h.Control != nil || h.Iovlen != 1 || h.Iov.Base != &frames[i][0] || int(h.Iov.Len) != len(frames[i]) {
+					t.Fatal("changed wire record", i)
+				}
+			}
+			return len(m), 0
+		}
+		if len(m) != 1 || m[0].header.Iovlen != 8 || m[0].header.Control == nil {
+			t.Fatal("wire batch split")
+		}
+		// A failed first submission did not consume any packets. The scalar
+		// kernel fallback must own the complete unsent suffix, once.
+		return -1, unix.EINVAL
+	})
+	if calls != 2 || err != nil || p.room.segment.Load() {
+		t.Fatal("failed to fall back", calls, err)
+	}
+}

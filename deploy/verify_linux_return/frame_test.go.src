@@ -4,12 +4,14 @@ package tun
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -352,6 +354,7 @@ func TestIntactReverseMapping(t *testing.T) {
 // The TUN can present more segments than the caller has free output
 // slots. Exercise a full receive, a scalar reader and the pending tail.
 func TestDesktopSplitResume(t *testing.T) {
+	t.Run("wake", checkLiveTUNRead)
 	for _, proto := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 		for _, width := range []int{1, 4, 8} {
 			t.Run(fmt.Sprintf("protocol-%d-width-%d", proto, width), func(t *testing.T) {
@@ -445,5 +448,129 @@ func TestDesktopSplitResume(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type observedTUNRead struct {
+	syscall.RawConn
+	entered chan struct{}
+}
+
+func (r *observedTUNRead) Read(f func(uintptr) bool) error {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	return r.RawConn.Read(f)
+}
+func checkLiveTUNRead(t *testing.T) {
+	for _, name := range []string{"packet", "proxy", "foreign", "descriptor", "namespace", "external", "unowned", "deadline", "closed", "sparse", "revoked"} {
+		t.Run(name, func(t *testing.T) {
+			link, sender, e := os.Pipe()
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer link.Close()
+			defer sender.Close()
+			raw, e := link.SyscallConn()
+			if e != nil {
+				t.Fatal(e)
+			}
+			r := &observedTUNRead{raw, make(chan struct{}, 2)}
+			proxy := name == "proxy"
+			life := RouterVPNWithRouteECN(t.Context())
+			if proxy {
+				life = RouterVPNWithProxyTCP(RouterVPNWithLocalWindow(t.Context()), "split", "off", "mixed")
+			}
+			life, cancel := context.WithCancel(life)
+			defer cancel()
+			opts := Options{RouterVPNNetworkLifetime: life, Name: "router-vpn", AutoRoute: true, GSO: true, MTU: 1400}
+			d := &NativeTun{tunFile: link, readRawConn: r, options: opts, routervpnOwnedIndex: 1, routervpnNaiveVNET: proxy,
+				vnetHdr: true, pendingBuffer: make([]byte, 65560), writeBuffer: make([]byte, 65560)}
+			permitted := true
+			switch name {
+			case "descriptor":
+				d.options.FileDescriptor = 123
+				permitted = false
+			case "namespace":
+				d.options.NetNs = "another"
+				permitted = false
+			case "external":
+				d.options.EXP_ExternalConfiguration = true
+				permitted = false
+			case "unowned":
+				d.routervpnOwnedIndex = 0
+				permitted = false
+			case "foreign":
+				d.options.RouterVPNNetworkLifetime = t.Context()
+				permitted = false
+			}
+			frame := make([]byte, virtioNetHdrLen+68)
+			ip := frame[virtioNetHdrLen:]
+			ip[0], ip[3], ip[8], ip[9] = 0x45, byte(len(ip)), 64, 17
+			b := make([]byte, 1500)
+			lengths := []int{0}
+			read := func() error {
+				n, err := d.BatchRead([][]byte{b}, 0, lengths)
+				if err == nil && (n != 1 || lengths[0] != len(ip) || !bytes.Equal(b[:len(ip)], ip)) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+			if e = link.SetReadDeadline(time.Now().Add(2 * time.Second)); e != nil {
+				t.Fatal(e)
+			}
+			if name == "deadline" {
+				if e = link.SetReadDeadline(time.Now().Add(-time.Second)); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = sender.Write(frame); e != nil {
+					t.Fatal(e)
+				}
+				if e = read(); !errors.Is(e, os.ErrDeadlineExceeded) {
+					t.Fatal("lost deadline", e)
+				}
+				if e = link.SetReadDeadline(time.Now().Add(time.Second)); e != nil {
+					t.Fatal(e)
+				}
+			} else if name == "closed" || name == "sparse" || name == "revoked" {
+				done := make(chan error, 1)
+				go func() { done <- read() }()
+				select {
+				case <-r.entered:
+				case <-time.After(time.Second):
+					t.Fatal("missing owned reader")
+				}
+				if name == "sparse" {
+					if _, e = sender.Write(frame); e != nil {
+						t.Fatal(e)
+					}
+				} else {
+					if name == "revoked" {
+						cancel()
+					}
+					if e = link.Close(); e != nil {
+						t.Fatal(e)
+					}
+				}
+				select {
+				case e = <-done:
+					if name == "sparse" && e != nil || name != "sparse" && !errors.Is(e, os.ErrClosed) {
+						t.Fatal("wrong terminal result", e)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("reader outlived link")
+				}
+				return
+			} else if _, e = sender.Write(frame); e != nil {
+				t.Fatal(e)
+			}
+			if e = read(); e != nil {
+				t.Fatal(e)
+			}
+			if (len(r.entered) != 0) != permitted {
+				t.Fatal("incorrect TUN readiness admission", name)
+			}
+		})
 	}
 }
