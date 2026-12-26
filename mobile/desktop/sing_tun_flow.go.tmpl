@@ -298,9 +298,13 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 		f.high, f.signal = 0, false
 		return
 	}
-	// Relearn the path after idle. A recent local low sample is
-	// required before any latency increase can count as pressure.
-	if f.minimum == 0 || elapsed < f.minimum || now-f.observed > int64(time.Second) {
+	// A drained request before a bulk transfer is not a comparable
+	// sample. Give simultaneous uploads the same baseline rule even
+	// when only one connection just sent a short request.
+	if now-f.observed > int64(time.Second) {
+		f.minimum = 0
+	}
+	if uint64(f.latest-ack) > 64<<10 && (f.minimum == 0 || elapsed < f.minimum) {
 		f.minimum = elapsed
 	}
 	if now-f.observed >= routervpnFeedbackExpiry {
@@ -308,12 +312,15 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	}
 	f.observed = now
 	useful := f.delivery.window(ack, now)
-	// Use the existing LAN feedback budget. Two successive elevated
-	// samples must leave more than both the measured flight and one
-	// segmented write outstanding. Do not keep asking a drained
-	// sender to reduce its rate. A delayed ACK, a long path or active
-	// ECN recovery must not trigger a new notification.
-	if f.minimum >= routervpnDelayBudget || elapsed < max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget) ||
+	// A transfer can start while the path is already busy. Keep
+	// LAN feedback for a low baseline. With an elevated baseline,
+	// require both a doubling and a full feedback interval of delay.
+	// Leave long paths, drained senders and active recovery alone.
+	threshold := max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget)
+	if f.minimum >= routervpnDelayBudget {
+		threshold = max(routervpnFeedbackPeriod, 2*f.minimum)
+	}
+	if f.minimum == 0 || f.minimum >= routervpnFeedbackPeriod || elapsed < threshold ||
 		uint64(f.latest-ack) <= max(64<<10, useful) || tcp[13]&0x40 != 0 ||
 		(elapsed < routervpnFeedbackPeriod && f.delivery.recovering(now)) {
 		f.high, f.signal = 0, false

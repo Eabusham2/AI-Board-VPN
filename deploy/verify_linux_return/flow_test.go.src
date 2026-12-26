@@ -470,6 +470,7 @@ func testUploadRecovery(t *testing.T) {
 }
 
 func TestDesktopTunnelFeedbackBounds(t *testing.T) {
+	t.Run("comparable-load", testComparableUpload)
 	t.Run("cumulative-return", func(t *testing.T) {
 		const ms = int64(time.Millisecond)
 		const first uint32 = 0xffff9000
@@ -591,4 +592,67 @@ func TestDesktopTunnelFeedbackBounds(t *testing.T) {
 		f.acknowledged(header.TCP(ack), int64(i+2)*ms)
 	}
 	<-complete
+}
+
+// The first upload starts just after a drained request. The other
+// begins with bulk traffic. Their subsequent delivery is identical.
+func testComparableUpload(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	arrival := func(f *routervpnUploadFlight, seq uint32, at, elapsed int64, pending uint32) {
+		f.sent = (at - elapsed) * ms
+		f.end = seq
+		f.latest = seq + pending
+		var ack [20]byte
+		ack[12], ack[13] = 0x50, 0x10
+		binary.BigEndian.PutUint32(ack[8:], seq)
+		f.acknowledged(header.TCP(ack[:]), at*ms)
+	}
+	for _, extra := range []uint32{0, 64 << 10} {
+		var warm, cold routervpnUploadFlight
+		arrival(&warm, 1, 10, 2, extra)
+		for _, f := range []*routervpnUploadFlight{&warm, &cold} {
+			arrival(f, 80001, 30, 9, 128<<10)
+			arrival(f, 160001, 55, 12, 128<<10)
+			arrival(f, 240001, 80, 16, 128<<10)
+			if f.signal || f.minimum != 9*ms {
+				t.Fatalf("short request biased the shared upload: delay %d signal %v", f.minimum, f.signal)
+			}
+			arrival(f, 320001, 110, 21, 128<<10)
+			if f.signal {
+				t.Fatal("one late ACK triggered feedback")
+			}
+			arrival(f, 400001, 140, 22, 128<<10)
+			if !f.signal {
+				t.Fatal("missed persistent queue growth after a busy start")
+			}
+			arrival(f, 480001, 170, 12, 128<<10)
+			if f.signal || f.high != 0 {
+				t.Fatal("stale pressure")
+			}
+			arrival(f, 560001, 1300, 2, 0)
+			if f.minimum != 0 || f.high != 0 || f.signal {
+				t.Fatal("idle sample carried into a new transfer")
+			}
+			arrival(f, 640001, 1350, 36, 128<<10)
+			arrival(f, 720001, 1450, 75, 128<<10)
+			arrival(f, 800001, 1550, 75, 128<<10)
+			if f.signal {
+				t.Fatal("changed control on a long route")
+			}
+		}
+	}
+	for _, v := range []struct {
+		floor, lag int64
+		want       bool
+	}{
+		{7, 11, true}, {8, 19, false}, {8, 20, true}, {12, 23, false}, {12, 24, true}, {20, 48, false},
+	} {
+		var f routervpnUploadFlight
+		arrival(&f, 1000, 30, v.floor, 256<<10)
+		arrival(&f, 100000, 110, v.lag, 256<<10)
+		arrival(&f, 200000, 190, v.lag, 256<<10)
+		if f.signal != v.want {
+			t.Fatal("unexpected persistent pressure threshold", v)
+		}
+	}
 }
