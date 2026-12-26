@@ -370,6 +370,9 @@ func (t *NativeTun) routervpnReadFrame() (int, error) {
 	if life.Err() != nil {
 		return 0, os.ErrClosed
 	}
+	if !t.routervpnBulkRead {
+		return t.tunFile.Read(t.writeBuffer)
+	}
 	// readAccess is held. RawConn pins the file and checks the read
 	// deadline. Never re-read a frame after consuming any of its bytes.
 	var n int
@@ -380,7 +383,10 @@ func (t *NativeTun) routervpnReadFrame() (int, error) {
 			// A single wait also bounds the time that Close could be waiting
 			// for this borrow. Do not re-enter poll after an interruption.
 			ready := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-			_, _ = unix.Poll(ready[:], 16)
+			count, err := unix.Poll(ready[:], 16)
+			if err != nil || count != 1 || ready[0].Revents&unix.POLLIN == 0 {
+				t.routervpnBulkRead = false
+			}
 		}
 		return true
 	})
@@ -442,6 +448,13 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 			}
 			t.pendingLength, t.routervpnSegment = 0, 0
 			return 0, err
+		}
+		// Polling an idle device immediately after forwarding a small
+		// request can delay the local responder. Enable kernel waiting
+		// only on a real burst. readAccess owns this hint, not the peer
+		// policy. An empty interval restores ordinary sparse reads.
+		if used >= 3 || opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 && len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) {
+			t.routervpnBulkRead = true
 		}
 		if fast != nil && opt.GSOType == GSOTCPv4 && t.routervpnSegment == 0 {
 			// Preserve the ordering of earlier ordinary traffic. Never offer a

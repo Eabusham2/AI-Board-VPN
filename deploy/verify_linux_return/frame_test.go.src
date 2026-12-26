@@ -433,6 +433,9 @@ func TestDesktopSplitResume(t *testing.T) {
 						at = virtioNetHdrLen
 						n, e = dev.BatchRead(out, at, sizes)
 					}
+					if seen == 0 && proto == unix.IPPROTO_TCP && !dev.routervpnBulkRead {
+						t.Fatal("segmented TCP transfer did not enable burst reads")
+					}
 					if e != nil || n < 1 || n > width || seen+n > len(want) {
 						t.Fatalf("unfinished receive at %d: count=%d error=%v", seen, n, e)
 					}
@@ -464,7 +467,7 @@ func (r *observedTUNRead) Read(f func(uintptr) bool) error {
 	return r.RawConn.Read(f)
 }
 func checkLiveTUNRead(t *testing.T) {
-	for _, name := range []string{"packet", "proxy", "foreign", "descriptor", "namespace", "external", "unowned", "deadline", "closed", "sparse", "revoked"} {
+	for _, name := range []string{"packet", "proxy", "cold", "drained", "foreign", "descriptor", "namespace", "external", "unowned", "deadline", "closed", "sparse", "revoked"} {
 		t.Run(name, func(t *testing.T) {
 			link, sender, e := os.Pipe()
 			if e != nil {
@@ -487,8 +490,11 @@ func checkLiveTUNRead(t *testing.T) {
 			opts := Options{RouterVPNNetworkLifetime: life, Name: "router-vpn", AutoRoute: true, GSO: true, MTU: 1400}
 			d := &NativeTun{tunFile: link, readRawConn: r, options: opts, routervpnOwnedIndex: 1, routervpnNaiveVNET: proxy,
 				vnetHdr: true, pendingBuffer: make([]byte, 65560), writeBuffer: make([]byte, 65560)}
+			d.routervpnBulkRead = name != "cold"
 			permitted := true
 			switch name {
+			case "cold":
+				permitted = false
 			case "descriptor":
 				d.options.FileDescriptor = 123
 				permitted = false
@@ -519,6 +525,30 @@ func checkLiveTUNRead(t *testing.T) {
 			}
 			if e = link.SetReadDeadline(time.Now().Add(2 * time.Second)); e != nil {
 				t.Fatal(e)
+			}
+			if name == "drained" {
+				if e = link.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); e != nil {
+					t.Fatal(e)
+				}
+				if err := read(); !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("reader failed to wait for idle input", err)
+				}
+				if d.routervpnBulkRead {
+					t.Fatal("idle wait kept the next short exchange on the burst reader")
+				}
+				if len(r.entered) != 1 {
+					t.Fatal("expected one kernel wait only")
+				}
+				if e = link.SetReadDeadline(time.Now().Add(time.Second)); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = sender.Write(frame); e != nil {
+					t.Fatal(e)
+				}
+				if err := read(); err != nil || len(r.entered) != 1 {
+					t.Fatal("sparse read incurred an extra poll after an idle interval", err)
+				}
+				return
 			}
 			if name == "deadline" {
 				if e = link.SetReadDeadline(time.Now().Add(-time.Second)); e != nil {
