@@ -163,6 +163,53 @@ func TestIntactReverseMapping(t *testing.T) {
 			t.Fatal("changed segment", i)
 		}
 	}
+	// A single application request arriving after a merged response
+	// must hand readiness back to the ordinary reader. An ACK or the
+	// server's response tail must keep the active upload/download path.
+	t.Run("request after burst", func(t *testing.T) {
+		if !device.routervpnBulkRead {
+			t.Fatal("merged response did not arm the reader")
+		}
+		for _, tc := range []struct {
+			name string
+			port uint16
+			data int
+			bulk bool
+		}{
+			{"ack", app.Port(), 0, true},
+			{"response tail", s.tcpPort, 11, true},
+			{"request", app.Port(), 7, false},
+		} {
+			frame := make([]byte, virtioNetHdrLen+40+tc.data)
+			p := frame[virtioNetHdrLen:]
+			p[0], p[8], p[9] = 0x45, 64, unix.IPPROTO_TCP
+			binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+			copy(p[12:], app.Addr().AsSlice())
+			copy(p[16:], service.Addr().AsSlice())
+			tcp := header.TCP(p[20:])
+			tcp.SetSourcePort(tc.port)
+			tcp.SetDestinationPort(service.Port())
+			if tc.port == s.tcpPort {
+				copy(p[16:], s.inet4NextAddress.AsSlice())
+				tcp.SetDestinationPort(port)
+			}
+			tcp[12], tcp[13] = 0x50, 0x10
+			if tc.data > 0 {
+				tcp[13] = 0x18
+				tcp[len(tcp)-1] = 0x42
+			}
+			if _, err := peer.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			n, err := read(bufs, virtioNetHdrLen, sizes)
+			if err != nil || n != 1 || sizes[0] != len(p) || !bytes.Equal(bufs[0][virtioNetHdrLen:virtioNetHdrLen+sizes[0]], p) {
+				t.Fatalf("packet changed during %s: count=%d err=%v", tc.name, n, err)
+			}
+			if device.routervpnBulkRead != tc.bulk {
+				t.Fatal("wrong wait after", tc.name)
+			}
+		}
+	})
 	t.Run("established upload", func(t *testing.T) {
 		// A proxy upload starts at the local application. The dispatcher
 		// must already have accepted it and the local listener must own it.
@@ -602,5 +649,57 @@ func checkLiveTUNRead(t *testing.T) {
 				t.Fatal("incorrect TUN readiness admission", name)
 			}
 		})
+	}
+}
+
+func TestDesktopProxyAfterBurst(t *testing.T) {
+	s := &System{inet4Address: netip.MustParseAddr("172.29.94.1"), tcpPort: 30701, inet6Address: netip.MustParseAddr("fd00::1"), tcpPort6: 30702}
+	for _, family := range []int{4, 6} {
+		off, listen, source := 20, s.tcpPort, 12
+		if family == 6 {
+			off, listen, source = 40, s.tcpPort6, 8
+		}
+		frame := make([]byte, off+32+4)
+		if family == 4 {
+			frame[0], frame[3], frame[8], frame[9] = 0x45, byte(len(frame)), 64, unix.IPPROTO_TCP
+			copy(frame[12:], s.inet4Address.AsSlice())
+			copy(frame[16:], netip.MustParseAddr("198.51.100.8").AsSlice())
+		} else {
+			frame[0], frame[5], frame[6], frame[7] = 0x60, 36, unix.IPPROTO_TCP, 64
+			copy(frame[8:], s.inet6Address.AsSlice())
+			copy(frame[24:], netip.MustParseAddr("2001:db8::8").AsSlice())
+		}
+		tcp := header.TCP(frame[off:])
+		tcp.SetSourcePort(47103)
+		tcp.SetDestinationPort(443)
+		tcp[12], tcp[13] = 0x80, 0x18
+		before := bytes.Clone(frame)
+		if !s.routervpnProxyRequest(frame) || !bytes.Equal(frame, before) {
+			t.Fatal("request detection changed input or overlooked TCP payload", family)
+		}
+		tcp.SetSourcePort(listen)
+		if s.routervpnProxyRequest(frame) {
+			t.Fatal("server response tail disarmed read", family)
+		}
+		tcp.SetSourcePort(47103)
+		for _, value := range []byte{0x90, 0xa0, 0x40} {
+			tcp[12] = value
+			if s.routervpnProxyRequest(frame) {
+				t.Fatal("empty or invalid payload", family, value)
+			}
+		}
+		tcp[12] = 0x80
+		frame[source] ^= 1
+		if s.routervpnProxyRequest(frame) {
+			t.Fatal("foreign source", family)
+		}
+		for n := 0; n < len(frame); n++ {
+			if s.routervpnProxyRequest(frame[:n]) {
+				t.Fatal("incomplete header", n)
+			}
+		}
+		if allocs := testing.AllocsPerRun(500, func() { s.routervpnProxyRequest(before) }); allocs != 0 {
+			t.Fatalf("IPv%d request detection allocated %.2f times", family, allocs)
+		}
 	}
 }

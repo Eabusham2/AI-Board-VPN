@@ -213,15 +213,46 @@ func (t *NativeTun) routervpnReplyReader(s *System) func([][]byte, int, []int) (
 		s.tcpNat4 == nil || s.tcpPort == 0 || !s.inet4Address.Is4() || !s.inet4NextAddress.Is4() {
 		return nil
 	}
-	accept := func(frame []byte, opt GSOOptions) (bool, error) {
-		if t.options.RouterVPNNetworkLifetime.Err() != nil {
-			return false, nil
-		}
-		return routervpnTryTCPReturn(s, frame, opt, t.routervpnWriteReturn)
-	}
 	return func(bufs [][]byte, offset int, sizes []int) (int, error) {
-		return t.routervpnReadBatch(bufs, offset, sizes, accept)
+		return t.routervpnReadBatch(bufs, offset, sizes, s)
 	}
+}
+
+// A forwarded request can wake a local response writer. Do not keep the
+// bulk reader waiting in the kernel while that writer needs the Go poller.
+// The hint affects only how the next read waits. NAT, authorization and
+// delivery still handle the original packet in the ordinary order.
+func (s *System) routervpnProxyRequest(payload []byte) bool {
+	// Only inspect transport boundaries. Building a full dispatcher entry
+	// here would allocate on every ACK even though it is about to be parsed.
+	var tcp header.TCP
+	var listener uint16
+	switch header.IPVersion(payload) {
+	case header.IPv4Version:
+		ip := header.IPv4(payload)
+		if !ip.IsValid(len(payload)) || ip.TransportProtocol() != header.TCPProtocolNumber ||
+			ip.More() || ip.FragmentOffset() != 0 || ip.SourceAddr() != s.inet4Address {
+			return false
+		}
+		tcp, listener = header.TCP(ip.Payload()), s.tcpPort
+	case header.IPv6Version:
+		ip := header.IPv6(payload)
+		if !ip.IsValid(len(payload)) || ip.SourceAddr() != s.inet6Address {
+			return false
+		}
+		protocol, body, fragment, ok := skipIPv6ExtensionHeaders(uint8(ip.TransportProtocol()), ip.Payload())
+		if !ok || fragment || protocol != uint8(header.TCPProtocolNumber) {
+			return false
+		}
+		tcp, listener = header.TCP(body), s.tcpPort6
+	default:
+		return false
+	}
+	if len(tcp) < header.TCPMinimumSize || listener == 0 || tcp.SourcePort() == listener {
+		return false
+	}
+	headerLen := int(tcp.DataOffset())
+	return headerLen >= header.TCPMinimumSize && headerLen < len(tcp)
 }
 
 func (t *NativeTun) routervpnWriteReturn(frame []byte) (int, error) {
@@ -407,7 +438,7 @@ func (t *NativeTun) routervpnReadFrame() (int, error) {
 // One virtio frame can describe more data than the caller has receive
 // slots. Keep the original frame until its last segment is delivered.
 // Both Read and BatchRead share readAccess and the same continuation.
-func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int, fast func([]byte, GSOOptions) (bool, error)) (int, error) {
+func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int, proxy *System) (int, error) {
 	if len(buffers) == 0 || offset < 0 || len(sizes) < len(buffers) {
 		return 0, io.ErrShortBuffer
 	}
@@ -456,15 +487,20 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 		if used >= 3 || opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 && len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) {
 			t.routervpnBulkRead = true
 		}
-		if fast != nil && opt.GSOType == GSOTCPv4 && t.routervpnSegment == 0 {
+		if t.routervpnBulkRead && proxy != nil && opt.GSOType == GSONone && proxy.routervpnProxyRequest(payload) {
+			t.routervpnBulkRead = false
+		}
+		if proxy != nil && opt.GSOType == GSOTCPv4 && t.routervpnSegment == 0 {
 			// Preserve the ordering of earlier ordinary traffic. Never offer a
 			// partially consumed packet to the whole-frame path a second time.
 			if used > 0 {
 				break
 			}
-			if handled, e := fast(frame, opt); handled || e != nil {
-				t.pendingLength = 0
-				return 0, e
+			if t.options.RouterVPNNetworkLifetime.Err() == nil {
+				if handled, e := routervpnTryTCPReturn(proxy, frame, opt, t.routervpnWriteReturn); handled || e != nil {
+					t.pendingLength = 0
+					return 0, e
+				}
 			}
 		}
 		count := gsoSegmentCount(payload, opt)
