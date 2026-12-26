@@ -1,0 +1,36 @@
+// Embedded Router VPN only. An admission uses the same Xray pipe,
+// size policy, notifications and native buffers as Connection.Write.
+// Returning a wait channel means the caller still owns the entire input.
+package pipe
+
+import (
+	"github.com/xtls/xray-core/common/buf"
+	"io"
+)
+
+func (w *Writer) RouterVPNStreamInput() func([]byte) (<-chan struct{}, <-chan struct{}, error) {
+	p := w.pipe
+	if p == nil || p.option.discardOverflow {
+		return nil
+	}
+	return func(b []byte) (<-chan struct{}, <-chan struct{}, error) {
+		if len(b) > 32<<10 {
+			return nil, nil, io.ErrShortBuffer
+		}
+		if len(b) == 0 {
+			return nil, nil, nil
+		}
+		mb := buf.MergeBytes(make(buf.MultiBuffer, 0, len(b)/buf.Size+1), b)
+		err := p.writeMultiBufferInternal(mb)
+		if err == nil {
+			p.readSignal.Signal()
+			return nil, nil, nil
+		}
+		buf.ReleaseMulti(mb)
+		if err == errBufferFull {
+			return p.writeSignal.Wait(), p.done.Wait(), nil
+		}
+		p.readSignal.Signal()
+		return nil, nil, err
+	}
+}

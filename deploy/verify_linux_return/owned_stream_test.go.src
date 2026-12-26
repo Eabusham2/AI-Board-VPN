@@ -2,13 +2,17 @@ package routervpnxray
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/applexray"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 	xbuf "github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/transport/pipe"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -136,4 +140,121 @@ func TestOwnedTCPNativeVectors(t *testing.T) {
 			t.Fatal("write wrapper bypassed", guard.writes)
 		}
 	}
+}
+
+func ownedInput(t *testing.T) (*applexray.StreamConn, *pipe.Reader, *pipe.Writer) {
+	t.Helper()
+	rx, tx := pipe.New(pipe.WithSizeLimit(0))
+	down, up := pipe.New()
+	wire := cnc.NewConnection(cnc.ConnectionInputMulti(tx), cnc.ConnectionOutputMulti(down))
+	ctx, cancel := context.WithCancel(t.Context())
+	base := &rayConn{Conn: wire, cancel: cancel, stop: func() bool { return true }, release: func() {}}
+	transport := &streamRay{rayConn: base, reader: wire.(xbuf.Reader)}
+	stream := applexray.NewStreamConn(ctx, transport, wire.RemoteAddr())
+	t.Cleanup(func() { stream.Close(); cancel(); rx.Interrupt(); up.Close() })
+	return stream, rx, tx
+}
+
+type countedPipe struct{ *pipe.Writer }
+
+func TestOwnedTCPStreamInput(t *testing.T) {
+	t.Run("loaded deadline", func(t *testing.T) {
+		s, r, w := ownedInput(t)
+		if err := w.WriteMultiBuffer(xbuf.MergeBytes(nil, []byte("before"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetWriteDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := s.Write([]byte("not sent"))
+		if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("accepted data before dispatcher space: %d %v", n, err)
+		}
+		msg, err := r.ReadMultiBuffer()
+		if err != nil || msg.String() != "before" {
+			t.Fatal(err)
+		}
+		xbuf.ReleaseMulti(msg)
+		if err = s.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if n, err = s.Write([]byte("after")); n != 5 || err != nil {
+			t.Fatal(n, err)
+		}
+		msg, err = r.ReadMultiBuffer()
+		if err != nil || msg.String() != "after" {
+			t.Fatal("overlap or late data", err)
+		}
+		xbuf.ReleaseMulti(msg)
+	})
+	t.Run("partial timeout and exact recovery", func(t *testing.T) {
+		s, r, _ := ownedInput(t)
+		body := bytes.Repeat([]byte{53}, (32<<10)+7)
+		if err := s.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := s.Write(body)
+		if n != 32<<10 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(n, err)
+		}
+		clear(body[:n])
+		first, err := r.ReadMultiBuffer()
+		if err != nil || first.String() != string(bytes.Repeat([]byte{53}, n)) {
+			t.Fatal("prefix lost or reused", err)
+		}
+		xbuf.ReleaseMulti(first)
+		if err := s.SetDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.Write(body[n:]); n != 7 || err != nil {
+			t.Fatal(n, err)
+		}
+		second, err := r.ReadMultiBuffer()
+		if err != nil || second.String() != string(body[n:]) {
+			t.Fatal("wrong suffix", err)
+		}
+		xbuf.ReleaseMulti(second)
+	})
+	t.Run("dispatcher interrupted", func(t *testing.T) {
+		s, r, _ := ownedInput(t)
+		if n, e := s.Write([]byte("one")); n != 3 || e != nil {
+			t.Fatal(n, e)
+		}
+		fail := make(chan error, 1)
+		go func() { _, e := s.Write([]byte("two")); fail <- e }()
+		r.Interrupt()
+		select {
+		case e := <-fail:
+			if !errors.Is(e, io.ErrClosedPipe) {
+				t.Fatal(e)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("dispatcher did not wake writer")
+		}
+		select {
+		case <-s.StreamDone():
+		default:
+			t.Fatal("failed write retained an owner")
+		}
+	})
+	t.Run("retain wrapped and discard policies", func(t *testing.T) {
+		for _, discard := range []bool{true, false} {
+			r, w := pipe.New(pipe.DiscardOverflow())
+			var writer xbuf.Writer = w
+			if !discard {
+				r.Interrupt()
+				r, w = pipe.New()
+				writer = &countedPipe{w}
+			}
+			down, up := pipe.New()
+			wire := cnc.NewConnection(cnc.ConnectionInputMulti(writer), cnc.ConnectionOutputMulti(down))
+			s := &streamRay{rayConn: &rayConn{Conn: wire}}
+			if s.RouterVPNStreamInput() != nil {
+				t.Fatal("unwrapped an ineligible input")
+			}
+			wire.Close()
+			up.Close()
+			r.Interrupt()
+		}
+	})
 }

@@ -568,3 +568,100 @@ func TestNativeTCPScalarFallback(t *testing.T) {
 		t.Fatal(e, v)
 	}
 }
+
+// The dispatcher owns admission. The old bridge could report a successful
+// write as soon as its worker read a chunk, before the transport accepted it.
+type pressuredStream struct {
+	*pairedBatchReader
+	try func([]byte) (<-chan struct{}, <-chan struct{}, error)
+}
+
+func (w *pressuredStream) RouterVPNStreamInput() func([]byte) (<-chan struct{}, <-chan struct{}, error) {
+	return w.try
+}
+
+func TestStreamPendingAdmission(t *testing.T) {
+	for _, end := range []string{"move deadline", "owner", "close", "queue closed", "resume"} {
+		t.Run(end, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a, b := net.Pipe()
+			defer b.Close()
+			waiting, closed, ready := make(chan struct{}, 8), make(chan struct{}), make(chan struct{})
+			var got bytes.Buffer
+			wire := &pressuredStream{
+				pairedBatchReader: &pairedBatchReader{&batchTestTransport{Conn: a, quit: make(chan struct{}), reads: make(chan struct{}, 2)}},
+				try: func(p []byte) (<-chan struct{}, <-chan struct{}, error) {
+					select {
+					case <-ready:
+						got.Write(p)
+						return nil, nil, nil
+					default:
+						waiting <- struct{}{}
+						return ready, closed, nil
+					}
+				},
+			}
+			c := NewStreamConn(ctx, wire, b.RemoteAddr())
+			defer c.Close()
+			if err := c.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				n   int
+				err error
+			}
+			replies := make(chan result, 2)
+			write := func() { n, err := c.Write([]byte("ordered")); replies <- result{n, err} }
+			go write()
+			select {
+			case <-waiting:
+			case <-time.After(time.Second):
+				t.Fatal("missing admission")
+			}
+			go write()
+			switch end {
+			case "move deadline":
+				if err := c.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			case "owner":
+				cancel()
+			case "close":
+				c.Close()
+			case "queue closed":
+				close(closed)
+			case "resume":
+				if err := c.SetWriteDeadline(time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				close(ready)
+			}
+			for range 2 {
+				select {
+				case r := <-replies:
+					if end == "resume" {
+						if r.n != 7 || r.err != nil {
+							t.Fatal(r.n, r.err)
+						}
+					} else if r.n != 0 || r.err == nil || end == "move deadline" && !errors.Is(r.err, os.ErrDeadlineExceeded) {
+						t.Fatal(end, r.n, r.err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("writer retained after " + end)
+				}
+			}
+			if end == "resume" {
+				if got.String() != "orderedordered" {
+					t.Fatal("lost or repeated input")
+				}
+			} else if got.Len() != 0 {
+				t.Fatal("unadmitted bytes")
+			}
+			c.Close()
+			if n, err := c.Write([]byte{42}); n != 0 || err == nil {
+				t.Fatal("accepted after close")
+			}
+		})
+	}
+}

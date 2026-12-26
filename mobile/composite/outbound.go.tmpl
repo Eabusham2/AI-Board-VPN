@@ -200,7 +200,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		release(nil)
 		return nil, errors.New("composite TCP child returned no connection")
 	}
-	// SIP003 WebSocket streams do not implement net.Conn deadlines. The same
+	// SIP003 WebSocket streams lack read deadlines. The same
 	// bounded adapter used by native Xray gives every composite TCP lane real
 	// deadlines while retaining the caller and captured tunnel cancellation.
 	transport := &ownedStream{Conn: conn, release: release, stop: stop}
@@ -266,6 +266,13 @@ type compositeRecords struct {
 	slots  [2]compositeRecord
 }
 type compositeRecord struct{ data *buf.Buffer }
+
+// Forward only the authenticated guard's capability. Neither the underlying
+// socket nor the cipher is available to the caller.
+func (s *compositeRecords) RouterVPNAuthenticatedWriteDeadline() bool {
+	w, ok := s.Conn.(interface{ RouterVPNAuthenticatedWriteDeadline() bool })
+	return ok && w.RouterVPNAuthenticatedWriteDeadline()
+}
 
 func (*compositeRecords) IndependentStreamBatches() bool { return true }
 func (s *compositeRecords) ReadStreamBatch() (applexray.StreamBatch, error) {

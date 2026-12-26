@@ -37,7 +37,8 @@ type streamRead struct {
 }
 
 type StreamConn struct {
-	net.Conn
+	input     *streamInput
+	client    net.Conn
 	transport net.Conn
 	bridge    net.Conn
 	remote    net.Addr
@@ -58,7 +59,6 @@ type StreamConn struct {
 }
 
 func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *StreamConn {
-	client, bridge := net.Pipe()
 	// Only independent native batches can be queued while their
 	// predecessor is still in use. One extra slot permits a ready
 	// suffix to be returned without another wakeup or an I/O wait.
@@ -66,8 +66,23 @@ func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *
 	if pair, ok := transport.(streamBatchPair); ok && pair.IndependentStreamBatches() {
 		ready = 1
 	}
-	conn := &StreamConn{Conn: client, transport: transport, bridge: bridge, remote: remote, done: make(chan struct{}),
+	conn := &StreamConn{transport: transport, remote: remote, done: make(chan struct{}),
 		available: make(chan streamRead, ready), consumed: make(chan struct{}, ready+1), changed: make(chan struct{})}
+	if ready != 0 {
+		switch w := transport.(type) {
+		case streamInputSource:
+			if try := w.RouterVPNStreamInput(); try != nil {
+				conn.input = &streamInput{try: try, owner: owner, changed: make(chan struct{})}
+			}
+		case streamFrameWriter:
+			if w.RouterVPNAuthenticatedWriteDeadline() {
+				conn.input = &streamInput{owner: owner}
+			}
+		}
+	}
+	if conn.input == nil {
+		conn.client, conn.bridge = net.Pipe()
+	}
 	go func() {
 		select {
 		case <-owner.Done():
@@ -76,7 +91,9 @@ func NewStreamConn(owner context.Context, transport net.Conn, remote net.Addr) *
 		}
 	}()
 	go conn.receive()
-	go func() { _, _ = io.CopyBuffer(transport, bridge, make([]byte, 32*1024)); _ = conn.Close() }()
+	if conn.bridge != nil {
+		go func() { _, _ = io.CopyBuffer(transport, conn.bridge, make([]byte, 32*1024)); _ = conn.Close() }()
+	}
 	return conn
 }
 
@@ -345,20 +362,22 @@ func (c *StreamConn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {
 		return err
 	}
-	return c.Conn.SetWriteDeadline(t)
+	return c.SetWriteDeadline(t)
 }
 func (c *StreamConn) closeWithReadError(err error) error {
 	c.once.Do(func() {
 		c.readErr = err
-		close(c.done)
+		c.stopInput()
 		c.readMu.Lock()
 		if c.pending.batch != nil {
 			c.pending.batch.Release()
 		}
 		c.pending = streamRead{}
 		c.readMu.Unlock()
-		_ = c.Conn.Close()
-		_ = c.bridge.Close()
+		if c.bridge != nil {
+			_ = c.client.Close()
+			_ = c.bridge.Close()
+		}
 		c.closeErr = c.transport.Close()
 	})
 	return c.closeErr
@@ -371,3 +390,153 @@ func (c *StreamConn) StreamDone() <-chan struct{} { return c.done }
 func (c *StreamConn) Close() error         { return c.closeWithReadError(net.ErrClosed) }
 func (c *StreamConn) LocalAddr() net.Addr  { return c.transport.LocalAddr() }
 func (c *StreamConn) RemoteAddr() net.Addr { return c.remote }
+
+// A native queue can report that it copied one whole chunk, or return the
+// channels that signal room and closure, with no bytes transferred. Xray's
+// public net.Conn deadline methods are stubs. Never use them for admission.
+type streamInputSource interface {
+	RouterVPNStreamInput() func([]byte) (<-chan struct{}, <-chan struct{}, error)
+}
+
+// Only the authenticated WebSocket adapter has a write deadline and no
+// read deadline. Its Write must still go through the complete cipher owner.
+type streamFrameWriter interface {
+	RouterVPNAuthenticatedWriteDeadline() bool
+}
+
+type streamInput struct {
+	try      func([]byte) (<-chan struct{}, <-chan struct{}, error)
+	owner    context.Context
+	serial   sync.Mutex
+	mu       sync.Mutex
+	deadline time.Time
+	changed  chan struct{}
+	inFrame  bool
+}
+
+func (c *StreamConn) SetWriteDeadline(t time.Time) error {
+	s := c.input
+	if s == nil {
+		return c.client.SetWriteDeadline(t)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-c.done:
+		return net.ErrClosed
+	default:
+	}
+	if s.try == nil {
+		if err := c.transport.SetWriteDeadline(t); err != nil {
+			return err
+		}
+	} else {
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
+	s.deadline = t
+	return nil
+}
+
+// Fence admission against Close. Do not wait for a writer blocked on the
+// peer. Interrupt an unfinished encrypted frame before retiring its owner.
+func (c *StreamConn) stopInput() {
+	if s := c.input; s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		close(c.done)
+		if s.inFrame {
+			_ = c.transport.SetWriteDeadline(time.Now())
+		}
+		return
+	}
+	close(c.done)
+}
+
+// Keep the previous bridge's 32 KiB upper bound, including on mux frames.
+// A timeout before admission leaves the stream usable. A partial encrypted
+// frame cannot be retried safely, so an actual writer error is terminal.
+func (c *StreamConn) Write(b []byte) (int, error) {
+	s := c.input
+	if s == nil {
+		return c.client.Write(b)
+	}
+	s.serial.Lock()
+	defer s.serial.Unlock()
+	n := 0
+	for {
+		s.mu.Lock()
+		select {
+		case <-c.done:
+			s.mu.Unlock()
+			return n, net.ErrClosed
+		default:
+		}
+		if s.owner.Err() != nil {
+			s.mu.Unlock()
+			return n, net.ErrClosed
+		}
+		deadline, changed := s.deadline, s.changed
+		if !deadline.IsZero() && !deadline.After(time.Now()) {
+			s.mu.Unlock()
+			return n, os.ErrDeadlineExceeded
+		}
+		if n == len(b) {
+			s.mu.Unlock()
+			return n, nil
+		}
+		end := n + min(len(b)-n, 32<<10)
+		if s.try == nil {
+			s.inFrame = true
+			s.mu.Unlock()
+			m, err := c.transport.Write(b[n:end])
+			if m < 0 || m > end-n {
+				m, err = 0, io.ErrShortWrite
+			}
+			n += m
+			if err == nil && n != end {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				_ = c.Close()
+				return n, err
+			}
+			s.mu.Lock()
+			s.inFrame = false
+			s.mu.Unlock()
+		} else {
+			ready, closed, err := s.try(b[n:end])
+			s.mu.Unlock()
+			if err != nil {
+				_ = c.Close()
+				return n, err
+			}
+			if ready != nil {
+				tick, stop := timer(deadline)
+				select {
+				case <-ready:
+				case <-tick:
+				case <-changed:
+				case <-c.done:
+					stop()
+					return n, net.ErrClosed
+				case <-closed:
+					stop()
+					_ = c.Close()
+					return n, io.ErrClosedPipe
+				case <-s.owner.Done():
+					stop()
+					return n, net.ErrClosed
+				}
+				stop()
+				// Ignore stale wakeups. Retry the identical unaccepted suffix only
+				// after checking the current deadline and both lifetime guards.
+				continue
+			}
+			n = end
+		}
+		if n == len(b) {
+			return n, nil
+		}
+	}
+}

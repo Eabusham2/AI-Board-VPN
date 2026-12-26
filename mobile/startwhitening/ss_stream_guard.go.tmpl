@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/experimental/libbox/routervpn/startwhitening"
+	"github.com/sagernet/sing-box/transport/v2raywebsocket"
 	vmess "github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -111,7 +112,14 @@ func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 		return owned, nil
 	}
 	_, waiter := cipher.(N.ReadWaiter)
-	return &routerVPNStreamGuard{StreamGuard: owned.(*startwhitening.StreamGuard), waiter: waiter,
+	// Only the pinned post-upgrade WebSocket implements real write deadlines.
+	// Keep every write on the captured owner, including mux and cipher state.
+	frame := raw
+	if mux, ok := raw.(*vmess.MuxConnWrapper); ok {
+		frame = mux.Conn
+	}
+	_, framed := frame.(*v2raywebsocket.WebsocketConn)
+	return &routerVPNStreamGuard{StreamGuard: owned.(*startwhitening.StreamGuard), waiter: waiter, framed: framed,
 		frontHeadroom: N.CalculateFrontHeadroom(cipher), rearHeadroom: N.CalculateRearHeadroom(cipher)}, nil
 }
 
@@ -119,9 +127,12 @@ func routerVPNDialStream(ctx context.Context, raw net.Conn, method interface {
 // operation stays inside the original guard's direction lock and Close join.
 type routerVPNStreamGuard struct {
 	*startwhitening.StreamGuard
+	framed                      bool
 	waiter                      bool
 	frontHeadroom, rearHeadroom int
 }
+
+func (c *routerVPNStreamGuard) RouterVPNAuthenticatedWriteDeadline() bool { return c.framed }
 
 func (c *routerVPNStreamGuard) ReadBuffer(buffer *buf.Buffer) error {
 	return c.ReadAuthenticatedStream(func(cipher net.Conn) error {

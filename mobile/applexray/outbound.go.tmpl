@@ -23,6 +23,7 @@ import (
 	xcommon "github.com/xtls/xray-core/common"
 	xbuf "github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/net/cnc"
 	xsession "github.com/xtls/xray-core/common/session"
 	xcore "github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -354,6 +355,15 @@ type streamRay struct {
 type streamBatch struct{ pending xbuf.MultiBuffer }
 
 func (*streamRay) IndependentStreamBatches() bool { return true }
+
+// Only an original Xray TCP connection can lend its own dispatcher.
+// A layer or statistics wrapper must retain its normal Write semantics.
+func (c *streamRay) RouterVPNStreamInput() func([]byte) (<-chan struct{}, <-chan struct{}, error) {
+	if client, ok := c.Conn.(*cnc.Connection); ok && client != nil {
+		return client.RouterVPNStreamInput()
+	}
+	return nil
+}
 
 func (c *streamRay) ReadStreamBatch() (applexray.StreamBatch, error) {
 	batch, err := c.reader.ReadMultiBuffer()

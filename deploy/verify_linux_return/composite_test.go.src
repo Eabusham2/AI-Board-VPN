@@ -186,3 +186,94 @@ func TestCompositeWholeRecord(t *testing.T) {
 		}
 	}
 }
+
+type authenticatedWriter struct {
+	*testRecordReader
+	entered chan int
+}
+
+func (*authenticatedWriter) RouterVPNAuthenticatedWriteDeadline() bool { return true }
+func (s *authenticatedWriter) Write(b []byte) (int, error) {
+	s.entered <- len(b)
+	return s.Conn.Write(b)
+}
+
+func TestCompositeGuardedWrite(t *testing.T) {
+	for _, end := range []string{"deadline", "close", "cancel", "success"} {
+		t.Run(end, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a, b := net.Pipe()
+			defer b.Close()
+			child := &authenticatedWriter{
+				testRecordReader: &testRecordReader{Conn: a, queue: make(chan *buf.Buffer), retired: make(chan struct{})},
+				entered:          make(chan int, 4),
+			}
+			done := make(chan struct{})
+			holder := &ownedStream{Conn: child, stop: func() bool { return true }, release: func(error) { close(done) }}
+			stream, _ := compositeStream(ctx, "ss-v2ray", holder, b.RemoteAddr())
+			defer stream.Close()
+			if err := stream.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := stream.Write([]byte("late")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || len(child.entered) != 0 {
+				t.Fatal(n, err)
+			}
+			if err := stream.SetDeadline(time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			body := bytes.Repeat([]byte("protected"), 8193)
+			complete := make(chan error, 1)
+			go func() {
+				n, err := stream.Write(body)
+				if end == "success" && n != len(body) || end != "success" && n != 0 {
+					err = io.ErrUnexpectedEOF
+				}
+				complete <- err
+			}()
+			select {
+			case size := <-child.entered:
+				if size != 32<<10 {
+					t.Fatal(size)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("guard missing")
+			}
+			switch end {
+			case "deadline":
+				if err := stream.SetWriteDeadline(time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			case "close":
+				stream.Close()
+			case "cancel":
+				cancel()
+			case "success":
+				data := make([]byte, len(body))
+				b.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := io.ReadFull(b, data); err != nil || !bytes.Equal(body, data) {
+					t.Fatal("write ordering", err)
+				}
+			}
+			select {
+			case err := <-complete:
+				if (err == nil) != (end == "success") || errors.Is(err, io.ErrUnexpectedEOF) || end == "deadline" && !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("unexpected completion", end, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stuck writer")
+			}
+			if end == "success" {
+				stream.Close()
+			}
+			select {
+			case <-done:
+				if child.closed.Load() != 1 {
+					t.Fatal(child.closed.Load())
+				}
+			case <-time.After(time.Second):
+				t.Fatal("retained cipher")
+			}
+		})
+	}
+}

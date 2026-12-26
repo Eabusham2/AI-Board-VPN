@@ -1,0 +1,25 @@
+// Embedded Router VPN only. Keep Xray's own completion and write
+// ownership checks. Never unwrap a size counter or another writer.
+package cnc
+
+import (
+	"github.com/xtls/xray-core/transport/pipe"
+	"io"
+)
+
+func (c *Connection) RouterVPNStreamInput() func([]byte) (<-chan struct{}, <-chan struct{}, error) {
+	w, ok := c.writer.(*pipe.Writer)
+	if !ok || w == nil || c.done == nil {
+		return nil
+	}
+	send := w.RouterVPNStreamInput()
+	if send == nil {
+		return nil
+	}
+	return func(p []byte) (<-chan struct{}, <-chan struct{}, error) {
+		if c.done.Done() {
+			return nil, nil, io.ErrClosedPipe
+		}
+		return send(p)
+	}
+}
