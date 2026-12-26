@@ -594,10 +594,17 @@ func (t *NativeTun) routervpnLocalPeerRoute(parent netlink.Route) (netlink.Route
 		o.FileDescriptor != 0 || o.EXP_ExternalConfiguration || o.MTU < 1280 || o.MTU > 1500 ||
 		o.IPRoute2TableIndex <= 0 || uint64(o.IPRoute2TableIndex) > 1<<32-1 ||
 		(o.IPRoute2TableIndex >= unix.RT_TABLE_COMPAT && o.IPRoute2TableIndex <= unix.RT_TABLE_LOCAL) ||
-		len(o.Inet4Address) != 1 || o.Inet4Address[0] != netip.MustParsePrefix("172.29.94.1/30") {
+		len(o.Inet4Address) != 1 {
 		return netlink.Route{}, false
 	}
-	peer := o.Inet4Address[0].Addr().Next()
+	// Split and Dual Transport inherit distinct TUN subnets. Use the
+	// same private /30 pair selected by System, and require that the
+	// captured gateway and the installed route agree with that pair.
+	home := o.Inet4Address[0]
+	if !home.IsValid() || !home.Addr().Is4() || !home.Addr().IsPrivate() || home.Bits() != 30 || home.Addr() != home.Masked().Addr().Next() {
+		return netlink.Route{}, false
+	}
+	peer := home.Addr().Next()
 	prefix, ok := routervpnLinuxRoutePrefix(parent.Dst)
 	if !ok || !prefix.Contains(peer) || prefix.Bits() == 32 || prefix != prefix.Masked() ||
 		o.Inet4GatewayAddr() != peer {

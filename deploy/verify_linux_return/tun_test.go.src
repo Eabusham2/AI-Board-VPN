@@ -195,6 +195,42 @@ func checkDesktopLocalFeedback(t *testing.T) {
 	if !ok || r.Dst.String() != "172.29.94.2/32" || r.QuickACK != 1 || r.Table != 2022 || r.LinkIndex != 4 || len(r.Gw) != 0 || r.Window != 0 || r.Features != 0 || r.Scope != netlink.SCOPE_LINK || r.Protocol != unix.RTPROT_STATIC {
 		t.Fatal("incorrect local feedback route", ok, r)
 	}
+
+	for _, tc := range []struct {
+		mode, stack, home string
+		allowed           bool
+	}{
+		{"split", "mixed", "172.19.3.1/30", true},
+		{"max", "", "172.19.4.1/30", true},
+		{"hysteria2", "system", "172.19.0.1/30", true},
+		{"custom", "system", "172.29.94.1/30", true},
+		{"wg", "system", "172.29.94.1/30", false},
+		{"custom", "system", "192.0.2.1/30", false},
+		{"custom", "system", "127.0.0.1/30", false},
+		{"custom", "system", "172.19.3.0/30", false},
+		{"custom", "system", "172.19.3.2/30", false},
+		{"custom", "system", "172.19.3.1/24", false},
+		{"custom", "system", "172.19.3.1/31", false},
+		{"custom", "system", "fd29:94::1/126", false},
+	} {
+		n := dev()
+		n.options.RouterVPNNetworkLifetime = RouterVPNWithProxyTCP(RouterVPNWithLocalWindow(t.Context()), tc.mode, "off", tc.stack)
+		addr := netip.MustParsePrefix(tc.home)
+		n.options.Inet4Address = []netip.Prefix{addr}
+		next := addr.Addr().Next()
+		route := parent
+		route.Gw = next.AsSlice()
+		if got, ok := n.routervpnLocalPeerRoute(route); ok != tc.allowed || ok && (got.Dst.String() != netip.PrefixFrom(next, 32).String() || got.QuickACK != 1 || got.Table != 2022 || got.LinkIndex != 4) {
+			t.Fatalf("unexpected local ACK selection for %s %s", tc.mode, tc.home)
+		}
+		if !tc.allowed {
+			continue
+		}
+		n.options.Inet4Address = append(n.options.Inet4Address, home)
+		if _, ok := n.routervpnLocalPeerRoute(route); ok {
+			t.Fatal("ambiguous private range received local feedback")
+		}
+	}
 	if parent.QuickACK != 0 || parent.Gw.String() != "172.29.94.2" {
 		t.Fatal("parent route changed")
 	}
