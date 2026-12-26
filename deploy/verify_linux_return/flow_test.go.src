@@ -409,7 +409,68 @@ func testLinkService(t *testing.T) {
 	}
 }
 
+// The pressure sample and the delivery estimate come from the same
+// TCP connection. One signal must not compound a measured rate drop.
+func testUploadRecovery(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	frame := make([]byte, 1280)
+	frame[0] = 0x45
+	frame[1] = 2
+	frame[9] = 6
+	frame[32] = 0x50
+	frame[33] = 0x10
+	binary.BigEndian.PutUint16(frame[2:], uint16(len(frame)))
+	ip := header.IPv4(frame)
+	ip.SetChecksum(^ip.CalculateChecksum())
+	ack := make([]byte, 20)
+	ack[12] = 0x50
+	ack[13] = 0x10
+	sample := func(q *routervpnUploadFlight, seq, lag uint32, at int64) {
+		binary.BigEndian.PutUint32(ack[8:], seq)
+		q.end, q.latest, q.sent = seq, seq+(512<<10), at-int64(lag)*ms
+		q.acknowledged(header.TCP(ack), at)
+	}
+	for _, step := range []struct {
+		name       string
+		bytes, lag uint32
+		want       bool
+	}{
+		{"below", 232499, 12, false}, {"recovered", 232500, 12, true}, {"buildup", 180000, 22, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			q := new(routervpnUploadFlight)
+			seq := uint32(0xfffff000)
+			sample(q, seq, 2, 3*ms)
+			sample(q, seq+250000, 12, 23*ms)
+			sample(q, seq+500000, 12, 43*ms)
+			mark := bytes.Clone(frame)
+			if !q.sentPacket(header.IPv4(mark), header.TCP(mark[20:]), 43*ms) {
+				t.Fatal("missing first signal")
+			}
+			sample(q, seq+500000+step.bytes, step.lag, 63*ms)
+			sample(q, seq+500000+2*step.bytes, step.lag, 83*ms)
+			if q.signal != step.want {
+				t.Fatalf("premature or missing pressure after a rate change: got %v want %v", q.signal, step.want)
+			}
+			if !step.want {
+				sample(q, seq+500000+3*step.bytes, 12, 103*ms)
+				sample(q, seq+500000+4*step.bytes, 12, 123*ms)
+				if q.signal {
+					t.Fatal("reduced rate set its own target")
+				}
+				// Recovery expires even if the link capacity changes permanently.
+				sample(q, seq+500000+5*step.bytes, 12, 305*ms)
+				sample(q, seq+500000+6*step.bytes, 12, 325*ms)
+				if !q.signal {
+					t.Fatal("stale recovery suppressed new pressure")
+				}
+			}
+		})
+	}
+}
+
 func TestDesktopTunnelFeedbackBounds(t *testing.T) {
+	t.Run("rate-recovery", testUploadRecovery)
 	t.Run("link-service", testLinkService)
 	const ms = int64(time.Millisecond)
 	full := make([]byte, 1300)

@@ -257,6 +257,10 @@ func (f *routervpnUploadFlight) sentPacket(ip header.IPv4, tcp header.TCP, now i
 			return false
 		}
 	}
+	// A second signal can arrive while TCP is still recovering
+	// from the first. Keep the delivered pace actually observed
+	// just before signaling, scoped to this continuous upload.
+	f.delivery.startRecovery(now)
 	f.next = now + routervpnFeedbackPeriod
 	// Change only ECT(0) to CE. The TCP pseudo-header omits the
 	// differentiated services byte. Adjust the IPv4 checksum in place.
@@ -297,7 +301,8 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	// sender to reduce its rate. A delayed ACK, a long path or active
 	// ECN recovery must not trigger a new notification.
 	if f.minimum >= routervpnDelayBudget || elapsed < max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget) ||
-		uint64(f.latest-ack) <= max(64<<10, useful) || tcp[13]&0x40 != 0 {
+		uint64(f.latest-ack) <= max(64<<10, useful) || tcp[13]&0x40 != 0 ||
+		(elapsed < routervpnFeedbackPeriod && f.delivery.recovering(now)) {
 		f.high, f.signal = 0, false
 		return
 	}
@@ -312,6 +317,8 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 // faster of the last two intervals so a signal does not immediately lower
 // its own reference. Idle mappings start without a saved rate.
 type routervpnRecentUpload struct {
+	recoveryStart int64
+	beforeSignal  uint64
 	at            int64
 	first         uint32
 	recent, prior uint64
@@ -329,4 +336,22 @@ func (d *routervpnRecentUpload) window(ack uint32, now int64) uint64 {
 		d.at, d.first = now, ack
 	}
 	return max(d.recent, d.prior)
+}
+
+// A short pause in ACK delivery must not cause a second window cut.
+// Compare complete, non-overlapping intervals. Resume immediately on
+// recovery, and never suppress persistent delay beyond a full period.
+func (d *routervpnRecentUpload) startRecovery(now int64) {
+	d.recoveryStart = now
+	d.beforeSignal = max(d.prior, d.recent)
+}
+func (d *routervpnRecentUpload) recovering(now int64) bool {
+	if d.recoveryStart == 0 || now < d.recoveryStart || now-d.recoveryStart >= routervpnFeedbackExpiry || d.beforeSignal == 0 {
+		return false
+	}
+	if d.at-d.recoveryStart < routervpnFeedbackPeriod || d.recent*100 < 93*d.beforeSignal {
+		return true
+	}
+	d.recoveryStart, d.beforeSignal = 0, 0
+	return false
 }
