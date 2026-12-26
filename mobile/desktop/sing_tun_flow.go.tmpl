@@ -201,6 +201,10 @@ type routervpnUploadFlight struct {
 	// Use the most recent complete delivery intervals of this flow
 	// to distinguish the data required to keep it moving from a queue.
 	delivery routervpnRecentUpload
+	// A download can keep this connection busy while returning no
+	// stand-alone acknowledgment of client payload.
+	downloadAt atomic.Int64
+	replies    routervpnReturnClock
 	// One virtual interface can carry concurrent uploads. Flow state
 	// stays private. Only the earliest next signal time is shared.
 	linkDeadline                  *atomic.Int64
@@ -269,8 +273,46 @@ func (f *routervpnUploadFlight) sentPacket(ip header.IPv4, tcp header.TCP, now i
 	return true
 }
 
+// Traffic on the reverse leg of this same authenticated mapping keeps
+// the path active. Refresh at most once per observation interval instead
+// of locking on every downloaded packet. A data ACK can establish a low
+// transit time, but never creates or extends a pressure indication.
+func (f *routervpnUploadFlight) received(tcp header.TCP, now int64) {
+	last := f.downloadAt.Load()
+	if now <= last || (last != 0 && now-last < routervpnFeedbackExpiry) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last = f.downloadAt.Load()
+	if now <= last || now < f.observed || last != 0 && now-last < routervpnFeedbackExpiry {
+		return
+	}
+	if now-max(f.observed, last) > int64(time.Second) {
+		f.minimum = 0
+	}
+	f.downloadAt.Store(now)
+	f.replies.progress(tcp, now)
+	ack := binary.BigEndian.Uint32(tcp[8:])
+	if f.sent == 0 || now <= f.sent || int32(ack-f.end) < 0 || int32(f.latest-ack) < 0 {
+		return
+	}
+	if delay := now - f.sent; delay < routervpnDelayBudget && (f.minimum == 0 || delay < f.minimum) {
+		f.minimum = delay
+	}
+}
+
 func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
-	if f == nil || len(tcp) < header.TCPMinimumSize || int(tcp.DataOffset()) != len(tcp) || tcp[12]&0xf != 0 || (tcp[13] != 0x10 && tcp[13] != 0x50) {
+	if f == nil || len(tcp) < header.TCPMinimumSize || int(tcp.DataOffset()) < header.TCPMinimumSize || int(tcp.DataOffset()) > len(tcp) || tcp[12]&0xf != 0 {
+		return
+	}
+	if int(tcp.DataOffset()) != len(tcp) {
+		if tcp[13]&^byte(0x48) == 0x10 {
+			f.received(tcp, now)
+		}
+		return
+	}
+	if tcp[13] != 0x10 && tcp[13] != 0x50 {
 		return
 	}
 	ack := binary.BigEndian.Uint32(tcp[8:])
@@ -300,7 +342,7 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	}
 	// Relearn the path after idle. A recent local low sample is
 	// required before any latency increase can count as pressure.
-	if f.minimum == 0 || elapsed < f.minimum || now-f.observed > int64(time.Second) {
+	if f.minimum == 0 || elapsed < f.minimum || now-max(f.observed, f.downloadAt.Load()) > int64(time.Second) {
 		f.minimum = elapsed
 	}
 	if now-f.observed >= routervpnFeedbackExpiry {
@@ -308,6 +350,17 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	}
 	f.observed = now
 	useful := f.delivery.window(ack, now)
+	// Never exempt a sustained stall or generate feedback on a new path
+	// based on peer timestamps. Only the local RTT can establish the floor.
+	if extra := f.replies.progress(tcp, now); extra > 0 && elapsed < routervpnFeedbackPeriod {
+		// An ACK already sent by the peer cannot have encountered an
+		// outbound backlog during the time it spent on the return leg.
+		elapsed -= extra
+		// The original reserve covers one productive write OR the
+		// measured delivery budget. A return delay consumes the bytes
+		// acknowledged during that delay in addition to this reserve.
+		useful = max(64<<10, useful) + useful*uint64(extra)/uint64(routervpnDelayBudget)
+	}
 	// Use the existing LAN feedback budget. Two successive elevated
 	// samples must leave more than both the measured flight and one
 	// segmented write outstanding. Do not keep asking a drained
@@ -367,4 +420,40 @@ func (d *routervpnRecentUpload) recovering(now int64) bool {
 	}
 	d.recoveryStart, d.beforeSignal = 0, 0
 	return false
+}
+
+// Timestamp offsets can differ between peers. Compare elapsed times
+// within one established flow only. Trust a relative rise only after
+// observing a consistent millisecond clock over a complete interval.
+// Exclude one full tick for timestamp quantization. An absent,
+// inconsistent or idle peer clock provides no additional allowance.
+type routervpnReturnClock struct {
+	at, rise int64
+	stamp    uint32
+	valid    bool
+}
+
+func (c *routervpnReturnClock) progress(tcp header.TCP, now int64) int64 {
+	if len(tcp) < 32 || tcp.DataOffset() != 32 || binary.BigEndian.Uint32(tcp[20:]) != 0x0101080a {
+		*c = routervpnReturnClock{}
+		return 0
+	}
+	const tick = int64(time.Millisecond)
+	stamp := binary.BigEndian.Uint32(tcp[24:])
+	local := now - c.at
+	other := int64(int32(stamp-c.stamp)) * tick
+	shift := local - other
+	if c.at == 0 || local < 0 || local > int64(time.Second) || other < 0 || shift > routervpnFeedbackPeriod || shift < -routervpnFeedbackPeriod {
+		*c = routervpnReturnClock{at: now, stamp: stamp}
+		return 0
+	}
+	delay := max(int64(0), c.rise+shift)
+	if local >= routervpnFeedbackPeriod && other >= routervpnFeedbackPeriod {
+		c.valid = shift >= -routervpnDelayBudget && shift <= routervpnDelayBudget
+		c.at, c.stamp, c.rise = now, stamp, min(delay, routervpnFeedbackPeriod)
+	}
+	if !c.valid || delay <= tick {
+		return 0
+	}
+	return min(delay-tick, routervpnDelayBudget)
 }
