@@ -279,11 +279,14 @@ type routerVPNReadySource interface {
 // is selected the decoder continues to use its normal net.Conn read.
 type routerVPNPacketInput struct {
 	net.Conn
-	frames    [8][]byte
-	lengths   [8]int
-	next, end int
-	pending   error
-	inPlace   bool
+	output     [8][]byte
+	collecting bool
+	count      int
+	frames     [8][]byte
+	lengths    [8]int
+	next, end  int
+	pending    error
+	inPlace    bool
 }
 
 // GuardAuthenticatedPacket serializes scalar reads and whole groups. A
@@ -314,6 +317,7 @@ func (s *routerVPNPacketInput) Read(p []byte) (int, error) {
 
 type routerVPNBoundPackets struct {
 	singbufio.BindPacketConn
+	physical  netip.AddrPort
 	source    *routerVPNPacketInput
 	guard     *routerVPNPacketGuard
 	target    netip.AddrPort
@@ -352,7 +356,7 @@ func (h *shadowsocksDialer) routerVPNPhysicalInput(ctx context.Context, raw net.
 	}
 	s := &routerVPNPacketInput{Conn: raw}
 	guard := routerVPNGuardPacket(s, h.method).(*routerVPNPacketGuard)
-	return &routerVPNBoundPackets{BindPacketConn: singbufio.NewBindPacketConn(guard, destination), source: s, guard: guard, target: destination.AddrPort(), read: read}
+	return &routerVPNBoundPackets{BindPacketConn: singbufio.NewBindPacketConn(guard, destination), source: s, guard: guard, target: destination.AddrPort(), physical: h.serverAddr.AddrPort(), read: read}
 }
 
 func (c *routerVPNBoundPackets) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, []int) (int, error) {
@@ -450,4 +454,83 @@ func (c *routerVPNBoundPackets) decode(packet N.NetPacketConn, dst []byte, size 
 	}
 	*size = copy(dst, data.Bytes())
 	return nil
+}
+
+// The outer socket may take a ready vector, but its peer is the SS
+// server, not the inner tunnel. Bind both addresses independently. The
+// original packet guard holds its write lock from the first ordinary
+// packet write through the one physical submission. No plaintext is
+// given to the socket writer and no new data is awaited.
+func (c *routerVPNBoundPackets) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, int) error {
+	if ctx == nil || ctx.Err() != nil || c == nil || exact != c || c.source == nil || c.guard == nil || peer != c.target || !peer.IsValid() || c.read == nil {
+		return nil
+	}
+	owner, ok := c.source.Conn.(interface {
+		RouterVPNFixedWriter(context.Context, net.Conn, netip.AddrPort) func([][]byte, int) error
+	})
+	if !ok || !c.physical.IsValid() {
+		return nil
+	}
+	send := owner.RouterVPNFixedWriter(ctx, c.source.Conn, c.physical)
+	if send == nil {
+		return nil
+	}
+	destination := net.UDPAddrFromAddrPort(peer)
+	return func(packets [][]byte, offset int) error {
+		if ctx.Err() != nil {
+			return net.ErrClosed
+		}
+		if len(packets) < 2 || len(packets) > len(c.source.output) || offset < 0 {
+			return io.ErrShortBuffer
+		}
+		for _, body := range packets {
+			if len(body) <= offset || len(body)-offset > 65507 {
+				return io.ErrShortBuffer
+			}
+		}
+		return c.guard.WriteAuthenticatedPacket(func(original net.PacketConn) error {
+			s := c.source
+			s.collecting = true
+			defer func() {
+				s.collecting = false
+				for i := 0; i < s.count; i++ {
+					clear(s.output[i])
+					s.output[i] = s.output[i][:0]
+				}
+				s.count = 0
+			}()
+			for i, data := range packets {
+				if ctx.Err() != nil {
+					return net.ErrClosed
+				}
+				n, e := original.WriteTo(data[offset:], destination)
+				if e != nil {
+					return e
+				}
+				if n != len(data)-offset || s.count != i+1 {
+					return io.ErrShortWrite
+				}
+			}
+			if ctx.Err() != nil {
+				return net.ErrClosed
+			}
+			return send(s.output[:s.count:s.count], 0)
+		})
+	}
+}
+
+// The SS implementation owns its write buffer only during Write. Retain
+// a private copy until the protected vector writer returns. No writer may
+// use this storage except under PacketGuard's existing direction lock.
+func (s *routerVPNPacketInput) Write(wire []byte) (int, error) {
+	if !s.collecting {
+		return s.Conn.Write(wire)
+	}
+	if s.count >= len(s.output) || len(wire) == 0 || len(wire) > 65507 {
+		return 0, io.ErrShortBuffer
+	}
+	i := s.count
+	s.output[i] = append(s.output[i][:0], wire...)
+	s.count++
+	return len(wire), nil
 }

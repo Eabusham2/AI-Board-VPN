@@ -615,9 +615,12 @@ func TestRouterVPNShadowsocksPacketWrongKey(t *testing.T) {
 // socket reads. The deployed reader drains only ready UDP records.
 type routerVPNSSFixtureDrain struct {
 	net.Conn
-	peer  netip.AddrPort
-	calls atomic.Int32
-	alter int
+	peer                netip.AddrPort
+	calls               atomic.Int32
+	alter               int
+	deny                bool
+	blockAt             int
+	submitted, physical atomic.Int32
 }
 
 func (d *routerVPNSSFixtureDrain) RouterVPNFixedDatagrams(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, []int) (int, error) {
@@ -876,5 +879,145 @@ func TestRouterVPNShadowsocksFullPhysicalGroup(t *testing.T) {
 			t.Fatal("lost pending error")
 		}
 		check(bad, 8-bad)
+	}
+}
+
+// The app may offer a batch only after its original external owner has
+// granted both directions. This fixture still sends each wire datagram
+// to the independent SS2022 peer, so ordinary authentication is exercised.
+func (d *routerVPNSSFixtureDrain) RouterVPNFixedWriter(ctx context.Context, exact net.Conn, peer netip.AddrPort) func([][]byte, int) error {
+	if d != exact || peer != d.peer || d.deny || ctx.Err() != nil {
+		return nil
+	}
+	return func(p [][]byte, offset int) error {
+		if offset != 0 || len(p) < 2 || len(p) > 8 {
+			return io.ErrShortBuffer
+		}
+		d.submitted.Add(1)
+		for i, b := range p {
+			if i+1 == d.blockAt {
+				return io.ErrClosedPipe
+			}
+			if len(b) < 16 {
+				return io.ErrShortWrite
+			}
+			if n, e := d.Conn.Write(b); e != nil {
+				return e
+			} else if n != len(b) {
+				return io.ErrShortWrite
+			}
+			d.physical.Add(1)
+		}
+		return nil
+	}
+}
+
+func TestRouterVPNShadowsocksBoundSend(t *testing.T) {
+	for _, limit := range []int{2, 8} {
+		c, raw, read := routerVPNSSFixtureReceive(t, 0)
+		defer c.Close()
+		wire, ok := c.(interface {
+			RouterVPNFixedWriter(context.Context, net.Conn, netip.AddrPort) func([][]byte, int) error
+		})
+		if !ok {
+			t.Fatal("binding lost the approved packet writer")
+		}
+		target := netip.MustParseAddrPort("192.168.9.99:9999")
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		raw.deny = true
+		if wire.RouterVPNFixedWriter(ctx, c, target) != nil {
+			t.Fatal("writer granted by read authority")
+		}
+		raw.deny = false
+		if wire.RouterVPNFixedWriter(ctx, raw, target) != nil || wire.RouterVPNFixedWriter(ctx, c, raw.peer) != nil || wire.RouterVPNFixedWriter(nil, c, target) != nil {
+			t.Fatal("incorrect owner, target or lifetime")
+		}
+		send := wire.RouterVPNFixedWriter(ctx, c, target)
+		if send == nil {
+			t.Fatal("eligible send lost")
+		}
+		frames := make([][]byte, limit)
+		slots := make([][]byte, limit)
+		for i := range frames {
+			n := []int{96, 1312, 1450, 112}[i%4]
+			slots[i] = make([]byte, n)
+			frames[i] = append(bytes.Repeat([]byte{0xee}, 8), bytes.Repeat([]byte{byte(i + 1)}, n)...)
+		}
+		invalid := append([][]byte(nil), frames...)
+		invalid[limit-1] = invalid[limit-1][:8]
+		for _, offer := range [][][]byte{nil, frames[:1], make([][]byte, 9), invalid} {
+			if send(offer, 8) == nil || raw.submitted.Load() != 0 {
+				t.Fatal("invalid vector accepted")
+			}
+		}
+		if send(frames, -1) == nil || raw.submitted.Load() != 0 {
+			t.Fatal("negative headroom")
+		}
+		for range 2 {
+			if e := send(frames, 8); e != nil {
+				t.Fatal(e)
+			}
+			sizes := make([]int, limit)
+			if n, e := read(slots, sizes); e != nil || n != limit {
+				t.Fatal(n, e)
+			}
+			for i, k := range sizes {
+				if k != len(slots[i]) || !bytes.Equal(slots[i], frames[i][8:]) {
+					t.Fatal("packet boundary or order", i, k)
+				}
+			}
+		}
+		if raw.submitted.Load() != 2 || raw.physical.Load() != int32(2*limit) {
+			t.Fatal("split handoff")
+		}
+		raw.blockAt = 2
+		if e := send(frames, 8); !errors.Is(e, io.ErrClosedPipe) {
+			t.Fatal("lost write failure", e)
+		}
+		if raw.submitted.Load() != 3 || raw.physical.Load() != int32(2*limit+1) {
+			t.Fatal("retried an accepted prefix")
+		}
+		stop()
+		if send(frames, 8) == nil || wire.RouterVPNFixedWriter(ctx, c, target) != nil || raw.submitted.Load() != 3 {
+			t.Fatal("cancelled writer")
+		}
+	}
+}
+
+func TestRouterVPNShadowsocksBoundSendLifetime(t *testing.T) {
+	c, raw, _ := routerVPNSSFixtureReceive(t, 0)
+	b := c.(*routerVPNBoundPackets)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	send := b.RouterVPNFixedWriter(ctx, c, b.target)
+	frames := [][]byte{bytes.Repeat([]byte{5}, 128), bytes.Repeat([]byte{6}, 1312)}
+	if send == nil {
+		t.Fatal("missing writer")
+	}
+	raw.blockAt = 1
+	if e := send(frames, 0); !errors.Is(e, io.ErrClosedPipe) {
+		t.Fatal(e)
+	}
+	if b.source.count != 0 || b.source.collecting {
+		t.Fatal("unfinished handoff")
+	}
+	for _, v := range b.source.output {
+		if len(v) != 0 || !bytes.Equal(v[:cap(v)], make([]byte, cap(v))) {
+			t.Fatal("retained payload")
+		}
+	}
+	raw.blockAt = 0
+	payload := []byte("scalar after error")
+	if n, e := c.Write(payload); n != len(payload) || e != nil {
+		t.Fatal("bad scalar after grouped error", n, e)
+	}
+	var answer [128]byte
+	if n, e := c.Read(answer[:]); e != nil || !bytes.Equal(answer[:n], payload) {
+		t.Fatal("scalar response changed", n, e)
+	}
+	_ = c.Close()
+	if e := send(frames, 0); !errors.Is(e, net.ErrClosed) || raw.submitted.Load() != 1 {
+		t.Fatal("closed writer reused", e)
 	}
 }
