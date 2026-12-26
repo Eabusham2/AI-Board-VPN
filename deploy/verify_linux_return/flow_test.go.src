@@ -375,7 +375,42 @@ func TestDesktopTunnelUploadFeedback(t *testing.T) {
 	}
 }
 
+// Each healthy 20 ms interval has delivered 512 KiB. At the measured
+// pace this flow needs about 205 KiB to keep the path busy for 8 ms.
+// The application observed only 67 to 71 KiB in flight after repeated
+// feedback. Preserve the next full write while still detecting excess.
+func testLinkService(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	for _, pending := range []uint32{71 << 10, 512 << 10} {
+		f := new(routervpnUploadFlight)
+		at := ms
+		sequence := uint32(0xffe80000)
+		check := func(gap int64) {
+			ack := make([]byte, 20)
+			ack[12] = 0x50
+			ack[13] = 0x10
+			binary.BigEndian.PutUint32(ack[8:], sequence)
+			f.sent = at
+			f.end = sequence
+			f.latest = sequence + pending
+			at += gap
+			f.acknowledged(header.TCP(ack), at)
+			sequence += 512 << 10
+		}
+		check(2 * ms)
+		check(20 * ms)
+		check(20 * ms)
+		if pending == 71<<10 && f.signal {
+			t.Fatal("mistook demonstrated delivery capacity for queue growth")
+		}
+		if pending == 512<<10 && !f.signal {
+			t.Fatal("failed to recognize sustained pressure")
+		}
+	}
+}
+
 func TestDesktopTunnelFeedbackBounds(t *testing.T) {
+	t.Run("link-service", testLinkService)
 	const ms = int64(time.Millisecond)
 	full := make([]byte, 1300)
 	full[0] = 0x45

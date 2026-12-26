@@ -198,6 +198,9 @@ func routervpnTCPReturn(raw []byte, list []*portNAT, routes map[netip.Addr]*port
 // on this mapping, matching its authenticated return ACK. The observer
 // holds no packets and never delays the sender.
 type routervpnUploadFlight struct {
+	// Use the most recent complete delivery intervals of this flow
+	// to distinguish the data required to keep it moving from a queue.
+	delivery routervpnRecentUpload
 	// One virtual interface can carry concurrent uploads. Flow state
 	// stays private. Only the earliest next signal time is shared.
 	linkDeadline                  *atomic.Int64
@@ -283,14 +286,18 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 	if f.minimum == 0 || elapsed < f.minimum || now-f.observed > int64(time.Second) {
 		f.minimum = elapsed
 	}
+	if now-f.observed >= routervpnFeedbackExpiry {
+		f.delivery = routervpnRecentUpload{}
+	}
 	f.observed = now
+	useful := f.delivery.window(ack, now)
 	// Use the existing LAN feedback budget. Two successive elevated
-	// samples must still have more than a whole Linux segmentation
-	// buffer outstanding. The packets split from one write alone do
-	// not establish a persistent queue. A delayed ACK, a long path or
-	// active ECN recovery must not trigger a new notification.
+	// samples must leave more than both the measured flight and one
+	// segmented write outstanding. Do not keep asking a drained
+	// sender to reduce its rate. A delayed ACK, a long path or active
+	// ECN recovery must not trigger a new notification.
 	if f.minimum >= routervpnDelayBudget || elapsed < max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget) ||
-		f.latest-ack <= 64<<10 || tcp[13]&0x40 != 0 {
+		uint64(f.latest-ack) <= max(64<<10, useful) || tcp[13]&0x40 != 0 {
 		f.high, f.signal = 0, false
 		return
 	}
@@ -298,4 +305,28 @@ func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
 		f.high++
 	}
 	f.signal = f.high >= 2 && now >= f.next
+}
+
+// Derive a byte budget from acknowledged sequence progress. A burst of
+// ACKs within one interval cannot set a new estimate on its own. Keep the
+// faster of the last two intervals so a signal does not immediately lower
+// its own reference. Idle mappings start without a saved rate.
+type routervpnRecentUpload struct {
+	at            int64
+	first         uint32
+	recent, prior uint64
+}
+
+func (d *routervpnRecentUpload) window(ack uint32, now int64) uint64 {
+	elapsed := now - d.at
+	distance := ack - d.first
+	if d.at == 0 || elapsed >= routervpnFeedbackExpiry || elapsed < 0 || int32(distance) < 0 {
+		*d = routervpnRecentUpload{at: now, first: ack}
+		return 0
+	}
+	if elapsed >= routervpnFeedbackPeriod {
+		d.prior, d.recent = d.recent, uint64(distance)*uint64(routervpnDelayBudget)/uint64(elapsed)
+		d.at, d.first = now, ack
+	}
+	return max(d.recent, d.prior)
 }
