@@ -161,6 +161,118 @@ func TestIntactReverseMapping(t *testing.T) {
 			t.Fatal("changed segment", i)
 		}
 	}
+	t.Run("established upload", func(t *testing.T) {
+		// A proxy upload starts at the local application. The dispatcher
+		// must already have accepted it and the local listener must own it.
+		dispatch := NewForwardDispatcher(nil, nil, nil, 0, 0)
+		s.dispatcher, mixed.dispatcher = dispatch, dispatch
+		defer func() { s.dispatcher, mixed.dispatcher = nil, nil; dispatch.Close() }()
+		key := flowKey{protocol: unix.IPPROTO_TCP, source: app, destination: service}
+		upload := func(mss, tcpLen, count, tail int, flags byte) ([]byte, GSOOptions) {
+			buf, opt := makeFrame(mss, tcpLen, count, tail, flags)
+			ip := header.IPv4(buf[virtioNetHdrLen:])
+			copy(ip[16:20], service.Addr().AsSlice())
+			ip.SetChecksum(0)
+			ip.SetChecksum(^ip.CalculateChecksum())
+			tcp := header.TCP(ip[20:])
+			tcp.SetSourcePort(app.Port())
+			tcp.SetDestinationPort(service.Port())
+			tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, ip[12:16], ip[16:20], uint16(len(tcp))))
+			return buf, opt
+		}
+		input, opt := upload(1228, 32, 8, 503, 0x18)
+		dispatch.installSimple(key, ActionAccept, key.protocol, dispatch.now())
+		if dispatch.Dispatch(input[virtioNetHdrLen:]) {
+			t.Fatal("accepted TCP was redirected")
+		}
+		entry := dispatch.table[key]
+		check := func(got, want []byte) {
+			a, b := split(got, false), split(want, true)
+			if len(a) != len(b) {
+				t.Fatalf("received %d segments, want %d", len(a), len(b))
+			}
+			for i := range a {
+				if !bytes.Equal(a[i], b[i]) {
+					t.Fatal("upload changed segment", i)
+				}
+			}
+		}
+		if _, err := peer.Write(input); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := read(bufs, virtioNetHdrLen, sizes); err != nil || n != 0 || device.pendingLength != 0 {
+			t.Fatalf("established upload split into %d segments: %v", n, err)
+		}
+		if n, err := peer.Read(reply); err != nil || n != len(input) {
+			t.Fatalf("upload write: %d %v", n, err)
+		} else {
+			check(reply[:n], input)
+		}
+		for _, size := range []int{524, 1108, 1228} {
+			for _, length := range []int{20, 32} {
+				for _, flag := range []byte{0x10, 0x18} {
+					for _, tail := range []int{1, size - 7, size} {
+						src, o := upload(size, length, 52, tail, flag)
+						calls := 0
+						entry.deadline = dispatch.now() + int64(time.Second)
+						ok, e := routervpnTryTCPReturn(s, bytes.Clone(src), o, func(raw []byte) (int, error) {
+							calls++
+							check(raw, src)
+							return len(raw), nil
+						})
+						if !ok || e != nil || calls != 1 || entry.deadline <= dispatch.now()+int64(time.Second) {
+							t.Fatal("dispatch or upload lost", ok, e, calls)
+						}
+					}
+				}
+			}
+		}
+		backup := bytes.Clone(input)
+		ok, e := routervpnTryTCPReturn(s, input, opt, func([]byte) (int, error) { return 0, unix.EINVAL })
+		if ok || e != nil || !bytes.Equal(input, backup) {
+			t.Fatal("upload could not fall back")
+		}
+		ok, e = routervpnTryTCPReturn(s, bytes.Clone(input), opt, func([]byte) (int, error) { return 1, nil })
+		if !ok || !errors.Is(e, io.ErrShortWrite) {
+			t.Fatal("short upload replayed")
+		}
+		reject := func(reason string) {
+			t.Helper()
+			ok, e := routervpnTryTCPReturn(s, input, opt, func([]byte) (int, error) { t.Fatal("ineligible whole upload", reason); return 0, nil })
+			if ok || e != nil || !bytes.Equal(input, backup) {
+				t.Fatal("invalid fallback", reason)
+			}
+		}
+		for _, a := range []FlowAction{ActionDrop, ActionReject, ActionFlow} {
+			entry.action = a
+			reject("non-proxy action")
+		}
+		entry.action = ActionAccept
+		entry.idle = tcpTransitoryTimeout
+		reject("not established")
+		entry.idle = tcpEstablishedTimeout
+		entry.deadline = 0
+		reject("expired")
+		delete(dispatch.table, key)
+		reject("no verdict")
+		entry.deadline = dispatch.now() + int64(entry.idle)
+		dispatch.table[key] = entry
+		s.inet4LoopbackAddress = []netip.Addr{service.Addr()}
+		reject("loopback")
+		s.inet4LoopbackAddress = nil
+		dispatch.resetPending.Store(true)
+		reject("reset")
+		dispatch.resetPending.Store(false)
+		nat := s.tcpNat4
+		s.tcpNat4 = NewNat(t.Context(), time.Minute)
+		reject("no existing translation")
+		if len(s.tcpNat4.addrMap) != 0 {
+			t.Fatal("unexpected translation allocated")
+		}
+		s.tcpNat4 = nat
+		dispatch.returnPath.closed.Store(true)
+		reject("closed")
+	})
 	for _, mss := range []int{524, 1108, 1228} {
 		for _, tcpLen := range []int{20, 32} {
 			for _, count := range []int{2, 16, 48} {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
 
@@ -202,7 +203,7 @@ func (r *forwardReturn) RouterVPNImmediateReturn(self Return) bool {
 		o.AutoRoute && o.Name == "router-vpn" && o.GSO && o.MTU >= 1280 && o.MTU <= 1500
 }
 
-// Keep a verified local proxy reply in its original TCP segmentation
+// Keep verified local proxy traffic in its original TCP segmentation
 // format across NAT. The normal TUN reader still handles all other packets.
 func (t *NativeTun) routervpnReplyReader(s *System) func([][]byte, int, []int) (int, error) {
 	if t.options.RouterVPNNetworkLifetime == nil || t.options.RouterVPNNetworkLifetime.Err() != nil ||
@@ -213,6 +214,9 @@ func (t *NativeTun) routervpnReplyReader(s *System) func([][]byte, int, []int) (
 		return nil
 	}
 	accept := func(frame []byte, opt GSOOptions) (bool, error) {
+		if t.options.RouterVPNNetworkLifetime.Err() != nil {
+			return false, nil
+		}
 		return routervpnTryTCPReturn(s, frame, opt, t.routervpnWriteReturn)
 	}
 	return func(bufs [][]byte, offset int, sizes []int) (int, error) {
@@ -224,6 +228,52 @@ func (t *NativeTun) routervpnWriteReturn(frame []byte) (int, error) {
 	t.writeAccess.Lock()
 	defer t.writeAccess.Unlock()
 	return t.tunFile.Write(frame)
+}
+
+// A local TCP sender can give Linux a whole write, just like the proxy
+// listener can in the opposite direction. Keep it intact only on an
+// established proxy route. Never judge a new flow or create a translation
+// here. The ordinary segmented reader owns all other dispatch decisions.
+func routervpnUploadPort(s *System, ip header.IPv4) uint16 {
+	d := s.dispatcher
+	dst := ip.DestinationAddr()
+	if d == nil || dst == s.inet4Address || dst == s.inet4NextAddress || slices.Contains(s.inet4LoopbackAddress, dst) {
+		return 0
+	}
+	packet, ok := parseForwardPacket(ip)
+	if !ok || !packet.hasFlow || packet.fragment {
+		return 0
+	}
+	d.access.RLock()
+	defer d.access.RUnlock()
+	if d.returnPath.closed.Load() || d.resetPending.Load() {
+		return 0
+	}
+	key := packet.flowKey()
+	entry := d.table[key]
+	now := d.now()
+	if entry == nil || entry.action != ActionAccept || entry.idle != tcpEstablishedTimeout || d.entryExpired(entry, now) {
+		return 0
+	}
+	// Read the two tables in TCPNat's normal lock order. A recycled
+	// listener port must never qualify a different connection.
+	nat := s.tcpNat4
+	nat.addrAccess.RLock()
+	defer nat.addrAccess.RUnlock()
+	port := nat.addrMap[tcpNatKey{Source: key.source, Destination: key.destination}]
+	if port == 0 {
+		return 0
+	}
+	session := nat.LookupBack(port)
+	if session == nil || session.Source != key.source || session.Destination != key.destination {
+		return 0
+	}
+	// Refresh the same accepted flow as Dispatch. Packet endpoints,
+	// rejected traffic and the first packet never reach this branch.
+	if d.handleHit(key, entry, &packet, ip, now) {
+		return 0
+	}
+	return port
 }
 
 func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]byte) (int, error)) (bool, error) {
@@ -239,33 +289,47 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 	ip := header.IPv4(pkt)
 	if ip[0] != 0x45 || ip.TransportProtocol() != header.TCPProtocolNumber ||
 		ip.DestinationAddr() == s.broadcastAddr || ip.More() || ip.FragmentOffset() != 0 || int(ip.TotalLength()) != len(pkt) ||
-		ip.SourceAddr() != s.inet4Address || ip.DestinationAddr() != s.inet4NextAddress {
+		ip.SourceAddr() != s.inet4Address {
 		return false, nil
 	}
 	tcp := header.TCP(pkt[ipLen:])
-	if tcp.SourcePort() != s.tcpPort || tcp.DestinationPort() == 0 ||
+	if tcp.SourcePort() == 0 || tcp.DestinationPort() == 0 ||
 		tcp[12]&0xf != 0 || int(tcp[12]>>4)*4+ipLen != int(o.HdrLen) ||
 		(tcp[13] != 0x10 && tcp[13] != 0x18) || !ip.DestinationAddr().IsGlobalUnicast() {
 		return false, nil
 	}
-	// The verified source above selects the reverse branch of processIPv4TCP.
-	// Reuse its live NAT mapping. The offload header needs a fresh partial
-	// checksum, so avoid computing the per-field updates it would replace.
-	if s.tcpNat4 == nil {
+	if s.tcpNat4 == nil || s.tcpPort == 0 {
 		return false, nil
 	}
-	session := s.tcpNat4.LookupBack(tcp.DestinationPort())
-	if session == nil || !session.Source.Addr().Is4() || !session.Destination.Addr().Is4() {
-		return false, nil
+	// Keep the existing local mapping in both directions. Linux completes
+	// the transport checksum when it segments this original TCP write.
+	var src, dst [4]byte
+	var sourcePort, destinationPort uint16
+	if tcp.SourcePort() == s.tcpPort {
+		if ip.DestinationAddr() != s.inet4NextAddress {
+			return false, nil
+		}
+		session := s.tcpNat4.LookupBack(tcp.DestinationPort())
+		if session == nil || !session.Source.Addr().Is4() || !session.Destination.Addr().Is4() {
+			return false, nil
+		}
+		src, dst = session.Destination.Addr().As4(), session.Source.Addr().As4()
+		sourcePort, destinationPort = session.Destination.Port(), session.Source.Port()
+	} else {
+		sourcePort = routervpnUploadPort(s, ip)
+		if sourcePort == 0 {
+			return false, nil
+		}
+		src, dst = s.inet4NextAddress.As4(), s.inet4Address.As4()
+		destinationPort = s.tcpPort
 	}
 	var original [guardLen]byte
 	prefix := virtioNetHdrLen + int(o.HdrLen)
 	copy(original[:], frame[:prefix])
-	src, dst := session.Destination.Addr().As4(), session.Source.Addr().As4()
 	copy(pkt[12:16], src[:])
 	copy(pkt[16:20], dst[:])
-	tcp.SetSourcePort(session.Destination.Port())
-	tcp.SetDestinationPort(session.Source.Port())
+	tcp.SetSourcePort(sourcePort)
+	tcp.SetDestinationPort(destinationPort)
 	ip.SetChecksum(0)
 	ip.SetChecksum(^ip.CalculateChecksum())
 	tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))))
