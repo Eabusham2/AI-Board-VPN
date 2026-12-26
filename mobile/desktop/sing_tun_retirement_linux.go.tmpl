@@ -405,6 +405,12 @@ func routervpnLinuxRouteMetricsMatch(route *netlink.Route, object DesktopNetwork
 	if object.Validate("linux") != nil || (object.Family != 4 && object.Family != 6) {
 		return false
 	}
+	if route.QuickACK != 0 {
+		body := routervpnLinuxNativeBody(object)
+		if object.Family != 4 || len(body) < 12 || body[1] != 32 || body[5] != unix.RTPROT_STATIC || body[6] != unix.RT_SCOPE_LINK || body[7] != unix.RTN_UNICAST {
+			return false
+		}
+	}
 	var raw []byte
 	for id, value := range routervpnLinuxNativeAttributes(object) {
 		if id&^(unix.NLA_F_NESTED|unix.NLA_F_NET_BYTEORDER) == unix.RTA_METRICS {
@@ -418,7 +424,7 @@ func routervpnLinuxRouteMetricsMatch(route *netlink.Route, object DesktopNetwork
 	if err != nil {
 		return false
 	}
-	for id, wanted := range map[uint16]int{unix.RTAX_FEATURES: route.Features, unix.RTAX_WINDOW: route.Window} {
+	for id, wanted := range map[uint16]int{unix.RTAX_FEATURES: route.Features, unix.RTAX_WINDOW: route.Window, unix.RTAX_QUICKACK: route.QuickACK} {
 		if wanted == 0 {
 			continue
 		}
@@ -572,6 +578,57 @@ func routervpnLinuxRouteAttempts(route netlink.Route, offer bool, add func(*rout
 	return add(&routerVPNLinuxRoutingCall{kind: "route", route: &route, checkRouteMetrics: offer})
 }
 
+// In the Linux system stack, a proxy receives an application TCP stream
+// from the next address of its own TUN. Delayed acknowledgments there can
+// cause a local loss probe even when the original data has arrived.
+// Only refine a route that already carries this exact gateway in the
+// protected node's private table. Never change the physical interface,
+// the main routing table, or TCP flags on a user's data packets.
+func (t *NativeTun) routervpnLocalPeerRoute(parent netlink.Route) (netlink.Route, bool) {
+	o := &t.options
+	ctx := o.RouterVPNNetworkLifetime
+	if ctx == nil || ctx.Err() != nil || ctx.Value(routervpnNaiveTCPKey{}) != true ||
+		ctx.Value(routervpnLocalWindowKey{}) != true || ctx.Value(routerVPNRouteECNKey{}) != nil ||
+		ctx.Value(routerVPNMAXRouteKey{}) != nil || !t.routervpnNaiveVNET || !t.vnetHdr || !o.GSO ||
+		t.routervpnOwnedIndex < 1 || o.Name != "router-vpn" || o.NetNs != "" || !o.AutoRoute || !o.StrictRoute ||
+		o.FileDescriptor != 0 || o.EXP_ExternalConfiguration || o.MTU < 1280 || o.MTU > 1500 ||
+		o.IPRoute2TableIndex <= 0 || uint64(o.IPRoute2TableIndex) > 1<<32-1 ||
+		(o.IPRoute2TableIndex >= unix.RT_TABLE_COMPAT && o.IPRoute2TableIndex <= unix.RT_TABLE_LOCAL) ||
+		len(o.Inet4Address) != 1 || o.Inet4Address[0] != netip.MustParsePrefix("172.29.94.1/30") {
+		return netlink.Route{}, false
+	}
+	peer := o.Inet4Address[0].Addr().Next()
+	prefix, ok := routervpnLinuxRoutePrefix(parent.Dst)
+	if !ok || !prefix.Contains(peer) || prefix.Bits() == 32 || prefix != prefix.Masked() ||
+		o.Inet4GatewayAddr() != peer {
+		return netlink.Route{}, false
+	}
+	ranges, err := o.BuildAutoRouteRanges(false)
+	if err != nil || !slices.Contains(ranges, prefix) {
+		return netlink.Route{}, false
+	}
+	expected := netlink.Route{Dst: prefixToIPNet(prefix), Gw: peer.AsSlice(), LinkIndex: t.routervpnOwnedIndex, Table: o.IPRoute2TableIndex}
+	if !reflect.DeepEqual(parent, expected) {
+		return netlink.Route{}, false
+	}
+	return netlink.Route{
+		Dst: prefixToIPNet(netip.PrefixFrom(peer, 32)), LinkIndex: t.routervpnOwnedIndex,
+		Table: o.IPRoute2TableIndex, Scope: netlink.SCOPE_LINK, Protocol: unix.RTPROT_STATIC, QuickACK: 1,
+	}, true
+}
+
+// No retry on an ambiguous write. A definite rejection of this optional
+// metric leaves the already installed parent in charge. An existing host
+// route is never replaced, adopted or deleted as if it were ours.
+func routervpnLocalPeerAttempt(route netlink.Route, add func(*routerVPNLinuxRoutingCall) error) error {
+	call := &routerVPNLinuxRoutingCall{kind: "route", route: &route, checkRouteMetrics: true}
+	err := add(call)
+	if call.rejected && !call.acknowledged && !call.bound && (err == syscall.EINVAL || err == syscall.EOPNOTSUPP || err == syscall.EEXIST) {
+		return nil
+	}
+	return err
+}
+
 func (t *NativeTun) routervpnLinuxAddRoute(route netlink.Route) error {
 	offer := t.routervpnLinuxECNRoute(route) && routervpnLinuxECNPolicy(os.ReadFile("/proc/sys/net/ipv4/tcp_ecn"))
 	// Attach feedback only to routes added for this owned TUN. Leave
@@ -596,9 +653,16 @@ func (t *NativeTun) routervpnLinuxAddRoute(route netlink.Route) error {
 	if route.Dst != nil {
 		copy.Dst = &net.IPNet{IP: append(net.IP(nil), route.Dst.IP...), Mask: append(net.IPMask(nil), route.Dst.Mask...)}
 	}
-	return routervpnLinuxRouteAttempts(copy, offer, func(call *routerVPNLinuxRoutingCall) error {
+	add := func(call *routerVPNLinuxRoutingCall) error {
 		return t.routervpnLinuxAdd(call, func() error { return netlink.RouteAdd(call.route) })
-	})
+	}
+	if err := routervpnLinuxRouteAttempts(copy, offer, add); err != nil {
+		return err
+	}
+	if local, ok := t.routervpnLocalPeerRoute(route); ok {
+		return routervpnLocalPeerAttempt(local, add)
+	}
+	return nil
 }
 
 func (t *NativeTun) routervpnLinuxAddRule(rule *netlink.Rule) error {

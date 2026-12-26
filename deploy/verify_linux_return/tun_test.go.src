@@ -2,13 +2,17 @@ package tun
 
 import (
 	"context"
+	"github.com/sagernet/netlink"
 	"net"
+	"net/netip"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
 func TestDesktopProxyTCP(t *testing.T) {
+	t.Run("local peer feedback", checkDesktopLocalFeedback)
 	base := RouterVPNWithLocalWindow(t.Context())
 	for _, mode := range []string{"ss-v2ray", "split", "max", "naive-h2", "naive-h3", "shadowsocks", "reality-pq-vision", "custom", "max-tls-wg", "wg", "awg2-strong"} {
 		for _, stack := range []string{"", "mixed", "system", "gvisor", "foreign"} {
@@ -166,5 +170,101 @@ func TestDesktopLocalWriteReadiness(t *testing.T) {
 	}
 	if routervpnLocalWriteReadiness(sock) {
 		t.Fatal("closed connection admitted")
+	}
+}
+func checkDesktopLocalFeedback(t *testing.T) {
+	lifetime, cancel := context.WithCancel(RouterVPNWithProxyTCP(RouterVPNWithLocalWindow(t.Context()), "ss-v2ray", "off", "mixed"))
+	defer cancel()
+	home := netip.MustParsePrefix("172.29.94.1/30")
+	o := Options{Name: "router-vpn", AutoRoute: true, StrictRoute: true, IPRoute2TableIndex: 2022, MTU: 1380, Inet4Address: []netip.Prefix{home}, GSO: true, RouterVPNNetworkLifetime: lifetime, RouterVPNNetworkContext: lifetime}
+	dev := func() *NativeTun {
+		return &NativeTun{vnetHdr: true, routervpnNaiveVNET: true, routervpnOwnedIndex: 4, options: o}
+	}
+	ranges, err := o.BuildAutoRouteRanges(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := home.Addr().Next()
+	var parent netlink.Route
+	for _, p := range ranges {
+		if p.Contains(peer) {
+			parent = netlink.Route{Dst: prefixToIPNet(p), Gw: peer.AsSlice(), Table: 2022, LinkIndex: 4}
+		}
+	}
+	r, ok := dev().routervpnLocalPeerRoute(parent)
+	if !ok || r.Dst.String() != "172.29.94.2/32" || r.QuickACK != 1 || r.Table != 2022 || r.LinkIndex != 4 || len(r.Gw) != 0 || r.Window != 0 || r.Features != 0 || r.Scope != netlink.SCOPE_LINK || r.Protocol != unix.RTPROT_STATIC {
+		t.Fatal("incorrect local feedback route", ok, r)
+	}
+	if parent.QuickACK != 0 || parent.Gw.String() != "172.29.94.2" {
+		t.Fatal("parent route changed")
+	}
+	for name, change := range map[string]func(*NativeTun, *netlink.Route){
+		"packet endpoint": func(n *NativeTun, _ *netlink.Route) {
+			n.options.RouterVPNNetworkLifetime = RouterVPNWithRouteECN(lifetime)
+		},
+		"nested advertised window": func(n *NativeTun, _ *netlink.Route) {
+			n.options.RouterVPNNetworkLifetime = RouterVPNWithMAXRouteWindow(lifetime)
+		},
+		"other owner":     func(n *NativeTun, _ *netlink.Route) { n.options.RouterVPNNetworkLifetime = t.Context() },
+		"imported":        func(n *NativeTun, _ *netlink.Route) { n.options.EXP_ExternalConfiguration = true },
+		"namespace":       func(n *NativeTun, _ *netlink.Route) { n.options.NetNs = "other" },
+		"inherited":       func(n *NativeTun, _ *netlink.Route) { n.options.FileDescriptor = 3 },
+		"different name":  func(n *NativeTun, _ *netlink.Route) { n.options.Name = "other" },
+		"unassigned":      func(n *NativeTun, _ *netlink.Route) { n.routervpnOwnedIndex = 0 },
+		"new device":      func(n *NativeTun, r *netlink.Route) { r.LinkIndex++ },
+		"unrelated route": func(n *NativeTun, r *netlink.Route) { r.Dst = prefixToIPNet(netip.MustParsePrefix("198.51.100.0/24")) },
+		"not generated":   func(n *NativeTun, r *netlink.Route) { r.Dst = prefixToIPNet(home.Masked()) },
+		"peer excluded": func(n *NativeTun, r *netlink.Route) {
+			n.options.Inet4RouteExcludeAddress = []netip.Prefix{home.Masked()}
+		},
+		"other gateway": func(n *NativeTun, r *netlink.Route) { r.Gw = net.IPv4(192, 0, 2, 1) },
+		"other metric":  func(n *NativeTun, r *netlink.Route) { r.Window = 65535 },
+		"private address elsewhere": func(n *NativeTun, r *netlink.Route) {
+			n.options.Inet4Address = []netip.Prefix{netip.MustParsePrefix("172.29.91.1/30")}
+		},
+		"no offload":     func(n *NativeTun, _ *netlink.Route) { n.routervpnNaiveVNET = false },
+		"explicit stack": func(n *NativeTun, _ *netlink.Route) { n.options.GSO = false },
+		"wrong table":    func(n *NativeTun, r *netlink.Route) { r.Table++ },
+		"main": func(n *NativeTun, r *netlink.Route) {
+			r.Table = unix.RT_TABLE_MAIN
+			n.options.IPRoute2TableIndex = r.Table
+		},
+		"local": func(n *NativeTun, r *netlink.Route) {
+			r.Table = unix.RT_TABLE_LOCAL
+			n.options.IPRoute2TableIndex = r.Table
+		},
+		"strict disabled": func(n *NativeTun, r *netlink.Route) { n.options.StrictRoute = false },
+	} {
+		n := dev()
+		a := parent
+		change(n, &a)
+		if _, ok := n.routervpnLocalPeerRoute(a); ok {
+			t.Fatal("unexpected offer", name)
+		}
+	}
+	cancel()
+	if _, ok := dev().routervpnLocalPeerRoute(parent); ok {
+		t.Fatal("cancelled graph offered a route")
+	}
+	for _, tc := range []struct {
+		err                                   error
+		rejected, ack, bound, continueStartup bool
+	}{
+		{syscall.EINVAL, true, false, false, true}, {syscall.EEXIST, true, false, false, true}, {syscall.EOPNOTSUPP, true, false, false, true},
+		{syscall.EINVAL, false, false, false, false}, {syscall.EOPNOTSUPP, true, true, false, false},
+		{syscall.EEXIST, true, false, true, false}, {syscall.ETIMEDOUT, false, false, false, false}, {syscall.EPERM, true, false, false, false},
+	} {
+		calls := 0
+		result := routervpnLocalPeerAttempt(r, func(c *routerVPNLinuxRoutingCall) error {
+			calls++
+			if !c.checkRouteMetrics || c.kind != "route" || c.route.QuickACK != 1 || c.route.Dst.String() != r.Dst.String() {
+				t.Fatal("lost metric or destination")
+			}
+			c.rejected, c.acknowledged, c.bound = tc.rejected, tc.ack, tc.bound
+			return tc.err
+		})
+		if calls != 1 || (result == nil) != tc.continueStartup {
+			t.Fatalf("ambiguous admission: %+v %v", tc, result)
+		}
 	}
 }
