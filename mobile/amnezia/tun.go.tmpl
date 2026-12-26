@@ -150,8 +150,10 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 	// inject. The embedded stack only supplies the other producer of
 	// this queue. Its scalar Read contract must not split a ready run
 	// from the TUN when the physical bind can send the complete group.
-	width := max(t.Device.BatchSize(), int(t.outputWidth.Load()))
-	limit := min(len(buffers), width, readyStreamLimit)
+	// The stream cap belongs to the embedded producer. The admitted
+	// physical writer can also accept a whole, already queued UDP group.
+	width := max(min(t.Device.BatchSize(), readyStreamLimit), int(t.outputWidth.Load()))
+	limit := min(len(buffers), width)
 	if limit < 1 {
 		return 0, errors.New("invalid AWG stack batch")
 	}

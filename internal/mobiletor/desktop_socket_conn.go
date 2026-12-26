@@ -230,6 +230,8 @@ func (c *desktopSocketConn) SetWriteDeadline(t time.Time) error {
 	return c.socket.deadline(t, false, true)
 }
 
+const desktopSendReuseLimit = 8
+
 // Readiness is a resource check only. The live grant, address, context,
 // write deadline and post-write checks run for every operation as usual.
 // Overlap invalidates the estimate until all outstanding writes finish.
@@ -253,7 +255,10 @@ func (q *desktopSendRoom) reserve(n, largest int) bool {
 		return false
 	}
 	if q.slots < n {
-		q.slots = q.available()
+		// A single native group may contain more packets than we
+		// allow across independent writes. Charge its entire cost now,
+		// and keep no credit from such a group for a later caller.
+		q.slots = min(q.available(), max(n, desktopSendReuseLimit))
 	}
 	if q.slots < n {
 		q.slots = 0

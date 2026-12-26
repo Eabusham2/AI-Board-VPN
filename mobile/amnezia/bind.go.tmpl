@@ -87,7 +87,7 @@ func (b *peerBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
 			// Publish only the width that this exact socket can send.
 			// A read capability alone does not authorize a grouped write.
 			if b.writeReady != nil && b.outputWidth != nil {
-				b.outputWidth.Store(int32(min(b.BatchSize(), readyStreamLimit)))
+				b.outputWidth.Store(int32(b.BatchSize()))
 			}
 		}
 	}

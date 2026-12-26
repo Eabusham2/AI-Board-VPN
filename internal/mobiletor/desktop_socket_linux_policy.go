@@ -361,7 +361,9 @@ func growNativeSend(fd, current, request int) bool {
 // The original Linux path polled before every protected UDP send, even on
 // an empty socket. A short run of standard packets can instead use measured
 // free space. Leave half the kernel grant untouched, account for at least
-// two pages per datagram, and inspect the queue again after at most eight.
+// two pages per datagram, and reuse at most eight slots across calls.
+// An atomic native tunnel group can spend a larger, fresh measurement
+// on one submission only. Unknown or contested space is never reused.
 // An unknown, busy or concurrently used socket keeps the normal write gate.
 func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, raw syscall.RawConn) {
 	if p == nil || packet == nil || packet.waitWritable == nil || !packet.connected || raw == nil || packet.socket == nil {
@@ -378,11 +380,11 @@ func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, 
 	if !ok || socket == nil || socket.RemoteAddr() != nil {
 		return
 	}
-	const maxReady = 8
 	charge := max(8192, 2*os.Getpagesize())
 	// available runs under desktopSendRoom.mu. One pressure event
 	// restores the native allowance; a failed request is not repeated.
 	restoreRequest := o.nativeSocketRequest(s.remote)
+	atomicGroup := restoreRequest == nativeTunnelBufferRequest
 	var observed int
 	inspect := func(fd uintptr) {
 		size, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
@@ -401,7 +403,10 @@ func (p *DesktopLinuxSocketPolicy) prepareSendRoom(packet *desktopSocketPacket, 
 			// Even after successful growth recheck actual readiness.
 			return
 		}
-		observed = min(maxReady, (size/2-queued)/charge)
+		observed = (size/2 - queued) / charge
+		if !atomicGroup {
+			observed = min(desktopSendReuseLimit, observed)
+		}
 	}
 	packet.room = &desktopSendRoom{available: func() int {
 		observed = 0

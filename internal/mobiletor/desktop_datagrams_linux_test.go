@@ -604,6 +604,8 @@ func TestReadyWriteVectorRelease(t *testing.T) {
 	w.send = desktopSendMMsg
 	for i := range w.vec {
 		w.vec[i].Base = new(byte)
+	}
+	for i := range w.frames {
 		w.frames[i].header.Iov = &w.vec[i]
 		w.frames[i].header.Name = &w.name[0]
 	}
@@ -613,8 +615,13 @@ func TestReadyWriteVectorRelease(t *testing.T) {
 	if next.ctx != nil || next.send != nil || next.valid != nil || next.socket != nil || next.peer.IsValid() || next.poll == nil || next.first != 0 || next.last != 0 {
 		t.Fatal("writer retained a previous socket")
 	}
+	for i := range next.vec {
+		if next.vec[i].Base != nil {
+			t.Fatal("writer retained a scatter list reference", i)
+		}
+	}
 	for i := range next.frames {
-		if next.frames[i].header.Name != nil || next.frames[i].header.Iov != nil || next.vec[i].Base != nil {
+		if next.frames[i].header.Name != nil || next.frames[i].header.Iov != nil {
 			t.Fatal("writer retained data")
 		}
 	}
@@ -1519,6 +1526,11 @@ func TestFixedSegmentedSuffix(t *testing.T) {
 				}
 				return accept, 0
 			}
+			if test.rejection == unix.EAGAIN {
+				// This stub reports EAGAIN without filling the socket. A
+				// real edge-triggered poller may then have no wakeup.
+				raw = &fixedWriteModel{}
+			}
 			err := p.sendPhysical(t.Context(), raw, peer, parts, 0, send)
 			switch test.name {
 			case "invalid":
@@ -1780,4 +1792,167 @@ func TestDesktopQUICGrantLifetime(t *testing.T) {
 	if c.RouterVPNQUICSegments(c) != nil {
 		t.Fatal("reacquired expired authorization")
 	}
+}
+
+// The native bind can hand off one GSO message containing a complete
+// physical batch. The eight-message bound still applies to scalar sends.
+func TestFixedOriginalSendGroup(t *testing.T) {
+	for _, n := range []int{9, 16, 17, 24} {
+		for _, kind := range []string{"whole", "short-tail", "denied", "lost-support", "cancelled", "short-write", "mixed"} {
+			dst := netip.MustParseAddrPort("192.0.2.65:12900")
+			p, raw := physicalGSOTestSocket(t, dst, DesktopLinuxSocketOptions{NativePacketTunnel: true})
+			if !p.room.segment.Load() {
+				t.Fatal("missing Linux segmentation")
+			}
+			input := make([][]byte, n)
+			for i := range input {
+				input[i] = bytes.Repeat([]byte{byte(i)}, 1440)
+			}
+			if kind == "short-tail" {
+				input[n-1] = input[n-1][:98]
+			}
+			if kind == "mixed" {
+				input[2] = input[2][:64]
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			calls, delivered := 0, 0
+			wait := p.waitWritable
+			if kind == "lost-support" {
+				p.room.available = func() int { return 0 }
+				p.waitWritable = func() error { p.room.segment.Store(false); return wait() }
+			}
+			e := p.sendPhysical(ctx, raw, dst, input, 16, func(fd uintptr, v []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				if calls > 5 || len(v) == 0 || len(v) > 8 {
+					t.Fatal("wrong message bound", n, kind, len(v))
+				}
+				if calls == 1 && kind != "mixed" && kind != "lost-support" {
+					if len(v) != 1 || int(v[0].header.Iovlen) != n || v[0].header.Control == nil {
+						t.Fatalf("split native send of %d packets at %d", n, v[0].header.Iovlen)
+					}
+					switch kind {
+					case "denied":
+						return 0, unix.EIO
+					case "cancelled":
+						cancel()
+						return 0, unix.EAGAIN
+					case "short-write":
+						v[0].size = 1
+						return 1, 0
+					}
+				}
+				for i := range v {
+					h := v[i].header
+					if (kind == "denied" || kind == "lost-support") && (h.Iovlen != 1 || h.Control != nil) {
+						t.Fatal("scalar fallback was not used")
+					}
+					for _, vec := range unsafe.Slice(h.Iov, h.Iovlen) {
+						if delivered >= len(input) || vec.Base != &input[delivered][16] || vec.Len != uint64(len(input[delivered])-16) {
+							t.Fatal("changed or duplicated payload", delivered)
+						}
+						v[i].size += uint32(vec.Len)
+						delivered++
+					}
+				}
+				return len(v), 0
+			})
+			cancel()
+			switch kind {
+			case "cancelled":
+				if !errors.Is(e, net.ErrClosed) || calls != 1 || delivered != 0 {
+					t.Fatal("cancellation replay", e, calls)
+				}
+			case "short-write":
+				if !errors.Is(e, io.ErrShortWrite) || calls != 1 {
+					t.Fatal("short write replay", e, calls)
+				}
+			default:
+				if e != nil || delivered != n {
+					t.Fatal(kind, e, delivered)
+				}
+			}
+		}
+	}
+}
+
+func TestFixedNativeScatterLinux(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1", "::1"} {
+		t.Run(addr, func(t *testing.T) {
+			listen := func() *net.UDPConn {
+				s, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(addr)})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { s.Close() })
+				if e = s.SetDeadline(time.Now().Add(3 * time.Second)); e != nil {
+					t.Fatal(e)
+				}
+				return s
+			}
+			tx, rx := listen(), listen()
+			src, dst := tx.LocalAddr().(*net.UDPAddr).AddrPort(), rx.LocalAddr().(*net.UDPAddr).AddrPort()
+			raw, err := tx.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), tx, src, dst)
+			t.Cleanup(c.packet.socket.cancel)
+			p := c.packet
+			p.room = &desktopSendRoom{available: func() int { return 8 }}
+			p.room.segment.Store(true)
+			in := make([][]byte, desktopFetchLimit)
+			for i := range in {
+				n := 1424
+				if i == len(in)-1 {
+					n = 107
+				}
+				in[i] = bytes.Repeat([]byte{byte(i + 7)}, n+16)
+			}
+			calls := 0
+			if e := p.sendPhysical(t.Context(), raw, dst, in, 16, func(fd uintptr, group []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				if len(group) != 1 || int(group[0].header.Iovlen) != len(in) {
+					t.Fatal("split the original scatter list")
+				}
+				return desktopSendMMsg(fd, group)
+			}); e != nil || calls != 1 {
+				t.Fatal("kernel submission", e, calls)
+			}
+			var buf [1500]byte
+			for i, pkt := range in {
+				n, peer, e := rx.ReadFromUDPAddrPort(buf[:])
+				if e != nil || peer != src || !bytes.Equal(pkt[16:], buf[:n]) {
+					t.Fatal(i, peer, e, n)
+				}
+			}
+		})
+	}
+}
+
+func TestReadySingleSubmissionAccounting(t *testing.T) {
+	reads := 0
+	available := 24
+	q := &desktopSendRoom{available: func() int { reads++; return available }}
+	if !q.reserve(1, 100) || q.slots != 7 || reads != 1 {
+		t.Fatal("scalar allowance was extended")
+	}
+	q.finish()
+	if !q.reserve(24, 1500) || q.slots != 0 || reads != 2 {
+		t.Fatal("single native group lost measured capacity")
+	}
+	q.finish()
+	available = 23
+	if q.reserve(24, 1500) || reads != 3 || q.slots != 0 {
+		t.Fatal("unavailable group was reserved")
+	}
+	q.finish()
+	available = 2000
+	if !q.reserve(9, 1320) || q.slots != 0 || reads != 4 {
+		t.Fatal("extra capacity leaked to another call")
+	}
+	if q.reserve(2, 64) {
+		t.Fatal("overlapping call used a shared grant")
+	}
+	q.finish()
+	q.finish()
 }

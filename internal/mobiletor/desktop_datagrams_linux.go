@@ -37,7 +37,7 @@ const desktopKernelReadWidth = 2 * desktopFixedWidth
 
 // Only an admitted physical tunnel can offer this many receive slots.
 // The individual path budget still determines how many records to fetch.
-// Transmit vectors and the local Naive socket remain bounded at eight.
+// Scalar transmit vectors and the local Naive socket stay bounded at eight.
 const desktopFetchLimit = 24
 
 type desktopFixedReader struct {
@@ -665,6 +665,8 @@ func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact
 	}
 }
 
+var errDesktopSplitSend = errors.New("protected UDP batch needs separate messages")
+
 // The bind reserves a larger inbound vector. If the device uses that
 // capacity for an outgoing group, verify the entire shape before sending
 // any prefix and retain the existing send pressure and grant checks.
@@ -673,9 +675,22 @@ func (p *desktopSocketPacket) sendPhysical(ctx context.Context, raw syscall.RawC
 		if len(packets) > desktopFetchLimit || offset < 0 {
 			return io.ErrShortBuffer
 		}
-		for _, b := range packets {
-			if len(b) <= offset || len(b)-offset > 65507 {
+		// One native GSO submission is atomic. Restore the original
+		// physical bind's scatter list without increasing the number of
+		// kernel messages, adding a wait or changing the per-peer budget.
+		whole := p.room != nil && p.room.segment.Load()
+		stride, total := len(packets[0])-offset, 0
+		for i, b := range packets {
+			n := len(b) - offset
+			if n <= 0 || n > 65507 {
 				return io.ErrShortBuffer
+			}
+			total += n
+			whole = whole && (n == stride || (i == len(packets)-1 && n < stride))
+		}
+		if whole && total <= 65507 {
+			if err := p.sendFixed(ctx, raw, peer, packets, offset, send); err != errDesktopSplitSend {
+				return err
 			}
 		}
 		for len(packets) > desktopKernelReadWidth {
@@ -707,7 +722,7 @@ type desktopWriteVector struct {
 		_      [6]byte
 	}
 	frames            [desktopKernelReadWidth]desktopFixedMessage
-	vec               [desktopKernelReadWidth]unix.Iovec
+	vec               [desktopFetchLimit]unix.Iovec
 	name              [unix.SizeofSockaddrInet6]byte
 	ctx               context.Context
 	socket            *desktopSocket
@@ -743,6 +758,12 @@ func (w *desktopWriteVector) trySend(fd uintptr) bool {
 			return true
 		}
 		w.sent, w.errno = w.send(fd, w.frames[w.first:w.last])
+		// A concurrent cancellation can arrive during sendmmsg.
+		// Do not wait for another writable edge on a retired grant.
+		if w.errno == unix.EAGAIN && !w.current() {
+			w.denied = true
+			return true
+		}
 		if w.errno != unix.EINTR {
 			return w.errno != unix.EAGAIN
 		}
@@ -781,6 +802,11 @@ func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment b
 				}
 			}
 		}
+		// Only a single GSO message may use the longer scatter list.
+		// A concurrent writer can disable segmentation during a wait.
+		if last-first > desktopKernelReadWidth && end != last {
+			return 0
+		}
 		h := unix.Msghdr{Name: &w.name[0], Namelen: nameLen, Iov: &w.vec[at], Iovlen: uint64(end - at)}
 		if end > at+1 {
 			control := &w.control[controls]
@@ -803,7 +829,7 @@ func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment b
 // Resume only from the first unsent record, checking the live grant again
 // after a write wait, a partial send or cancellation.
 func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn, peer netip.AddrPort, packets [][]byte, offset int, send desktopSendCall) error {
-	if len(packets) < 2 || len(packets) > desktopKernelReadWidth || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
+	if len(packets) < 2 || len(packets) > desktopFetchLimit || offset < 0 || !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
 		return errors.New("invalid protected UDP vector")
 	}
 	v := desktopWriteVectors.Get().(*desktopWriteVector)
@@ -855,6 +881,11 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 		}
 		segment := p.room != nil && p.room.segment.Load()
 		messages := v.messages(pos, len(packets), size, segment)
+		if messages == 0 {
+			// No message was submitted. Release the reservation and return
+			// to the existing bounded writer, which rechecks every grant.
+			return errDesktopSplitSend
+		}
 		sent, errno, err := v.write(raw, 0, messages)
 		runtime.KeepAlive(packets)
 		if err != nil {

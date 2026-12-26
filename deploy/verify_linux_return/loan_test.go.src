@@ -376,7 +376,7 @@ func TestRouterVPNLoanQueuedPhysical(t *testing.T) {
 			if _, _, err := b.Open(0); err != nil {
 				t.Fatal(err)
 			}
-			packets := make([][]byte, 10)
+			packets := make([][]byte, 2*physicalReceiveLimit+1)
 			for i := range packets {
 				p := make([]byte, 64)
 				p[0] = 0x45
@@ -393,7 +393,7 @@ func TestRouterVPNLoanQueuedPhysical(t *testing.T) {
 			}
 			want := 1
 			if ready {
-				want = min(width, readyStreamLimit)
+				want = width
 			}
 			first := true
 			for seen := 0; seen < len(packets); {
