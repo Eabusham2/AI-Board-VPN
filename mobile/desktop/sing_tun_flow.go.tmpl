@@ -3,6 +3,8 @@ package tun
 import (
 	"encoding/binary"
 	"net/netip"
+	"sync"
+	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -49,6 +51,10 @@ func (f *forwardFlow) routervpnPrepareTCP() {
 	peer := f.reverseKey.destination
 	f.routervpnForward = routervpnDelta(client, peer)
 	f.routervpnReverse = routervpnDelta(peer, client)
+	// The synchronous Linux writer checked both the TUN owner and the
+	// ECN policy before publishing this mapping. Terminating TCP proxies
+	// and other stacks never call this initializer.
+	f.routervpnUpload = new(routervpnUploadFlight)
 }
 
 // Called only after the original forward or reverse flow lookup and its
@@ -179,7 +185,104 @@ func routervpnTCPReturn(raw []byte, list []*portNAT, routes map[netip.Addr]*port
 	if f.tracker != nil {
 		f.tracker.CountReverse(len(raw))
 	}
-	f.observeReverse(&forwardPacket{protocol: key.protocol, tcpFlags: flags}, now)
+	f.observeReverse(&forwardPacket{protocol: key.protocol, tcpFlags: flags, transport: tcp}, now)
 	delta.replace(ip, tcp, true)
 	return returnWrite, true
+}
+
+// The operating system schedules a packet only until it is read from
+// the virtual interface. Queueing downstream of that read is invisible
+// to its qdisc. An upload can fill that queue with a second flow's short
+// acknowledgments behind it. Sample one outstanding upload range
+// on this mapping, matching its authenticated return ACK. Never retain data or delay a send.
+type routervpnUploadFlight struct {
+	mu                            sync.Mutex
+	sent, minimum, observed, next int64
+	end, latest                   uint32
+	high                          uint8
+	signal                        bool
+}
+
+const (
+	routervpnDelayBudget    = int64(8 * time.Millisecond)
+	routervpnFeedbackPeriod = int64(20 * time.Millisecond)
+	routervpnFeedbackExpiry = int64(250 * time.Millisecond)
+)
+
+func (f *routervpnUploadFlight) sentPacket(ip header.IPv4, tcp header.TCP, now int64) bool {
+	if f == nil || now <= 0 || len(ip) < 40 || ip[0] != 0x45 || ip[1]&3 != 2 || ip[9] != 6 ||
+		int(ip.TotalLength()) != len(ip) || binary.BigEndian.Uint16(ip[6:8])&0xbfff != 0 ||
+		len(tcp) < header.TCPMinimumSize || len(tcp)+20 != len(ip) || tcp[12]&0xf != 0 || tcp[13]&0x37 != 0x10 {
+		return false
+	}
+	size := len(tcp) - int(tcp.DataOffset())
+	if tcp.DataOffset() < header.TCPMinimumSize || size <= 0 {
+		return false
+	}
+	end := binary.BigEndian.Uint32(tcp[4:]) + uint32(size)
+	// Forward and reverse workers run concurrently. No I/O or callback
+	// can execute under this per-flow lock.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if now < f.observed || now < f.sent {
+		return false
+	}
+	if f.sent == 0 || now-f.sent >= routervpnFeedbackExpiry {
+		if f.sent != 0 || now-f.observed >= routervpnFeedbackExpiry {
+			f.high, f.signal = 0, false
+		}
+		f.sent, f.end, f.latest = now, end, end
+	} else if int32(end-f.latest) > 0 {
+		f.latest = end
+	}
+	if tcp[13]&0xc0 != 0 {
+		f.high, f.signal = 0, false
+		return false
+	}
+	if !f.signal || now < f.next || now-f.observed > routervpnFeedbackPeriod || len(ip) < 768 {
+		return false
+	}
+	f.next = now + routervpnFeedbackPeriod
+	f.high, f.signal = 0, false
+	// Change only ECT(0) to CE. The TCP pseudo-header omits the
+	// differentiated services byte. Adjust the IPv4 checksum in place.
+	ip[1] |= 1
+	ip.SetChecksum(^checksum.Combine(^ip.Checksum(), 1))
+	return true
+}
+func (f *routervpnUploadFlight) acknowledged(tcp header.TCP, now int64) {
+	if f == nil || len(tcp) < header.TCPMinimumSize || int(tcp.DataOffset()) != len(tcp) || tcp[12]&0xf != 0 || (tcp[13] != 0x10 && tcp[13] != 0x50) {
+		return
+	}
+	ack := binary.BigEndian.Uint32(tcp[8:])
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sent == 0 || now <= f.sent || int32(ack-f.end) < 0 || int32(f.latest-ack) < 0 {
+		return
+	}
+	elapsed := now - f.sent
+	f.sent = 0
+	if elapsed >= routervpnFeedbackExpiry {
+		f.high, f.signal = 0, false
+		return
+	}
+	// Relearn the path after idle. A recent local low sample is
+	// required before any latency increase can count as pressure.
+	if f.minimum == 0 || elapsed < f.minimum || now-f.observed > int64(time.Second) {
+		f.minimum = elapsed
+	}
+	f.observed = now
+	// Use the existing LAN feedback budget. Two successive elevated
+	// samples must still have more than eight full-size packets worth of
+	// later data in flight. A delayed ACK, a remote long-RTT route or
+	// active ECN recovery must not trigger a new notification.
+	if f.minimum >= routervpnDelayBudget || elapsed < max(f.minimum+int64(4*time.Millisecond), routervpnDelayBudget) ||
+		f.latest-ack < 8*1500 || tcp[13]&0x40 != 0 {
+		f.high, f.signal = 0, false
+		return
+	}
+	if f.high < 2 {
+		f.high++
+	}
+	f.signal = f.high >= 2 && now >= f.next
 }

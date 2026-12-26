@@ -72,7 +72,20 @@ def desktop_flow_patch(raw):
 	if entry.action == ActionFlow && entry.routervpnFinish.waiting {
 		return now >= entry.routervpnFinish.until
 	}"""),
-        (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta'),
+        (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta\n\troutervpnUpload *routervpnUploadFlight'),
+        (b"""		entry.idle = d.flowIdle(flow)
+		entry.deadline = now + int64(entry.idle)
+		d.forwardToPort(flow, packet, raw)""", b"""		entry.idle = d.flowIdle(flow)
+		entry.deadline = now + int64(entry.idle)
+		if flight := flow.routervpnUpload; flight != nil && (flow.effectiveMTU == 0 || uint32(len(raw)) <= flow.effectiveMTU) {
+			flight.sentPacket(header.IPv4(raw), header.TCP(packet.transport), now)
+		}
+		d.forwardToPort(flow, packet, raw)"""),
+        (b"""	if f.established.CompareAndSwap(false, true) && f.tracker != nil {""",
+         b"""	if f.routervpnUpload != nil {
+		f.routervpnUpload.acknowledged(header.TCP(packet.transport), now)
+	}
+	if f.established.CompareAndSwap(false, true) && f.tracker != nil {"""),
         (b'\tnat.insert(reverseKey, flow)', b"""	if d.returnPath.routervpnSynchronous() {
 		flow.routervpnPrepareTCP()
 	}

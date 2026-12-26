@@ -8,6 +8,7 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func tcpFlowFrame(original netip.AddrPort, reverse bool) []byte {
@@ -269,4 +270,167 @@ func TestDesktopEstablishedReturn(t *testing.T) {
 	if allocations >= 1 {
 		t.Fatalf("heap allocation per packet: %.2f", allocations)
 	}
+}
+
+// Use the dispatcher entry and both ordinary and accelerated return paths.
+// A small reply to a completed transfer must not wait behind a sibling
+// flow with a large, persistent backlog.
+func TestDesktopTunnelUploadFeedback(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	client := netip.MustParseAddrPort("172.29.94.1:33201")
+	translated := netip.MustParseAddrPort("10.0.0.2:49985")
+	for _, tc := range []struct {
+		label               string
+		batch, active, mark bool
+		first, later, idle  int64
+		packets             int
+		ack, ecn            byte
+	}{
+		{"loaded", false, true, true, 2, 14, 0, 16, 0x10, 2},
+		{"batch", true, true, true, 3, 22, 0, 16, 0x10, 2},
+		{"small-queue", true, true, false, 2, 14, 0, 3, 0x10, 2},
+		{"single-spike", true, true, false, 2, 14, 0, 16, 0x10, 2},
+		{"fast", false, true, false, 2, 4, 0, 16, 0x10, 2},
+		{"steady-long-path", true, true, false, 36, 39, 0, 16, 0x10, 2},
+		{"already-recovering", true, true, false, 2, 14, 0, 16, 0x50, 2},
+		{"idle", false, true, false, 2, 14, 340, 16, 0x10, 2},
+		{"other-stack", false, false, false, 2, 14, 0, 16, 0x10, 2},
+		{"non-ect", true, true, false, 2, 14, 0, 16, 0x10, 0},
+		{"ect-one", true, true, false, 2, 14, 0, 16, 0x10, 1},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			d := new(ForwardDispatcher)
+			n := newPortNAT(nil)
+			rp := tcpFlowFrame(translated, true)[:40]
+			rp[3] = 40
+			parsed, ok := parseForwardPacket(rp)
+			if !ok {
+				t.Fatal("ack")
+			}
+			key := parsed.flowKey()
+			f := &forwardFlow{protocol: 6, nat: n, clientAddress: client.Addr(), clientSelector: client.Port(), reverseKey: key, effectiveMTU: 1408}
+			if tc.active {
+				f.routervpnPrepareTCP()
+			}
+			n.insert(key, f)
+			item := &flowEntry{flow: f, action: ActionFlow}
+			now := ms
+			seq := uint32(0xffffc800)
+			forward := func(kind, flag byte) byte {
+				pkt := make([]byte, 1280)
+				copy(pkt, tcpFlowFrame(client, false))
+				binary.BigEndian.PutUint16(pkt[2:], uint16(len(pkt)))
+				pkt[1] = 0xa8 | kind
+				pkt[33] = flag
+				binary.BigEndian.PutUint32(pkt[24:], seq)
+				seq += 1240
+				ip := header.IPv4(pkt)
+				ip.SetChecksum(^ip.CalculateChecksum())
+				data, ok := parseForwardPacket(pkt)
+				if !ok || !d.handleHit(data.flowKey(), item, &data, pkt, now) {
+					t.Fatal("wrong entry")
+				}
+				if pkt[1]&0xfc != 0xa8 || !ip.IsChecksumValid() || len(n.pending) != 1 {
+					t.Fatal("damaged header or dispatch")
+				}
+				n.pending = nil
+				d.activeNATs = nil
+				return pkt[1] & 3
+			}
+			ack := func(delay int64, ecn byte) {
+				now += delay * ms
+				a := bytes.Clone(rp)
+				a[33] = ecn
+				binary.BigEndian.PutUint32(a[28:], seq-uint32(tc.packets-1)*1240)
+				if d.returnPath.routervpnBatchDecision(a, []*portNAT{n}, nil, 0, now, tc.batch) != returnWrite {
+					t.Fatal("reverse flow")
+				}
+			}
+			for i := 0; i < 3; i++ {
+				for range tc.packets {
+					if forward(tc.ecn, 0x10) != tc.ecn {
+						t.Fatal("signal without two sustained samples")
+					}
+				}
+				if i == 0 || (i == 1 && tc.label == "single-spike") {
+					ack(tc.first, tc.ack)
+				} else {
+					ack(tc.later, tc.ack)
+				}
+			}
+			now += tc.idle * ms
+			want := tc.ecn
+			if tc.mark {
+				want = 3
+			}
+			if got := forward(tc.ecn, 0x10); got != want {
+				t.Fatalf("feedback under load: got %d want %d", got, want)
+			}
+			if got := forward(tc.ecn, 0x10); got != tc.ecn {
+				t.Fatal("duplicate feedback")
+			}
+		})
+	}
+}
+
+func TestDesktopTunnelFeedbackBounds(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	full := make([]byte, 1300)
+	full[0] = 0x45
+	full[1] = 0x2a
+	full[9] = 6
+	full[32] = 0x50
+	full[33] = 0x18
+	binary.BigEndian.PutUint16(full[2:], uint16(len(full)))
+	header.IPv4(full).SetChecksum(^header.IPv4(full).CalculateChecksum())
+	for _, change := range []func([]byte){func(p []byte) { p[0] = 0x46 }, func(p []byte) { p[1] = 0x2b }, func(p []byte) { p[1] = 0x29 }, func(p []byte) { p[1] = 0x28 }, func(p []byte) { p[2] = 7 }, func(p []byte) { p[6] |= 32 }, func(p []byte) { p[7] = 4 }, func(p []byte) { p[9] = 17 }, func(p []byte) { p[32] = 0x41 }, func(p []byte) { p[33] = 0x12 }, func(p []byte) { p[33] = 0x14 }, func(p []byte) { p[33] = 0x11 }, func(p []byte) { p[33] = 0x50 }, func(p []byte) { p[33] = 0x90 }, func(p []byte) { p[33] = 0x30 }} {
+		frame := bytes.Clone(full)
+		change(frame)
+		next := bytes.Clone(frame)
+		track := &routervpnUploadFlight{signal: true, observed: ms}
+		if track.sentPacket(header.IPv4(frame), header.TCP(frame[20:]), 2*ms) || !bytes.Equal(frame, next) {
+			t.Fatal("unrelated segment changed")
+		}
+	}
+	for _, n := range []int{40, 64, 767} {
+		frame := bytes.Clone(full[:n])
+		binary.BigEndian.PutUint16(frame[2:], uint16(n))
+		if (&routervpnUploadFlight{signal: true, observed: ms}).sentPacket(header.IPv4(frame), header.TCP(frame[20:]), 2*ms) {
+			t.Fatal("marked a short or empty segment")
+		}
+	}
+	item := &routervpnUploadFlight{signal: true, observed: ms}
+	if item.sentPacket(header.IPv4(full), header.TCP(full[20:]), 23*ms) {
+		t.Fatal("expired feedback")
+	}
+	for _, seq := range []uint32{999, 66001} {
+		ack := make([]byte, 20)
+		ack[12] = 0x50
+		ack[13] = 0x10
+		binary.BigEndian.PutUint32(ack[8:], seq)
+		q := &routervpnUploadFlight{sent: ms, end: 1000, latest: 66000, minimum: 2 * ms, high: 1}
+		q.acknowledged(header.TCP(ack), 14*ms)
+		if q.sent != ms || q.signal {
+			t.Fatal("unmatched acknowledgment counted")
+		}
+	}
+	// Independent receive and upload workers own the same flow.
+	f := new(routervpnUploadFlight)
+	complete := make(chan struct{})
+	go func() {
+		defer close(complete)
+		for i := 1; i <= 2048; i++ {
+			p := bytes.Clone(full)
+			binary.BigEndian.PutUint32(p[24:], uint32(i*1260))
+			f.sentPacket(header.IPv4(p), header.TCP(p[20:]), int64(i)*ms)
+		}
+	}()
+	ack := make([]byte, 20)
+	ack[12] = 0x50
+	ack[13] = 0x10
+	for i := 1; i <= 2048; i++ {
+		binary.BigEndian.PutUint32(ack[8:], uint32((i+1)*1260))
+		f.acknowledged(header.TCP(ack), int64(i+2)*ms)
+	}
+	<-complete
 }
