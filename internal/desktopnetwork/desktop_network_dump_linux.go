@@ -179,7 +179,6 @@ func linuxDump(ctx context.Context, request int, response uint16) ([]syscall.Net
 	if err != nil {
 		return nil, err
 	}
-	var rows []syscall.NetlinkMessage
 	done := false
 	for _, message := range messages {
 		if done || message.Header.Flags&0x10 != 0 {
@@ -195,10 +194,65 @@ func linuxDump(ctx context.Context, request int, response uint16) ([]syscall.Net
 		if message.Header.Type != response {
 			return nil, errors.New("Linux network dump returned an unrequested record")
 		}
-		rows = append(rows, message)
 	}
 	if !done {
 		return nil, errors.New("Linux network dump has no complete ending")
 	}
-	return rows, nil
+	if len(messages) == 1 {
+		return nil, nil
+	}
+	// The final record is the validated terminator. Keep the independent
+	// message slice from ParseNetlinkMessage without copying all headers.
+	n := len(messages) - 1
+	return messages[:n:n], nil
+}
+
+// A link or address identity needs only attributes 1 through 4. Walk
+// every attribute, including unknown and empty ones, so a duplicate or
+// malformed suffix still rejects the entire observation. The returned
+// slices belong to this datagram only.
+func linuxIdentityFields(raw []byte, strictPadding bool) (fields [5][]byte, err error) {
+	// Netlink stores two flag bits above the type. Keep all four flag
+	// combinations distinct, exactly as the original uint16 map did.
+	var known [4][2]uint64
+	var uncommon map[uint16]struct{}
+	for len(raw) > 0 {
+		if len(raw) < 4 {
+			return fields, errors.New("Linux network attribute is truncated")
+		}
+		size := int(binary.LittleEndian.Uint16(raw))
+		kind := binary.LittleEndian.Uint16(raw[2:])
+		aligned := (size + 3) &^ 3
+		if size < 4 || aligned > len(raw) {
+			return fields, errors.New("Linux network attribute has invalid size")
+		}
+		if tag := kind & 0x3fff; tag < 128 {
+			word := &known[kind>>14][tag/64]
+			bit := uint64(1) << (tag % 64)
+			if *word&bit != 0 {
+				return fields, errors.New("duplicate Linux network attribute")
+			}
+			*word |= bit
+		} else {
+			if _, exists := uncommon[kind]; exists {
+				return fields, errors.New("duplicate Linux network attribute")
+			}
+			if uncommon == nil {
+				uncommon = make(map[uint16]struct{})
+			}
+			uncommon[kind] = struct{}{}
+		}
+		if strictPadding {
+			for _, v := range raw[size:aligned] {
+				if v != 0 {
+					return fields, errors.New("native network attribute padding changed")
+				}
+			}
+		}
+		if kind < uint16(len(fields)) {
+			fields[kind] = raw[4:size:size]
+		}
+		raw = raw[aligned:]
+	}
+	return fields, nil
 }

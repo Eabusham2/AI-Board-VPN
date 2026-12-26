@@ -25,61 +25,60 @@ type linuxAddressValue struct {
 	Prefix string
 }
 
-func linuxAttributes(body []byte, offset int) (map[uint16][]byte, error) {
-	attributes := make(map[uint16][]byte)
-	for offset < len(body) {
-		if len(body)-offset < 4 {
-			return nil, errors.New("Linux network attribute is truncated")
-		}
-		length := int(binary.LittleEndian.Uint16(body[offset:]))
-		kind := binary.LittleEndian.Uint16(body[offset+2:])
-		aligned := (length + 3) &^ 3
-		if length < 4 || aligned > len(body)-offset || attributes[kind] != nil {
-			return nil, errors.New("Linux network attribute has invalid size or duplicate identity")
-		}
-		// Callers extract owned values before releasing the datagram. A
-		// zero-length view is still present for duplicate detection.
-		attributes[kind] = body[offset+4 : offset+length : offset+length]
-		offset += aligned
-	}
-	return attributes, nil
-}
-
-func decodeLinuxLink(body []byte) (linuxLinkValue, error) {
+// Decode once. Only the event observer needs the printable hardware
+// address. The physical-path reader keeps the original bytes instead.
+func linuxLinkIdentity(body []byte) (linuxLinkValue, []byte, error) {
 	if len(body) < 16 {
-		return linuxLinkValue{}, errors.New("Linux link notification is incomplete")
+		return linuxLinkValue{}, nil, errors.New("Linux link notification is incomplete")
 	}
-	attrs, err := linuxAttributes(body, 16)
+	attrs, err := linuxIdentityFields(body[16:], false)
 	if err != nil {
-		return linuxLinkValue{}, err
+		return linuxLinkValue{}, nil, err
 	}
 	name := attrs[3]
 	if len(name) < 2 || name[len(name)-1] != 0 || len(attrs[4]) != 4 {
-		return linuxLinkValue{}, errors.New("Linux link notification lost its name or MTU")
+		return linuxLinkValue{}, nil, errors.New("Linux link notification lost its name or MTU")
 	}
 	for _, b := range name[:len(name)-1] {
 		if b == 0 {
-			return linuxLinkValue{}, errors.New("Linux link name is not canonical")
+			return linuxLinkValue{}, nil, errors.New("Linux link name is not canonical")
 		}
 	}
-	return linuxLinkValue{Index: binary.LittleEndian.Uint32(body[4:]), Name: string(name[:len(name)-1]), MTU: int(binary.LittleEndian.Uint32(attrs[4])), Flags: binary.LittleEndian.Uint32(body[8:]), Hardware: net.HardwareAddr(attrs[1]).String()}, nil
+	return linuxLinkValue{Index: binary.LittleEndian.Uint32(body[4:]), Name: string(name[:len(name)-1]), MTU: int(binary.LittleEndian.Uint32(attrs[4])), Flags: binary.LittleEndian.Uint32(body[8:])}, attrs[1], nil
 }
 
-func decodeLinuxAddress(body []byte) (linuxAddressValue, error) {
-	if len(body) < 8 {
-		return linuxAddressValue{}, errors.New("Linux address notification is incomplete")
-	}
-	attrs, err := linuxAttributes(body, 8)
+func decodeLinuxLink(body []byte) (linuxLinkValue, error) {
+	link, hardware, err := linuxLinkIdentity(body)
 	if err != nil {
-		return linuxAddressValue{}, err
+		return linuxLinkValue{}, err
 	}
-	address := attrs[2] // IFA_LOCAL, or IFA_ADDRESS for IPv6
+	link.Hardware = net.HardwareAddr(hardware).String()
+	return link, nil
+}
+
+func linuxAddressIdentity(body []byte) (uint32, netip.Prefix, error) {
+	if len(body) < 8 {
+		return 0, netip.Prefix{}, errors.New("Linux address notification is incomplete")
+	}
+	attrs, err := linuxIdentityFields(body[8:], false)
+	if err != nil {
+		return 0, netip.Prefix{}, err
+	}
+	address := attrs[2]
 	if address == nil {
 		address = attrs[1]
 	}
 	ip, ok := netip.AddrFromSlice(address)
 	if !ok || body[0] != syscall.AF_INET && body[0] != syscall.AF_INET6 || ip.Is4() != (body[0] == syscall.AF_INET) || int(body[1]) > ip.BitLen() {
-		return linuxAddressValue{}, errors.New("Linux address notification changed its family or prefix")
+		return 0, netip.Prefix{}, errors.New("Linux address notification changed its family or prefix")
 	}
-	return linuxAddressValue{Index: binary.LittleEndian.Uint32(body[4:]), Prefix: netip.PrefixFrom(ip, int(body[1])).String()}, nil
+	return binary.LittleEndian.Uint32(body[4:]), netip.PrefixFrom(ip, int(body[1])), nil
+}
+
+func decodeLinuxAddress(body []byte) (linuxAddressValue, error) {
+	index, prefix, err := linuxAddressIdentity(body)
+	if err != nil {
+		return linuxAddressValue{}, err
+	}
+	return linuxAddressValue{Index: index, Prefix: prefix.String()}, nil
 }

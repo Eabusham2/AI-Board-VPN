@@ -164,31 +164,39 @@ func routervpnNewLinuxNative(options Options) (Tun, error) {
 }
 
 func (t *NativeTun) routervpnLinuxOriginal(ctx context.Context) error {
+	_, err := t.routervpnLinuxOriginalLink(ctx)
+	return err
+}
+
+// The last operation in the original-descriptor proof already obtains a
+// fresh link for the owned index. Hand that same observation to the caller
+// under the retirement lock. Never share it with a later poll or mutation.
+func (t *NativeTun) routervpnLinuxOriginalLink(ctx context.Context) (*net.Interface, error) {
 	if ctx == nil {
-		return errors.New("native original read lost its caller")
+		return nil, errors.New("native original read lost its caller")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	s := &t.routervpnRetirement
 	if s.original != nil {
-		return s.original(ctx)
+		return nil, s.original(ctx)
 	}
 	if err := s.watch.current(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if !s.created || s.closed || t.tunFile == nil || t.tunFile != s.file {
-		return errors.New("native retirement lost its original TUN file object")
+		return nil, errors.New("native retirement lost its original TUN file object")
 	}
 	if !s.fileClosed {
 		info, err := s.file.Stat()
 		if err != nil || s.fileInfo != nil && !os.SameFile(info, s.fileInfo) {
-			return errors.New("native retirement TUN descriptor was replaced")
+			return nil, errors.New("native retirement TUN descriptor was replaced")
 		}
 	}
 	unindexed := t.routervpnOwnedIndex == 0 && !s.configured
 	if s.guard == nil && !unindexed {
-		return errors.New("native retirement lost its retained TUN capability")
+		return nil, errors.New("native retirement lost its retained TUN capability")
 	}
 	wantedFlags := uint16(unix.IFF_TUN | unix.IFF_NO_PI)
 	if t.options.GSO {
@@ -200,20 +208,20 @@ func (t *NativeTun) routervpnLinuxOriginal(ctx context.Context) error {
 		}
 		request, err := unix.NewIfreq(t.options.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err = unix.IoctlIfreq(int(file.Fd()), unix.TUNGETIFF, request); err != nil || request.Name() != t.options.Name || request.Uint16()&uint16(unix.IFF_TUN|unix.IFF_TAP|unix.IFF_NO_PI|unix.IFF_VNET_HDR|unix.IFF_MULTI_QUEUE|unix.IFF_PERSIST) != wantedFlags {
-			return errors.New("native retirement original TUN capability is no longer attached")
+			return nil, errors.New("native retirement original TUN capability is no longer attached")
 		}
 	}
 	if unindexed {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	current, err := t.routervpnLinuxInterfaceContext(ctx)
 	if err != nil || current.Index != t.routervpnOwnedIndex || current.Name != t.options.Name || current.Index < 1 {
-		return errors.Join(err, ctx.Err(), errors.New("native retirement lost its original TUN incarnation"))
+		return nil, errors.Join(err, ctx.Err(), errors.New("native retirement lost its original TUN incarnation"))
 	}
-	return nil
+	return current, ctx.Err()
 }
 
 func routervpnLinuxNativeBody(object DesktopNetworkObject) []byte {
@@ -1145,9 +1153,15 @@ func (t *NativeTun) routervpnLinuxOwnedInterfaceContext(ctx context.Context) (*n
 	if s.closed || s.receipt != "" || t.options.RouterVPNNetworkLifetime != nil && t.options.RouterVPNNetworkLifetime.Err() != nil {
 		return nil, 0, errors.New("native interface lost its original active constructor")
 	}
-	if err := t.routervpnLinuxOriginal(ctx); err != nil {
+	current, err := t.routervpnLinuxOriginalLink(ctx)
+	if err != nil {
 		return nil, 0, err
 	}
+	if current != nil {
+		return current, 0, ctx.Err()
+	}
+	// An injected owner or a constructor before index publication has
+	// no link to return. Preserve the independent native read there.
 	return t.routervpnNetworkInterfaceContext(ctx)
 }
 

@@ -24,7 +24,7 @@ func linuxInterfaceContext(ctx context.Context, index int, dump func(context.Con
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			link, err := decodeLinuxLink(row.Data)
+			link, hardware, err := linuxLinkIdentity(row.Data)
 			if err != nil {
 				return nil, err
 			}
@@ -34,10 +34,7 @@ func linuxInterfaceContext(ctx context.Context, index int, dump func(context.Con
 			if current != nil {
 				return nil, errors.New("native interface inventory duplicated its index")
 			}
-			current, err = linuxNativeInterface(row.Data)
-			if err != nil {
-				return nil, err
-			}
+			current = linuxOwnedInterface(link, hardware)
 		}
 		if current == nil {
 			return nil, errors.New("original physical interface disappeared")
@@ -57,19 +54,17 @@ func linuxInterfaceContext(ctx context.Context, index int, dump func(context.Con
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		address, err := decodeLinuxAddress(row.Data)
+		linkIndex, prefix, err := linuxAddressIdentity(row.Data)
 		if err != nil {
 			return nil, nil, err
 		}
-		if address.Index != uint32(index) {
+		if linkIndex != uint32(index) {
 			continue
 		}
-		ip, prefix, err := net.ParseCIDR(address.Prefix)
-		if err != nil {
-			return nil, nil, err
-		}
-		prefix.IP = ip // Retain the host address, not the masked network prefix.
-		addresses = append(addresses, prefix)
+		// Keep the host IP, including the IPv4-mapped representation that
+		// ParseCIDR returned, without a format/parse round trip.
+		ip := prefix.Addr().As16()
+		addresses = append(addresses, &net.IPNet{IP: ip[:], Mask: net.CIDRMask(prefix.Bits(), prefix.Addr().BitLen())})
 	}
 	after, err := readLink()
 	if err != nil {
@@ -82,15 +77,14 @@ func linuxInterfaceContext(ctx context.Context, index int, dump func(context.Con
 }
 
 func linuxNativeInterface(data []byte) (*net.Interface, error) {
-	link, err := decodeLinuxLink(data)
+	link, hardware, err := linuxLinkIdentity(data)
 	if err != nil {
 		return nil, err
 	}
-	attrs, err := linuxAttributes(data, 16)
-	if err != nil {
-		return nil, err
-	}
-	current := &net.Interface{Index: int(link.Index), Name: link.Name, MTU: link.MTU, HardwareAddr: append(net.HardwareAddr(nil), attrs[1]...)}
+	return linuxOwnedInterface(link, hardware), nil
+}
+func linuxOwnedInterface(link linuxLinkValue, hardware []byte) *net.Interface {
+	current := &net.Interface{Index: int(link.Index), Name: link.Name, MTU: link.MTU, HardwareAddr: append(net.HardwareAddr(nil), hardware...)}
 	for _, flag := range []struct {
 		native    uint32
 		projected net.Flags
@@ -102,7 +96,7 @@ func linuxNativeInterface(data []byte) (*net.Interface, error) {
 			current.Flags |= flag.projected
 		}
 	}
-	return current, nil
+	return current
 }
 
 func interfacesContextNative(ctx context.Context) ([]net.Interface, error) {

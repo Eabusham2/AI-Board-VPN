@@ -69,7 +69,7 @@ func routervpnLinuxInterfaceIdentityContext(ctx context.Context, expectedIndex i
 		if index != expectedIndex {
 			continue
 		}
-		attrs, err := routervpnLinuxAttributes(row.Data[16:])
+		attrs, err := linuxIdentityFields(row.Data[16:], true)
 		if err != nil {
 			return nil, err
 		}
