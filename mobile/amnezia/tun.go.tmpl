@@ -29,6 +29,7 @@ type nativeTun struct {
 	configured      chan struct{}
 	readOffset      atomic.Int32
 	outputWidth     atomic.Int32
+	publish         sync.Mutex
 	refreshedOffset atomic.Bool
 }
 type packetReturn struct {
@@ -152,8 +153,8 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 	// from the TUN when the physical bind can send the complete group.
 	// The stream cap belongs to the embedded producer. The admitted
 	// physical writer can also accept a whole, already queued UDP group.
-	width := max(min(t.Device.BatchSize(), readyStreamLimit), int(t.outputWidth.Load()))
-	limit := min(len(buffers), width)
+	base := min(t.Device.BatchSize(), readyStreamLimit)
+	limit := min(len(buffers), max(base, int(t.outputWidth.Load())))
 	if limit < 1 {
 		return 0, errors.New("invalid AWG stack batch")
 	}
@@ -169,6 +170,23 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 			case <-t.done:
 				return 0, net.ErrClosed
 			case packet = <-t.output:
+			}
+			// The engine starts reading before the bind opens. The exact
+			// writer can also retire while this read is waiting. Sample its
+			// live width again before removing any additional packets.
+			if runtime.GOOS == "linux" && len(buffers) > 1 {
+				// Join an in-progress nonblocking publication before testing
+				// the channel. No producer holds this lock on a waiting send.
+				t.publish.Lock()
+				t.publish.Unlock()
+				current := min(len(buffers), max(1, base, int(t.outputWidth.Load())))
+				for j := limit; j < current; j++ {
+					if offset > len(buffers[j]) {
+						current = j
+						break
+					}
+				}
+				limit = current
 			}
 		} else {
 			select {
@@ -336,6 +354,42 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	}
 	return len(buffers), nil
 }
+
+// Publish only packets that arrived together. A blocked consumer can
+// receive the head immediately, but it must see the already supplied
+// suffix before deciding that a burst ended. Never wait for queue space
+// with publish held. The normal single-packet path supplies backpressure.
+func (t *nativeTun) tryOutputGroup(packets [][]byte, cancelled <-chan struct{}) (int, error) {
+	t.publish.Lock()
+	defer t.publish.Unlock()
+	for i, b := range packets {
+		if len(b) == 0 {
+			continue
+		}
+		select {
+		case <-t.done:
+			return i, net.ErrClosed
+		case <-cancelled:
+			return i, net.ErrClosed
+		default:
+		}
+		packet := t.copyOutput(b)
+		select {
+		case <-t.done:
+			t.releaseOutput(packet)
+			return i, net.ErrClosed
+		case <-cancelled:
+			t.releaseOutput(packet)
+			return i, net.ErrClosed
+		case t.output <- packet:
+		default:
+			t.releaseOutput(packet)
+			return i, nil
+		}
+	}
+	return len(packets), nil
+}
+
 func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
 	// Join any admitted producer before Close releases the buffered output.
 	// Hold the lifecycle lock only for admission, never across a channel send.
@@ -372,7 +426,23 @@ func (t *nativeTun) inject(packets [][]byte, cancelled <-chan struct{}) error {
 	}
 	// Validate the entire input before accepting its first packet. A later
 	// rejection must not ask the dispatcher to resubmit a partial prefix.
-	for _, packet := range packets {
+	width := 1
+	if runtime.GOOS == "linux" && len(packets) > 1 {
+		width = max(min(t.Device.BatchSize(), readyStreamLimit), int(t.outputWidth.Load()))
+	}
+	for len(packets) != 0 {
+		if n := min(width, len(packets)); n > 1 && cap(t.output)-len(t.output) >= n {
+			sent, err := t.tryOutputGroup(packets[:n], cancelled)
+			if err != nil {
+				return err
+			}
+			packets = packets[sent:]
+			if sent == n {
+				continue
+			}
+		}
+		packet := packets[0]
+		packets = packets[1:]
 		if len(packet) == 0 {
 			continue
 		}

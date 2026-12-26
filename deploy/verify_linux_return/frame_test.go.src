@@ -210,6 +210,63 @@ func TestIntactReverseMapping(t *testing.T) {
 			}
 		}
 	})
+	t.Run("small frames do not start a new bulk wait", func(t *testing.T) {
+		// Ordering and read policy both matter. Four control frames used to
+		// rearm the reader even immediately after a new request disarmed it.
+		packet := func(srcPort uint16, size int) []byte {
+			f := make([]byte, virtioNetHdrLen+40+size)
+			ip := f[virtioNetHdrLen:]
+			ip[0], ip[8], ip[9] = 0x45, 64, unix.IPPROTO_TCP
+			binary.BigEndian.PutUint16(ip[2:], uint16(len(ip)))
+			copy(ip[12:], app.Addr().AsSlice())
+			copy(ip[16:], service.Addr().AsSlice())
+			tcp := header.TCP(ip[20:])
+			tcp.SetSourcePort(srcPort)
+			tcp.SetDestinationPort(service.Port())
+			tcp[12], tcp[13] = 0x50, 0x10
+			if srcPort == s.tcpPort {
+				copy(ip[16:], s.inet4NextAddress.AsSlice())
+				tcp.SetDestinationPort(port)
+			}
+			if size > 0 {
+				tcp[13] = 0x18
+				tcp[len(tcp)-1] = 0x42
+			}
+			return f
+		}
+		ack := packet(app.Port(), 0)
+		request := packet(app.Port(), 7)
+		small := packet(s.tcpPort, 11)
+		packetData := packet(s.tcpPort, 1280-40)
+		run := func(name string, initial, want bool, frames ...[]byte) {
+			t.Helper()
+			device.routervpnBulkRead = initial
+			for _, f := range frames {
+				if _, err := peer.Write(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, e := read(bufs, virtioNetHdrLen, sizes)
+			if e != nil || n != len(frames) {
+				t.Fatalf("%s: %d frames: %v", name, n, e)
+			}
+			for i, f := range frames {
+				if !bytes.Equal(bufs[i][virtioNetHdrLen:virtioNetHdrLen+sizes[i]], f[virtioNetHdrLen:]) {
+					t.Fatal("frame altered", name, i)
+				}
+			}
+			if device.routervpnBulkRead != want {
+				t.Error("wrong burst readiness", name)
+			}
+		}
+		run("acknowledgments", false, false, ack, ack, ack, ack)
+		run("response tails", false, false, small, small, small, small)
+		run("request with acknowledgments", true, false, request, ack, ack, ack, ack)
+		run("active acknowledgments", true, true, ack, ack, ack, ack)
+		run("full packets", false, true, packetData, packetData, packetData, packetData)
+		run("bulk then request", true, false, packetData, packetData, packetData, request, ack)
+	})
+
 	t.Run("established upload", func(t *testing.T) {
 		// A proxy upload starts at the local application. The dispatcher
 		// must already have accepted it and the local listener must own it.

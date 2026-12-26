@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 type fakeIncoming struct {
@@ -427,5 +428,150 @@ func TestRouterVPNLoanQueuedPhysical(t *testing.T) {
 				tun.releaseOutput(<-tun.output)
 			}
 		}
+	}
+}
+
+// When the engine chooses the buffer count it may still be waiting on
+// a packet. Opening or closing the physical bind changes which writes
+// are eligible, even for this same blocked Read.
+func TestRouterVPNLoanWaitingReader(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux physical writer only")
+	}
+	for _, opening := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			ctx = WithPhysicalBurst(WithPhysicalReceive(ctx))
+			x, y := net.Pipe()
+			defer y.Close()
+			raw := &outputProbeConn{Conn: x, allow: true}
+			peer := netip.MustParseAddrPort("192.0.2.201:3030")
+			tun := &nativeTun{Device: new(outputProbeDevice), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+			if err := tun.configuredPadding(32); err != nil {
+				t.Fatal(err)
+			}
+			defer tun.Close()
+			bind := &peerBind{ctx: ctx, dialer: &outputProbeDialer{socket: raw}, target: peer, outputWidth: &tun.outputWidth}
+			defer bind.Close()
+			if !opening {
+				if _, _, e := bind.Open(0); e != nil {
+					t.Fatal(e)
+				}
+			}
+			bufs := make([][]byte, physicalReceiveLimit)
+			sizes := make([]int, len(bufs))
+			for i := range bufs {
+				bufs[i] = make([]byte, 1520)
+			}
+			type readResult struct {
+				n   int
+				err error
+			}
+			r := make(chan readResult, 1)
+			go func() { n, e := tun.Read(bufs, sizes, 48); r <- readResult{n, e} }()
+			synctest.Wait()
+			if len(r) != 0 {
+				t.Fatal("poll on empty queue completed early")
+			}
+			if opening {
+				if _, _, e := bind.Open(0); e != nil {
+					t.Fatal(e)
+				}
+			} else if err := bind.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data := make([][]byte, 8)
+			for i := range data {
+				data[i] = make([]byte, 64)
+				data[i][0] = 0x45
+				data[i][1] = byte(i)
+			}
+			if e := tun.inject(data, ctx.Done()); e != nil {
+				t.Fatal(e)
+			}
+			first := <-r
+			want := 1
+			if opening {
+				want = len(data)
+			}
+			if first.err != nil || first.n != want {
+				t.Fatalf("stale transmit width: opening=%t got=%d want=%d error=%v", opening, first.n, want, first.err)
+			}
+			for i := range first.n {
+				if sizes[i] != len(data[i]) || !bytes.Equal(bufs[i][48:48+sizes[i]], data[i]) {
+					t.Fatal("wrong payload")
+				}
+			}
+			for i := first.n; i < len(data); i++ {
+				n, e := tun.Read(bufs, sizes, 48)
+				if n != 1 || e != nil || !bytes.Equal(bufs[0][48:48+sizes[0]], data[i]) {
+					t.Fatal("lost remaining packet", i)
+				}
+			}
+		})
+	}
+}
+
+func TestRouterVPNLoanBackpressure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux physical writer only")
+	}
+	for _, stop := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dev := &nativeTun{Device: new(outputProbeDevice), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+			defer dev.Close()
+			if err := dev.configuredPadding(32); err != nil {
+				t.Fatal(err)
+			}
+			dev.outputWidth.Store(physicalReceiveLimit)
+			packets := make([][]byte, cap(dev.output)+physicalReceiveLimit)
+			for i := range packets {
+				packets[i] = make([]byte, 64)
+				packets[i][0] = 0x45
+				packets[i][1] = byte(i)
+			}
+			result := make(chan error, 1)
+			go func() { result <- dev.inject(packets, ctx.Done()) }()
+			synctest.Wait()
+			if len(result) != 0 || len(dev.output) != cap(dev.output) {
+				t.Fatal("missing backpressure")
+			}
+			want := len(packets)
+			if stop {
+				cancel()
+				if !errors.Is(<-result, net.ErrClosed) {
+					t.Fatal("blocked publisher survived cancellation")
+				}
+				want = cap(dev.output)
+			}
+			slots := make([][]byte, physicalReceiveLimit)
+			sizes := make([]int, len(slots))
+			for i := range slots {
+				slots[i] = make([]byte, 128)
+			}
+			for seen := 0; seen < want; {
+				n, err := dev.Read(slots, sizes, 48)
+				if err != nil || n <= 0 || n > want-seen {
+					t.Fatal(n, err)
+				}
+				for i := 0; i < n; i++ {
+					if sizes[i] != 64 || slots[i][48] != 0x45 || slots[i][49] != byte(seen+i) {
+						t.Fatal("lost or replayed packet", seen+i)
+					}
+				}
+				seen += n
+			}
+			if !stop {
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(dev.output) != 0 {
+				t.Fatal("extra packet after drain")
+			}
+		})
 	}
 }

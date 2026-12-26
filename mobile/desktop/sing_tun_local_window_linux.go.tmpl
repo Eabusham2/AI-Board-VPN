@@ -445,6 +445,7 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 	t.readAccess.Lock()
 	defer t.readAccess.Unlock()
 	used := 0
+	fullFrames := 0
 	for used < len(buffers) {
 		if t.pendingLength == 0 {
 			var n int
@@ -484,10 +485,18 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 		// request can delay the local responder. Enable kernel waiting
 		// only on a real burst. readAccess owns this hint, not the peer
 		// policy. An empty interval restores ordinary sparse reads.
-		if used >= 3 || opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 && len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) {
+		// Both ends of a local TCP proxy share this device. An idle
+		// request and its ACKs can fill a batch without any bulk data.
+		// They must not rearm the kernel wait. As for a GSO frame,
+		// require four full-sized packets on a proxy before arming.
+		if proxy != nil && len(payload) >= proxy.mtu && opt.GSOType == GSONone {
+			fullFrames++
+		}
+		if (proxy == nil && used >= 3) || fullFrames >= 4 || opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 && len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) {
 			t.routervpnBulkRead = true
 		}
 		if t.routervpnBulkRead && proxy != nil && opt.GSOType == GSONone && proxy.routervpnProxyRequest(payload) {
+			fullFrames = 0
 			t.routervpnBulkRead = false
 		}
 		if proxy != nil && opt.GSOType == GSOTCPv4 && t.routervpnSegment == 0 {
