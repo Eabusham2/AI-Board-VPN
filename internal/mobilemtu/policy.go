@@ -475,6 +475,78 @@ func (p *Plan) PathKey(profile Profile, path string) string {
 	return hex.EncodeToString(digest[:])
 }
 
+// The protected launcher can turn an authenticated, adjacent SS2022
+// datagram hop into a connected v2 stream. That stream carries a complete
+// framed packet. Charging it as a raw UDP datagram rejects the launch
+// graph and leaves Auto testing only the initial TUN size.
+//
+// This check only sizes the captured edge. It cannot select a different
+// transport, authorize a socket or enlarge the packet endpoint.
+func customPacketOnStream(tag string, nodes map[string]map[string]any) bool {
+	ep := nodes[tag]
+	via, _ := ep["detour"].(string)
+	ss := nodes[via]
+	if ss["type"] != "shadowsocks" || ss["method"] != "2022-blake3-aes-256-gcm" || len(ss) != 8 ||
+		ss["tag"] != via || ep["tag"] != tag {
+		return false
+	}
+	uot, ok := ss["udp_over_tcp"].(map[string]any)
+	if !ok || len(uot) != 2 || uot["enabled"] != true || uot["version"] != json.Number("2") {
+		return false
+	}
+	index := 0
+	if tag != "proxy" {
+		number := strings.TrimSuffix(strings.TrimPrefix(tag, "routervpn-custom-"), "-proxy")
+		n, e := strconv.Atoi(number)
+		if e != nil || n < 1 || n >= len(nodes) || tag != "routervpn-custom-"+strconv.Itoa(n)+"-proxy" {
+			return false
+		}
+		index = n
+	}
+	if via != "routervpn-custom-"+strconv.Itoa(index+1)+"-proxy" {
+		return false
+	}
+	peers, ok := ep["peers"].([]any)
+	if !ok || len(peers) != 1 {
+		return false
+	}
+	peer, _ := peers[0].(map[string]any)
+	address, _ := peer["address"].(string)
+	ip, e := netip.ParseAddr(address)
+	if e != nil || !ip.Is4() || !ip.IsPrivate() {
+		return false
+	}
+	peerPort, e := intField(peer, "port", 0)
+	if e != nil || peerPort < 1 || peerPort > 65535 {
+		return false
+	}
+	port, e := intField(ss, "server_port", 0)
+	if e != nil || port < 1 || port > 65535 {
+		return false
+	}
+	// Reuse the original method and key validation. Its raw UDP overhead
+	// does not apply to the length-prefixed frames sent by this carrier.
+	if _, e := awgpolicy.CapturedShadowsocksDatagramOverhead(map[string]any{
+		"type": ss["type"], "method": ss["method"], "password": ss["password"],
+	}, false); e != nil {
+		return false
+	}
+	next, _ := ss["detour"].(string)
+	outer := nodes[next]
+	if next == "routervpn-node-physical-egress" {
+		server, _ := ss["server"].(string)
+		dst, err := netip.ParseAddr(server)
+		return tag == "proxy" && outer["type"] == "routervpn-desktop-node-physical" &&
+			err == nil && dst.Is4() && dst.IsGlobalUnicast() && (!dst.IsPrivate() || ip == dst) &&
+			port >= 1024 && port != peerPort && peerPort != 53 && peerPort != 853
+	}
+	if next != "routervpn-custom-"+strconv.Itoa(index+2)+"-proxy" {
+		return false
+	}
+	return (outer["type"] == "hysteria2" && ss["server"] == "127.0.0.1") ||
+		(outer["type"] == "routervpn-xray" && outer["mode"] == "reality-xhttp" && ss["server"] == address)
+}
+
 // A custom proxy can sit inside a packet unit, so inspecting only the route's
 // first owner is insufficient. Follow both lanes and each actual carrier; no
 // protocol labels or guessed WireGuard interfaces become capacity evidence.
@@ -537,12 +609,24 @@ func orderedCustomPacketCeiling(nodes map[string]map[string]any, ceiling int) (i
 			// The route root receives only packets up to the owned system
 			// TUN's selected MTU. Its derived capacity bounds that TUN; every
 			// intermediate packet keeps its full original endpoint contract.
-			capacity, err := awgpolicy.CapturedPacketCapacity(packets[tag], packets, AutoPacketCeiling, mtu, tag != "proxy")
-			if err != nil {
-				return err
-			}
-			if !segmented {
-				ceiling = min(ceiling, (capacity-overhead)/16*16)
+			if customPacketOnStream(tag, nodes) {
+				// Preserve the packet owner's own ceiling, just as MAX does.
+				// The authenticated stream still has a finite 16-bit record length.
+				e, failure := awgpolicy.EndpointEnvelope(packets[tag], nil)
+				if failure != nil || e.ControlMax > 65535 || mtu+e.DataOverhead > 65535 {
+					return errors.New("CUSTOM packet does not fit its connected stream")
+				}
+				if !segmented {
+					ceiling = min(ceiling, mtu-overhead)
+				}
+			} else {
+				capacity, err := awgpolicy.CapturedPacketCapacity(packets[tag], packets, AutoPacketCeiling, mtu, tag != "proxy")
+				if err != nil {
+					return err
+				}
+				if !segmented {
+					ceiling = min(ceiling, (capacity-overhead)/16*16)
+				}
 			}
 			segmented, overhead = true, 0
 		case "routervpn-direct-aes":
@@ -557,7 +641,7 @@ func orderedCustomPacketCeiling(nodes map[string]map[string]any, ceiling int) (i
 			}
 		case "shadowsocks", "routervpn-aes-xor":
 			uot, _ := row["udp_over_tcp"].(map[string]any)
-			if row["plugin"] != nil || uot["enabled"] == true && uot["version"] == float64(2) {
+			if row["plugin"] != nil || row["type"] == "shadowsocks" && len(uot) == 2 && uot["enabled"] == true && uot["version"] == json.Number("2") {
 				segmented, overhead = true, 0
 			} else if !segmented {
 				n, err := awgpolicy.CapturedShadowsocksDatagramOverhead(row, destinationIPv6)
