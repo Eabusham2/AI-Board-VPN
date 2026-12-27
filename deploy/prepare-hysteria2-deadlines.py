@@ -601,6 +601,10 @@ def safe_relative(name):
 
 
 def template(name):
+    # A desktop projection may supply a fully assembled, pinned helper.
+    # It must compare byte-for-byte, just like a template read from disk.
+    if isinstance(name, bytes):
+        return name
     return (ROOT/'mobile/hysteria2'/name).read_bytes()
 
 

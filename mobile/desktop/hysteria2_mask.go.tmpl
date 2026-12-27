@@ -1,0 +1,38 @@
+// The traffic key still uses the upstream password and the complete
+// per-packet salt. Never append salt to a password's spare capacity:
+// the same configuration is used by concurrent readers and writers.
+func salamanderDigest(password, salt []byte) [blake2b.Size256]byte {
+	var local [128]byte
+	var joined []byte
+	if len(password) <= len(local)-salamanderSaltLen {
+		joined = local[:len(password)+salamanderSaltLen]
+	} else {
+		joined = make([]byte, len(password)+salamanderSaltLen)
+	}
+	copy(joined, password)
+	copy(joined[len(password):], salt)
+	key := blake2b.Sum256(joined)
+	clear(joined)
+	return key
+}
+
+// The packet transform always starts at the beginning of the mask.
+// Give the library a full block per call on a long packet. The final
+// partial block uses the identical key prefix.
+func salamanderMaskBlock(dst, src []byte, key *[blake2b.Size256]byte) {
+	if len(src) < 128 {
+		salamanderXOR(dst, src, key, 0)
+		return
+	}
+	var pad [256]byte
+	copy(pad[:], key[:])
+	copy(pad[32:], pad[:32])
+	copy(pad[64:], pad[:64])
+	copy(pad[128:], pad[:128])
+	for len(src) > 0 {
+		n := subtle.XORBytes(dst, src, pad[:])
+		dst = dst[n:]
+		src = src[n:]
+	}
+	clear(pad[:])
+}

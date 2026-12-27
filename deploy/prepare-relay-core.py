@@ -58,7 +58,7 @@ NAIVE = importlib.util.module_from_spec(_naive_spec)
 _naive_spec.loader.exec_module(NAIVE)
 
 def inputs():
-    files = [Path(__file__).resolve(), BURST_TEMPLATE, *sorted((ROOT / 'mobile/relay').glob('*.tmpl'))] + HY2.inputs() + AMNEZIA.inputs() + XRAY.sources() + WHITENING.inputs() + PQ.inputs() + COMPOSITE.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + STRATEGY.inputs() + SERVER_TOR.inputs() + SERVER_CHAIN.inputs()
+    files = [Path(__file__).resolve(), BURST_TEMPLATE, MASK_TEMPLATE, *sorted((ROOT / 'mobile/relay').glob('*.tmpl'))] + HY2.inputs() + AMNEZIA.inputs() + XRAY.sources() + WHITENING.inputs() + PQ.inputs() + COMPOSITE.inputs() + OPENVPN_CLOSE.inputs() + OPENVPN_REMOTE.inputs() + STRATEGY.inputs() + SERVER_TOR.inputs() + SERVER_CHAIN.inputs()
     for package in PACKAGES: files += sorted((ROOT/'internal'/package).glob('*.go'))
     return list(dict.fromkeys(files + OBSERVATION.inputs() + NAIVE.inputs()))
 
@@ -244,9 +244,9 @@ _BEFORE_RECOVERY['patches']['flow_controller_base.go'] = HY2.BEFORE_RECOVERY['pa
 # Retain the exact application module, packet accounting and BBR profiles.
 # Only the pacing debit changes. The pinned .16 server already does this.
 _BBR_SENDER = 'congestion_meta2/bbr_sender.go'
-BURST_HY2 = HY2.OWNER.previous_module_copy(PRE_PACING_HY2)
-BURST_HY2['guards'][_BBR_SENDER] = 'f5c7d83ca3d0867be0832e2312e86260a4a31269'
-BURST_HY2['patches'][_BBR_SENDER] = (
+_PRE_MASK_HY2 = HY2.OWNER.previous_module_copy(PRE_PACING_HY2)
+_PRE_MASK_HY2['guards'][_BBR_SENDER] = 'f5c7d83ca3d0867be0832e2312e86260a4a31269'
+_PRE_MASK_HY2['patches'][_BBR_SENDER] = (
     ('\tb.pacer.SentPacket(sentTime, bytes)\n',
      '\tif isRetransmittable {\n\t\tb.pacer.SentPacket(sentTime, bytes)\n\t}\n'),
 )
@@ -602,7 +602,59 @@ func (t *Transport) listen(conn rawConn) {
 )
 
 
+# The server, Android and Apple mobile builds still use the shared upstream
+# adapter. This projection replaces storage and call granularity only.
+MASK_TEMPLATE = ROOT/'mobile/desktop/hysteria2_mask.go.tmpl'
+_MASK_FILE = 'hysteria2/routervpn_salamander_transform.go'
+
+
+def desktop_mask():
+    original = HY2.OWNER.template(_PRE_MASK_HY2['extra'][_MASK_FILE])
+    if hashlib.sha256(original).hexdigest() != 'a10edf78fbef22136d13a9273207dbc70af6d3b34a6cb13533aec95866c9abed':
+        raise ValueError('Unexpected desktop packet transform')
+    data = original.decode()
+    for before, after in (
+            ('"crypto/rand"', '"crypto/rand"\n\t"crypto/subtle"'),
+            ('func salamanderEncodePacket(', MASK_TEMPLATE.read_text(encoding='utf-8') + '\nfunc salamanderEncodePacket('),
+            ('blake2b.Sum256(append(password, dst[:salamanderSaltLen]...))', 'salamanderDigest(password, dst[:salamanderSaltLen])'),
+            ('blake2b.Sum256(append(password, packet[:salamanderSaltLen]...))', 'salamanderDigest(password, packet[:salamanderSaltLen])'),
+            ('salamanderXOR(dst[salamanderSaltLen:], src, &key, 0)', 'salamanderMaskBlock(dst[salamanderSaltLen:], src, &key)'),
+            ('salamanderXOR(data, data, &key, 0)', 'salamanderMaskBlock(data, data, &key)')):
+        if data.count(before) != 1:
+            raise ValueError('Desktop mask lost its exact upstream boundary')
+        data = data.replace(before, after)
+    return data.encode()
+
+
+BURST_HY2 = HY2.OWNER.previous_module_copy(_PRE_MASK_HY2)
+BURST_HY2['extra'][_MASK_FILE] = desktop_mask()
+
+
 def prepare_desktop_hy2(vendor):
+    vendor = Path(vendor).resolve()
+    owner = HY2.OWNER
+    directory = vendor / BURST_HY2['copy']
+    expected = BURST_HY2['extra'][_MASK_FILE]
+    if directory.exists() and HY2.owned(directory, _MASK_FILE).read_bytes() == expected:
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop packet transform has no verified routing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+    _prepare_before_mask(vendor)
+    path = HY2.owned(directory, _MASK_FILE)
+    original = owner.template(_PRE_MASK_HY2['extra'][_MASK_FILE])
+    if path.read_bytes() != original:
+        raise ValueError('Desktop packet helper changed before installation')
+    try:
+        path.write_bytes(expected)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not path.is_symlink() and path.read_bytes() == expected:
+            path.write_bytes(original)
+        raise
+
+
+def _prepare_before_mask(vendor):
     vendor = Path(vendor).resolve()
     owner = HY2.OWNER
     directory = vendor / BURST_QUIC['copy']
@@ -610,7 +662,7 @@ def prepare_desktop_hy2(vendor):
     if directory.exists() and b'routerVPNListenReader' in HY2.owned(directory, name).read_bytes():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop QUIC listener has no verified routing')
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(BURST_QUIC, _PRE_MASK_HY2))
         return
 
     _prepare_before_group(vendor)
@@ -620,7 +672,7 @@ def prepare_desktop_hy2(vendor):
     expected = owner.transform(BURST_QUIC, name, pristine)
     try:
         owner.upgrade_prepared_file(BURST_QUIC, _PRE_LISTENER_QUIC, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(BURST_QUIC, _PRE_MASK_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)
@@ -635,7 +687,7 @@ def _prepare_before_group(vendor):
     if directory.exists() and b'RouterVPNQUICSegments' in HY2.owned(directory, name).read_bytes():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop Hysteria2 routing is missing')
-        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, _PRE_MASK_HY2))
         return
 
     _prepare_before_socket(vendor)
@@ -645,7 +697,7 @@ def _prepare_before_group(vendor):
     expected = owner.transform(_PRE_LISTENER_QUIC, name, pristine)
     try:
         owner.upgrade_prepared_file(_PRE_LISTENER_QUIC, _PRE_SOCKET_QUIC, directory, name)
-        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_LISTENER_QUIC, _PRE_MASK_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)
@@ -661,7 +713,7 @@ def _prepare_before_socket(vendor):
         if owner.git_blob(marker.read_bytes()) != _PRE_SOCKET_QUIC['guards']['framer.go']:
             if not HY2.plan(vendor)[4]:
                 raise ValueError('Desktop Hysteria2 routing is missing')
-            owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, BURST_HY2))
+            owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, _PRE_MASK_HY2))
             return
 
     _prepare_before_sender(vendor)
@@ -679,7 +731,7 @@ def _prepare_before_socket(vendor):
             changes.append((path, old, owner.transform(following, name, source)))
             owner.upgrade_prepared_file(following, prior, directory, name)
             prior = following
-        owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_SOCKET_QUIC, _PRE_MASK_HY2))
     except BaseException:
         for path, original, expected in reversed(changes):
             if not path.is_symlink() and path.read_bytes() == expected:
@@ -689,14 +741,14 @@ def _prepare_before_socket(vendor):
 
 def _prepare_before_sender(vendor):
     vendor = Path(vendor).resolve()
-    directory = vendor / BURST_HY2['copy']
+    directory = vendor / _PRE_MASK_HY2['copy']
     owner = HY2.OWNER
     if directory.exists():
         sender = HY2.owned(directory, _BBR_SENDER)
-        if owner.git_blob(sender.read_bytes()) != BURST_HY2['guards'][_BBR_SENDER]:
+        if owner.git_blob(sender.read_bytes()) != _PRE_MASK_HY2['guards'][_BBR_SENDER]:
             if not HY2.plan(vendor)[4]:
                 raise ValueError('Desktop Hysteria2 routing is missing')
-            owner.verify(vendor, modules=(_PRE_SEND_QUIC, BURST_HY2))
+            owner.verify(vendor, modules=(_PRE_SEND_QUIC, _PRE_MASK_HY2))
             return
 
     # Validate the full previous representation, even for an older build
@@ -704,10 +756,10 @@ def _prepare_before_sender(vendor):
     _prepare_before_pacing(vendor)
     sender = HY2.owned(directory, _BBR_SENDER)
     before = sender.read_bytes()
-    wanted = owner.transform(BURST_HY2, _BBR_SENDER, before)
+    wanted = owner.transform(_PRE_MASK_HY2, _BBR_SENDER, before)
     try:
-        owner.upgrade_prepared_file(BURST_HY2, PRE_PACING_HY2, directory, _BBR_SENDER)
-        owner.verify(vendor, modules=(_PRE_SEND_QUIC, BURST_HY2))
+        owner.upgrade_prepared_file(_PRE_MASK_HY2, PRE_PACING_HY2, directory, _BBR_SENDER)
+        owner.verify(vendor, modules=(_PRE_SEND_QUIC, _PRE_MASK_HY2))
     except BaseException:
         if not sender.is_symlink() and sender.read_bytes() == wanted:
             sender.write_bytes(before)

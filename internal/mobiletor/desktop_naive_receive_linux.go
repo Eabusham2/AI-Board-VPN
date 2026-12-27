@@ -112,21 +112,30 @@ func (c *desktopConnectedPacket) RouterVPNNaiveReceive(ctx context.Context, exac
 }
 
 type desktopNaiveSink struct {
-	raw  syscall.RawConn
-	pipe *net.UnixConn
-	live func() bool
+	// Allocated only on the first kernel record wider than a normal
+	// handoff. This single relay reader owns the headers between calls.
+	extended *[desktopFetchLimit]desktopFixedMessage
+	raw      syscall.RawConn
+	pipe     *net.UnixConn
+	live     func() bool
 }
 
 func (s *desktopNaiveSink) write(frames [][]byte) error {
 	n := len(frames)
-	if n > desktopKernelReadWidth {
+	if n > desktopFetchLimit {
 		return io.ErrShortBuffer
 	}
-	var sizes [desktopKernelReadWidth]int
+	var sizes [desktopFetchLimit]int
 	for i := range n {
 		sizes[i] = len(frames[i])
 	}
-	return sendNaiveReady(s.raw, s.pipe, frames[:n], sizes[:n], s.live, desktopSendMMsg)
+	if n <= desktopKernelReadWidth {
+		return sendNaiveReady(s.raw, s.pipe, frames, sizes[:n], s.live, desktopSendMMsg)
+	}
+	if s.extended == nil {
+		s.extended = new([desktopFetchLimit]desktopFixedMessage)
+	}
+	return sendNaiveGroup(s.raw, s.pipe, frames, sizes[:n], s.live, desktopSendMMsg, s.extended)
 }
 
 // Linux renders both an unnamed socket and an abstract empty name
@@ -141,13 +150,28 @@ func anonymousNaiveEndpoint(fd, op uintptr) bool {
 // A short send transfers a prefix. Retry only its unsent suffix, preserving
 // empty datagrams, wire order, cancellation and the original peer grant.
 func sendNaiveReady(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes []int, live func() bool, send desktopSendCall) error {
-	if len(packets) < 1 || len(packets) > desktopKernelReadWidth || len(sizes) != len(packets) {
+	return sendNaiveGroup(raw, pipe, packets, sizes, live, send, nil)
+}
+
+func sendNaiveGroup(raw syscall.RawConn, pipe net.Conn, packets [][]byte, sizes []int, live func() bool, send desktopSendCall, extended *[desktopFetchLimit]desktopFixedMessage) error {
+	limit := desktopKernelReadWidth
+	if extended != nil {
+		limit = len(extended)
+	}
+	if len(packets) < 1 || len(packets) > limit || len(sizes) != len(packets) {
 		return io.ErrShortBuffer
 	}
 	v := desktopWriteVectors.Get().(*desktopWriteVector)
 	defer v.release()
 	v.valid, v.send = live, send
-	frames, vec := &v.frames, &v.vec
+	frames, vec := v.frames[:], &v.vec
+	if extended != nil {
+		frames = extended[:len(packets)]
+		v.localBurst = frames
+		// Remove every pointer into the receive quarantine before
+		// returning the vector to the pool, including on cancellation.
+		defer clear(frames)
+	}
 	for i, b := range packets {
 		n := sizes[i]
 		if n < 0 || n > len(b) {

@@ -4,6 +4,7 @@
 package linuxprocess
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strconv"
@@ -43,25 +44,47 @@ func ParseStat(raw []byte) (Stat, error) {
 	if len(raw) == 0 || len(raw) > 8192 {
 		return Stat{}, invalid
 	}
-	text := string(raw)
-	begin, end := strings.Index(text, " ("), strings.LastIndex(text, ") ")
+	begin, end := bytes.Index(raw, []byte(" (")), bytes.LastIndex(raw, []byte(") "))
 	if begin < 1 || end <= begin+1 {
 		return Stat{}, invalid
 	}
-	pid, err := strconv.ParseUint(text[:begin], 10, 31)
-	fields := strings.Fields(text[end+2:])
-	if err != nil || pid == 0 || strconv.FormatUint(pid, 10) != text[:begin] || len(fields) < 20 || len(fields) > 64 || len(fields[0]) != 1 {
+	pid, err := strconv.ParseUint(string(raw[:begin]), 10, 31)
+	if err != nil || pid == 0 || strconv.FormatUint(pid, 10) != string(raw[:begin]) {
 		return Stat{}, invalid
 	}
-	parent, err := strconv.ParseUint(fields[1], 10, 31)
-	if err != nil || strconv.FormatUint(parent, 10) != fields[1] {
+	// Scan the full record to keep the upper bound even after field 22.
+	// Only the state, parent and start time are consumed.
+	var result Stat
+	result.ProcessID = int(pid)
+	count := 0
+	for field := range bytes.FieldsSeq(raw[end+2:]) {
+		switch count {
+		case 0:
+			if len(field) != 1 {
+				return Stat{}, invalid
+			}
+			result.State = field[0]
+		case 1:
+			parent, e := strconv.ParseUint(string(field), 10, 31)
+			if e != nil || strconv.FormatUint(parent, 10) != string(field) {
+				return Stat{}, invalid
+			}
+			result.ParentID = int(parent)
+		case 19:
+			start, e := strconv.ParseUint(string(field), 10, 64)
+			if e != nil || start == 0 || strconv.FormatUint(start, 10) != string(field) {
+				return Stat{}, invalid
+			}
+			result.Start = start
+		case 64:
+			return Stat{}, invalid
+		}
+		count++
+	}
+	if count < 20 {
 		return Stat{}, invalid
 	}
-	start, err := strconv.ParseUint(fields[19], 10, 64)
-	if err != nil || start == 0 || strconv.FormatUint(start, 10) != fields[19] {
-		return Stat{}, invalid
-	}
-	return Stat{ProcessID: int(pid), ParentID: int(parent), Start: start, State: fields[0][0]}, nil
+	return result, nil
 }
 
 func ValidBootID(value string) bool {

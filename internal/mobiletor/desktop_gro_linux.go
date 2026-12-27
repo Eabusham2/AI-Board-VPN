@@ -18,7 +18,10 @@ type desktopUDPGRO struct {
 	control [desktopFetchLimit][128]byte
 	stride  [desktopFetchLimit]int
 	offset  int
-	scalar  bool
+	// Linux supplies one sockaddr for the entire UDP_GRO record.
+	// Retain only that address while a partial group is outstanding.
+	source netip.AddrPort
+	scalar bool
 }
 
 func (r *desktopFixedReader) enableGRO() {
@@ -78,15 +81,26 @@ func (r *desktopFixedReader) checkReadDeadline(s *desktopSocket) error {
 // last segment or an empty standalone datagram. The caller clears data.
 func (r *desktopFixedReader) take() (netip.AddrPort, []byte) {
 	i := r.head
-	source := r.sender()
+	var source netip.AddrPort
+	if r.gro != nil && r.gro.offset != 0 {
+		source = r.gro.source
+	} else {
+		source = r.sender()
+	}
 	data := r.record(i)[:r.frames[i].size]
 	if g := r.gro; g != nil {
 		data = data[g.offset:]
 		if stride := g.stride[i]; source == r.peer && stride > 0 && len(data) > stride {
+			if g.offset == 0 {
+				g.source = source
+			}
 			g.offset += stride
 			return source, data[:stride:stride]
 		}
-		g.offset = 0
+		if g.offset != 0 {
+			g.offset = 0
+			g.source = netip.AddrPort{}
+		}
 	}
 	clear(r.names[i][:])
 	r.head++

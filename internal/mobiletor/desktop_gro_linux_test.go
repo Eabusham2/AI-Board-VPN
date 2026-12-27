@@ -16,6 +16,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDesktopGROAddressLifetime(t *testing.T) {
+	c, r, _, _ := fixedTransfer(t)
+	defer c.packet.socket.cancel()
+	for _, drop := range []bool{false, true} {
+		r.limit = 1
+		r.group(true)
+		r.gro = &desktopUDPGRO{}
+		r.gro.stride[0] = 2
+		src, p := r.take()
+		if src != r.peer || len(p) != 2 || r.gro.source != src {
+			t.Fatal("lost record source")
+		}
+		if drop {
+			r.erase()
+		} else {
+			src, p = r.take()
+			if src != r.peer || len(p) != 1 {
+				t.Fatal("changed final segment")
+			}
+			r.wipe()
+		}
+		if r.gro.source.IsValid() || r.gro.offset != 0 {
+			t.Fatal("source survived record")
+		}
+		r.group(false)
+		src, p = r.take()
+		if src == r.peer || len(p) != 3 {
+			t.Fatal("foreign record inherited address")
+		}
+		r.wipe()
+	}
+}
 func segmentControl(kind, length, size int) []byte {
 	ctl := make([]byte, unix.CmsgSpace(length))
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&ctl[0]))

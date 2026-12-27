@@ -1,8 +1,12 @@
 package hysteria2
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"golang.org/x/crypto/blake2b"
+	"io"
 	"testing"
 	"time"
 
@@ -239,5 +243,44 @@ func TestRouterVPNDesktopAckBudget(t *testing.T) {
 		if base < 1 || ack != base {
 			t.Errorf("24 ACK-only sends reduced the next data burst from %d to %d packets", base, ack)
 		}
+	}
+}
+
+func TestRouterVPNDesktopMaskBytes(t *testing.T) {
+	for _, n := range []int{0, 1, 17, 32, 120, 121, 256, 4097} {
+		first := bytes.Repeat([]byte("x"), n)
+		safe := append(append([]byte{}, first...), bytes.Repeat([]byte{37}, 25)...)
+		for _, d := range []int{1, 25, 31, 32, 33, 81, 127, 128, 129, 255, 256, 257, 512, 1200, 1372, 1432, 4096, 65507} {
+			src := bytes.Repeat([]byte{0x5a}, d)
+			dst := make([]byte, d+salamanderSaltLen)
+			if salamanderEncodePacket(safe[:n], dst, src) != nil {
+				t.Fatal("encode")
+			}
+			key := blake2b.Sum256(append(append([]byte{}, first...), dst[:salamanderSaltLen]...))
+			expect := make([]byte, d)
+			salamanderXOR(expect, src, &key, 0)
+			if !bytes.Equal(expect, dst[salamanderSaltLen:]) {
+				t.Fatal("wire mismatch")
+			}
+			actual, e := salamanderDecodePacket(safe[:n], dst)
+			if e != nil || !bytes.Equal(actual, src) || !bytes.Equal(safe[n:], bytes.Repeat([]byte{37}, 25)) {
+				t.Fatal("ownership mismatch")
+			}
+		}
+	}
+	if _, err := salamanderDecodePacket(nil, make([]byte, salamanderSaltLen)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal("truncated salt accepted")
+	}
+	if !errors.Is(salamanderEncodePacket(nil, make([]byte, 3), make([]byte, 5)), io.ErrShortBuffer) {
+		t.Fatal("short destination accepted")
+	}
+	data := make([]byte, 1408)
+	password := make([]byte, 32)
+	if n := testing.AllocsPerRun(128, func() {
+		if _, err := salamanderDecodePacket(password, data); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("allocated per packet: %v", n)
 	}
 }

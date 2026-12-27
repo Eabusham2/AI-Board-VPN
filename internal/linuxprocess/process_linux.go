@@ -30,6 +30,9 @@ type Witness struct {
 	observation               Observation
 	complete, revoked, closed bool
 	closeErr                  error
+	// Only the caller holding gate may read the retained task. Scratch
+	// belongs to that observation and is cleared before releasing gate.
+	scratch [4096]byte
 }
 
 // SetCloseOnExec prevents an inherited file from escaping through a later
@@ -214,12 +217,38 @@ func readBounded(file *os.File, maximum int) ([]byte, error) {
 	return body, nil
 }
 
-func (w *Witness) text(name string, maximum int) ([]byte, error) {
+// These are fresh reads of the retained task on both sides of the
+// namespace checks. The normal stat and status records fit in one page.
+// Use the same storage for successive observations in this call only.
+// Keep the original maximum plus a byte to detect oversized records.
+func readProcessText(file *os.File, storage []byte, maximum int) ([]byte, error) {
+	if file == nil || maximum < 1 || maximum > 65536 {
+		return nil, errors.New("invalid Linux process text source")
+	}
+	data := storage[:0]
+	for {
+		if len(data) == cap(data) {
+			next := make([]byte, len(data), min(maximum+1, max(512, cap(data)*2)))
+			copy(next, data)
+			data = next
+		}
+		n, err := file.Read(data[len(data):min(cap(data), maximum+1)])
+		data = data[:len(data)+n]
+		if err == io.EOF && len(data) > 0 && len(data) <= maximum {
+			return data, nil
+		}
+		if err != nil || n == 0 || len(data) > maximum {
+			return nil, errors.Join(err, errors.New("Linux process read exceeds its native bound"))
+		}
+	}
+}
+
+func (w *Witness) text(name string, maximum int, storage []byte) ([]byte, error) {
 	file, err := w.open(name, true)
 	if err != nil {
 		return nil, err
 	}
-	body, readErr := readBounded(file, maximum)
+	body, readErr := readProcessText(file, storage, maximum)
 	return body, errors.Join(readErr, file.Close())
 }
 
@@ -229,7 +258,8 @@ func ReadBootID() (string, error) {
 		return "", err
 	}
 	filesystemErr := checkProcFilesystem(file)
-	body, readErr := readBounded(file, 37)
+	var boot [38]byte
+	body, readErr := readProcessText(file, boot[:], 37)
 	closeErr := file.Close()
 	if filesystemErr != nil || readErr != nil || closeErr != nil || len(body) != 37 || body[36] != '\n' || !ValidBootID(string(body[:36])) {
 		return "", errors.Join(filesystemErr, readErr, closeErr, errors.New("Linux process lost its bounded kernel boot identity"))
@@ -242,7 +272,7 @@ func statusIdentity(body []byte, processID, procProcessID, parentID int) error {
 		return errors.New("Linux process status exceeds its native bound")
 	}
 	wanted := map[string]bool{"Pid": false, "Tgid": false, "PPid": false, "NSpid": false, "NStgid": false, "Uid": false, "Gid": false}
-	for _, line := range strings.Split(string(body), "\n") {
+	for line := range strings.SplitSeq(string(body), "\n") {
 		key, value, found := strings.Cut(line, ":")
 		seen, needed := wanted[key]
 		if !found || !needed {
@@ -299,7 +329,9 @@ func (w *Witness) read(processID int) (Observation, error) {
 			return Observation{}, errors.Join(err, identityErr, errors.New("Linux process lost its original retained fdinfo directory"))
 		}
 	}
-	beforeRaw, err := w.text("stat", 8192)
+	scratch := w.scratch[:]
+	defer clear(scratch)
+	beforeRaw, err := w.text("stat", 8192, scratch[:])
 	if err != nil {
 		return Observation{}, err
 	}
@@ -307,7 +339,7 @@ func (w *Witness) read(processID int) (Observation, error) {
 	if err != nil || before.State == 'Z' || before.State == 'X' || before.State == 'x' {
 		return Observation{}, errors.Join(err, errors.New("Linux process is no longer a live native task"))
 	}
-	status, err := w.text("status", 65536)
+	status, err := w.text("status", 65536, scratch[:])
 	if err != nil {
 		return Observation{}, err
 	}
@@ -352,7 +384,7 @@ func (w *Witness) read(processID int) (Observation, error) {
 			}
 		}
 	}
-	afterRaw, err := w.text("stat", 8192)
+	afterRaw, err := w.text("stat", 8192, scratch[:])
 	if err != nil {
 		return Observation{}, err
 	}

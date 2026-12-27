@@ -240,7 +240,6 @@ func (n *NodeNetworkOwner) prepareNodePhysicalLinux(policy mobilemultihop.Deskto
 // in the same order, and keep the selected value local. Returning a pointer
 // to a range copy allocates in each per-packet ownership observation.
 func nodeLinuxPhysicalInterfaceCurrent(manager adapter.NetworkManager, index int, name string, addresses []netip.Prefix) bool {
-	var selected adapter.NetworkInterface
 	if native, ok := manager.(*route.NetworkManager); ok {
 		monitor := native.InterfaceMonitor()
 		if monitor == nil {
@@ -250,22 +249,20 @@ func nodeLinuxPhysicalInterfaceCurrent(manager adapter.NetworkManager, index int
 		if current == nil {
 			return false
 		}
-		selected.Interface = *current
-		for _, item := range native.NetworkInterfaces() {
-			if item.Interface.Index == current.Index {
-				selected = item
+		// The atomic inventory is immutable for the lifetime of this
+		// observation. Compare in place. Never cache it across I/O.
+		all := native.NetworkInterfaces()
+		for i := range all {
+			if all[i].Index == current.Index {
+				current = &all[i].Interface
 				break
 			}
 		}
-	} else {
-		// A wrapper may impose its own authority. Never unwrap it.
-		actual := manager.DefaultNetworkInterface()
-		if actual == nil {
-			return false
-		}
-		selected = *actual
+		return current.Index == index && current.Name == name && current.Flags&net.FlagUp != 0 && current.Flags&net.FlagLoopback == 0 && slices.Equal(current.Addresses, addresses)
 	}
-	return selected.Index == index && selected.Name == name && selected.Flags&net.FlagUp != 0 && selected.Flags&net.FlagLoopback == 0 && slices.Equal(selected.Addresses, addresses)
+	// A wrapper may impose its own authority. Never unwrap it.
+	actual := manager.DefaultNetworkInterface()
+	return actual != nil && actual.Index == index && actual.Name == name && actual.Flags&net.FlagUp != 0 && actual.Flags&net.FlagLoopback == 0 && slices.Equal(actual.Addresses, addresses)
 }
 
 func init() { desktopAppOwner = linuxAppOwner }

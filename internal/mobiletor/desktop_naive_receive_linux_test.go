@@ -484,3 +484,102 @@ func TestNaiveReadySegmentOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestNaiveSingleEnvelope(t *testing.T) {
+	rx, tx := naiveTestSocket(t), naiveTestSocket(t)
+	peer := tx.LocalAddr().(*net.UDPAddr).AddrPort()
+	p, _ := naiveTestReceiver(t, rx, peer)
+	owner := p.packet.ready.(*desktopFixedReader)
+	if owner.gro == nil {
+		t.Skip("requires UDP GRO")
+	}
+	defer owner.wipe()
+	left, right := naiveLocalPair(t, unix.SOCK_DGRAM)
+	raw, e := left.SyscallConn()
+	if e != nil {
+		t.Fatal(e)
+	}
+	sink := &desktopNaiveSink{raw: raw, pipe: left, live: func() bool { return p.packet.socket.allowed(peer) }}
+	for _, size := range []int{11, desktopFetchLimit, desktopFetchLimit + 4} {
+		const mtu = 1250
+		var expected [][]byte
+		for i := range size {
+			count := mtu
+			if i == size-1 {
+				count = 21
+			}
+			expected = append(expected, bytes.Repeat([]byte{byte(i + 1)}, count))
+		}
+		data := bytes.Join(expected, nil)
+		n, _, err := tx.WriteMsgUDP(data, segmentControl(unix.UDP_SEGMENT, 2, mtu), rx.LocalAddr().(*net.UDPAddr))
+		if err != nil || n != len(data) {
+			t.Fatalf("GSO write %d %v", n, err)
+		}
+		for pos := 0; pos < size; {
+			count, err := owner.deliver(t.Context(), p.packet, rx, nil, nil, sink)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count != min(size-pos, desktopFetchLimit) {
+				t.Fatalf("split kernel envelope %d of %d", count, size-pos)
+			}
+			for i := range count {
+				var packet [2048]byte
+				got, err := right.Read(packet[:])
+				if err != nil || !bytes.Equal(packet[:got], expected[pos+i]) {
+					t.Fatal("wrong datagram", i, err)
+				}
+			}
+			pos += count
+		}
+		fixedCheckClean(t, owner)
+	}
+}
+
+// New sender-specific tests
+func TestNaiveExpandedCancellation(t *testing.T) {
+	pipe, _ := naiveLocalPair(t, unix.SOCK_DGRAM)
+	raw, err := pipe.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data [desktopFetchLimit][]byte
+	var sizes [desktopFetchLimit]int
+	for i := range data {
+		data[i] = []byte{byte(i)}
+		sizes[i] = 1
+	}
+	scratch := new([desktopFetchLimit]desktopFixedMessage)
+	for _, stop := range []bool{true, false} {
+		active, calls := true, 0
+		send := func(_ uintptr, group []desktopFixedMessage) (int, syscall.Errno) {
+			calls++
+			if calls == 1 {
+				if len(group) != desktopFetchLimit {
+					t.Fatal("short initial group")
+				}
+				active = !stop
+				for i := range 9 {
+					group[i].size = 1
+				}
+				return 9, 0
+			}
+			if calls != 2 || len(group) != desktopFetchLimit-9 || group[0].header.Iov.Base != &data[9][0] {
+				t.Fatal("prefix resent")
+			}
+			for i := range group {
+				group[i].size = 1
+			}
+			return len(group), 0
+		}
+		err = sendNaiveGroup(raw, pipe, data[:], sizes[:], func() bool { return active }, send, scratch)
+		if stop && (!errors.Is(err, net.ErrClosed) || calls != 1) || !stop && (err != nil || calls != 2) {
+			t.Fatal("lost partial boundary", err, calls)
+		}
+		for _, msg := range scratch {
+			if msg.header.Iov != nil || msg.size != 0 {
+				t.Fatal("borrow retained")
+			}
+		}
+	}
+}

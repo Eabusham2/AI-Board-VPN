@@ -112,6 +112,7 @@ func (r *desktopFixedReader) wipe() {
 	r.end, r.head = 0, 0
 	if r.gro != nil {
 		r.gro.offset = 0
+		r.gro.source = netip.AddrPort{}
 	}
 }
 
@@ -396,6 +397,7 @@ func (r *desktopFixedReader) erase() {
 	}
 	if r.gro != nil {
 		r.gro.offset = 0
+		r.gro.source = netip.AddrPort{}
 	}
 	r.end, r.head = 0, 0
 }
@@ -447,7 +449,13 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 		}
 		count := 0
 		bytesReady := 0
-		for r.head < r.end && count < width && left > 0 {
+		for r.head < r.end && count < len(eligible) && left > 0 {
+			// The private browser relay can finish a GRO envelope that
+			// it has already accepted. Do not start a new kernel record
+			// past the normal limit, or widen a caller-owned vector.
+			if count >= width && (sink == nil || r.gro == nil || r.gro.offset == 0) {
+				break
+			}
 			// The target sizes the fetch, not an already received GRO
 			// record. Finish its remaining segments before starting another
 			// record. The caller's slot bound and peer limit still apply.
@@ -749,6 +757,7 @@ type desktopWriteVector struct {
 		_      [6]byte
 	}
 	frames            [desktopKernelReadWidth]desktopFixedMessage
+	localBurst        []desktopFixedMessage
 	vec               [desktopFetchLimit]unix.Iovec
 	name              [unix.SizeofSockaddrInet6]byte
 	ctx               context.Context
@@ -784,7 +793,11 @@ func (w *desktopWriteVector) trySend(fd uintptr) bool {
 			w.denied = true
 			return true
 		}
-		w.sent, w.errno = w.send(fd, w.frames[w.first:w.last])
+		frames := w.frames[:]
+		if w.localBurst != nil {
+			frames = w.localBurst
+		}
+		w.sent, w.errno = w.send(fd, frames[w.first:w.last])
 		// A concurrent cancellation can arrive during sendmmsg.
 		// Do not wait for another writable edge on a retired grant.
 		if w.errno == unix.EAGAIN && !w.current() {
