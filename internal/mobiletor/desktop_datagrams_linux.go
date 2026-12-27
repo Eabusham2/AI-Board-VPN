@@ -154,9 +154,16 @@ func (r *desktopFixedReader) resetBurst() {
 }
 
 func (r *desktopFixedReader) readWidth(left, width int) int {
+	physical := width == desktopFetchLimit
 	width = min(left, width, desktopFixedWidth)
 	if r.coalesced && r.nextSlots > 0 {
-		// One Linux GRO record can already hold many complete datagrams.
+		// The native Linux tunnel bind reads two ready GRO records.
+		// Only the full physical bind offers this many delivery slots.
+		// A byte budget for individual datagrams must not serialize the
+		// pair. recvmmsg still returns immediately with a single record.
+		if physical {
+			return min(width, max(2, r.nextSlots))
+		}
 		return min(width, r.nextSlots)
 	}
 	if width < desktopFixedWidth || r.fullReads < 2 {
@@ -420,6 +427,17 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 	return r.deliverReady(ctx, p, udp, packets, sizes, sink, width)
 }
 
+// The kernel has already returned this second record. Do not borrow
+// space from the next delivery or widen a sequence of scalar datagrams.
+// take still checks the full source address of the new record.
+func (r *desktopFixedReader) readyGROPair(first, space int) bool {
+	g := r.gro
+	if g == nil || r.head != first+1 || g.stride[first] == 0 || g.stride[r.head] == 0 {
+		return false
+	}
+	return int(r.frames[r.head].size) <= space*g.stride[r.head]
+}
+
 // width bounds new records. Only a suffix already in quarantine may use
 // spare slots. Authenticate each sender and re-check the grant before and
 // after publication, including across a wider-than-allowed record.
@@ -456,16 +474,19 @@ func (r *desktopFixedReader) deliverReady(ctx context.Context, p *desktopSocketP
 		}
 		count := 0
 		bytesReady := 0
+		first := r.head
 		for r.head < r.end && count < len(eligible) && left > 0 {
 			if (sink == nil && count >= len(packets)) || (count >= width && (r.gro == nil || r.gro.offset == 0)) {
 				break
 			}
-			// The target sizes the fetch, not an already received GRO
-			// record. Finish its remaining segments before starting another
-			// record. The caller's slot bound and peer limit still apply.
+			// Finish the current GRO record. For the physical tunnel,
+			// also keep its already received partner in this handoff if
+			// the whole second record fits. No extra read or wait here.
 			if width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes &&
 				(r.gro == nil || r.gro.offset == 0) {
-				break
+				if width != desktopFetchLimit || !r.readyGROPair(first, min(len(packets)-count, left)) {
+					break
+				}
 			}
 			left--
 			peer, packet := r.take()

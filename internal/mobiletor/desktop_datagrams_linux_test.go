@@ -2193,3 +2193,160 @@ func TestDesktopQUICReceiveWholeRecord(t *testing.T) {
 		t.Fatal("revoked owner kept its receive grant")
 	}
 }
+
+// Bare Linux WG/AWG can return two coalesced kernel records in one
+// receive. A large first record used to collapse the next receive to a
+// single slot even when both records were ready and fit in the bind.
+func TestFixedProtectedGROPair(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		budget, first, second int
+	}{
+		{"strong", 16 << 10, 7, 7}, {"wg", 20 << 10, 12, 12}, {"fast", 24 << 10, 12, 12},
+		{"strong-large", 16 << 10, 16, 8}, {"wg-large", 20 << 10, 16, 8}, {"fast-large", 24 << 10, 18, 6},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, r, udp, source := fixedTransfer(t)
+			defer c.packet.socket.cancel()
+			r.gro = new(desktopUDPGRO)
+			r.targetBytes = tt.budget
+			var out [desktopFetchLimit][]byte
+			var sizes [desktopFetchLimit]int
+			for i := range out {
+				out[i] = make([]byte, 65535)
+			}
+			reads := 0
+			const stride = 1408
+			source.load = func() error {
+				reads++
+				if r.limit < 2 {
+					t.Fatal("split an available native pair at the socket")
+				}
+				r.limit = 2
+				r.group(true)
+				for i, n := range []int{tt.first, tt.second} {
+					size := n * stride
+					if i == 1 {
+						size -= 37
+					}
+					r.frames[i].size = uint32(size)
+					ctl := segmentControl(unix.UDP_GRO, 4, stride)
+					copy(r.gro.control[i][:], ctl)
+					r.frames[i].header.SetControllen(len(ctl))
+					for j := range n {
+						r.record(i)[j*stride] = byte(i*32 + j + 1)
+					}
+				}
+				return nil
+			}
+			for pass := 1; pass <= 2; pass++ {
+				n, e := r.read(t.Context(), c.packet, udp, out[:], sizes[:])
+				if e != nil || n != tt.first+tt.second || reads != pass {
+					t.Fatalf("split an available native pair at delivery: n=%d reads=%d err=%v", n, reads, e)
+				}
+				for i := range n {
+					want, sz := i+1, stride
+					if i >= tt.first {
+						want += 32 - tt.first
+					}
+					if i == n-1 {
+						sz -= 37
+					}
+					if sizes[i] != sz || out[i][0] != byte(want) {
+						t.Fatal("corrupt datagram", i)
+					}
+				}
+				if r.readWidth(1, len(out)) != 1 || r.readWidth(32, 1) != 1 {
+					t.Fatal("crossed a caller or peer limit")
+				}
+				fixedCheckClean(t, r)
+			}
+		})
+	}
+}
+
+// Neither a short caller, another protocol's slot count nor a datagram
+// from a different remote may extend a physical delivery.
+func TestFixedGROPairBoundaries(t *testing.T) {
+	for _, kind := range []string{"other-owner", "foreign", "no-room", "standalone", "revoked", "partial-last"} {
+		t.Run(kind, func(t *testing.T) {
+			c, r, u, src := fixedTransfer(t)
+			defer c.packet.socket.cancel()
+			r.gro = new(desktopUDPGRO)
+			r.targetBytes = 16 << 10
+			const stride = 1408
+			first, second, width := 16, 8, desktopFetchLimit
+			switch kind {
+			case "other-owner":
+				first, second, width = 12, 4, 16
+			case "no-room":
+				second = 9
+			case "standalone":
+				second = 1
+			}
+			reads := 0
+			src.load = func() error {
+				reads++
+				if reads > 1 {
+					t.Fatal("unexpected new read")
+				}
+				r.limit = 2
+				r.group(true)
+				for i, n := range []int{first, second} {
+					r.frames[i].size = uint32(n * stride)
+					if n == 1 {
+						r.frames[i].header.SetControllen(0)
+						continue
+					}
+					ctl := segmentControl(unix.UDP_GRO, 4, stride)
+					copy(r.gro.control[i][:], ctl)
+					r.frames[i].header.SetControllen(len(ctl))
+				}
+				if kind == "foreign" {
+					binary.BigEndian.PutUint16(r.names[1][2:4], r.peer.Port()+1)
+				}
+				if kind == "revoked" {
+					c.packet.socket.cancel()
+				}
+				if kind == "partial-last" {
+					r.frames[1].size -= stride - 1
+				}
+				return nil
+			}
+			var out [desktopFetchLimit][]byte
+			var sizes [desktopFetchLimit]int
+			for i := range out {
+				out[i] = make([]byte, 65535)
+			}
+			read := func() (int, error) { return r.read(t.Context(), c.packet, u, out[:width], sizes[:]) }
+			n, e := read()
+			if kind == "revoked" {
+				if n != 0 || !errors.Is(e, net.ErrClosed) {
+					t.Fatal("late delivery", n, e)
+				}
+				for i := range out {
+					if sizes[i] != 0 || out[i][0] != 0 {
+						t.Fatal("published revoked record")
+					}
+				}
+			} else if kind == "partial-last" {
+				if e != nil || n != first+second || sizes[n-1] != 1 {
+					t.Fatal("lost short tail", n, e)
+				}
+			} else {
+				if e != nil || n != first {
+					t.Fatal("crossed boundary", n, e)
+				}
+				if kind != "foreign" {
+					if n, e = read(); n != second || e != nil {
+						t.Fatal("lost deferred suffix", n, e)
+					}
+				}
+			}
+			if r.readWidth(32, desktopKernelReadWidth) != 1 && kind != "revoked" && kind != "foreign" {
+				t.Fatal("widened non-tunnel read")
+			}
+			fixedCheckClean(t, r)
+		})
+	}
+}
