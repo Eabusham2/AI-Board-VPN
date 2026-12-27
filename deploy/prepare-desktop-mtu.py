@@ -301,7 +301,7 @@ def linux_retirement_patch(raw):
 	return t.routervpnReadBatch(buffers, offset, readN, nil)
 }
 ''')
-    replace(b'pendingLength       int', b'pendingLength       int\n\troutervpnSegment     int\n\troutervpnBulkRead    bool')
+    replace(b'pendingLength       int', b'pendingLength       int\n\troutervpnSegment     int\n\troutervpnBulkRead    bool\n\troutervpnPacketMTU   int')
     replace(b'type NativeTun struct {', b'type NativeTun struct {\n\troutervpnRetirement routerVPNLinuxRetirement\n\troutervpnResolver routerVPNLinuxResolver\n\troutervpnOwnedIndex int\n\troutervpnPressure func() bool\n\troutervpnNaiveVNET bool')
     # Preserve UDP and DNS datagram boundaries for the Naive TCP path.
     replace(b'\t} else {\n\t\terr = setUDPOffload(t.tunFd)',

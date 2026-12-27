@@ -111,6 +111,11 @@ func routervpnNewLinuxNative(options Options) (Tun, error) {
 		options.FileDescriptor == 0 && !options.EXP_ExternalConfiguration && options.NetNs == "" &&
 		options.Name == "router-vpn" && options.AutoRoute && options.GSO {
 		t.routervpnPressure, _ = life.Value(routervpnPressureKey{}).(func() bool)
+		// Keep the original packet size with this TUN reader. Route
+		// updates do not change the device that owns the read loop.
+		if options.MTU >= 1280 && options.MTU <= 1500 {
+			t.routervpnPacketMTU = int(options.MTU)
+		}
 	}
 	t.routervpnRetirement.watch, t.routervpnRetirement.port = watch, watch.port
 	t.routervpnRetirement.startup = ctx

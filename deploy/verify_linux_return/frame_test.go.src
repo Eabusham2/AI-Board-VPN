@@ -265,6 +265,28 @@ func TestIntactReverseMapping(t *testing.T) {
 		run("active acknowledgments", true, true, ack, ack, ack, ack)
 		run("full packets", false, true, packetData, packetData, packetData, packetData)
 		run("bulk then request", true, false, packetData, packetData, packetData, request, ack)
+		// Use the production packet reader (no terminating proxy). Only
+		// a real data burst should change a cold reader to a bulk wait.
+		t.Run("packet interface", func(t *testing.T) {
+			saved := read
+			defer func() {
+				read = saved
+				device.routervpnNaiveVNET = true
+				device.routervpnPacketMTU = 0
+				device.routervpnBulkRead = false
+			}()
+			read = device.BatchRead
+			device.routervpnNaiveVNET = false
+			device.routervpnPacketMTU = 1280
+			run("sparse ACKs", false, false, ack, ack, ack, ack)
+			run("small requests", false, false, request, request, request, request)
+			run("request after ACKs", false, false, ack, ack, ack, request)
+			run("full output", false, true, packetData, packetData, packetData, packetData)
+			run("in progress", true, true, ack, ack, ack, ack)
+			device.routervpnPacketMTU = 0
+			run("other reader", false, true, ack, ack, ack, ack)
+		})
+
 	})
 
 	t.Run("established upload", func(t *testing.T) {
