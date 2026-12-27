@@ -2106,3 +2106,90 @@ func TestFixedLayeredSegmentation(t *testing.T) {
 		t.Fatal("failed to fall back", calls, err)
 	}
 }
+
+func TestDesktopQUICReceiveWholeRecord(t *testing.T) {
+	up := naiveTestSocket(t)
+	peer := netip.MustParseAddrPort("192.0.2.21:4443")
+	c, policy := naiveTestReceiver(t, up, peer)
+	defer c.packet.socket.cancel()
+	slots := func(exact net.Conn) int {
+		if owner, ok := any(c).(interface{ RouterVPNQUICReadSlots(net.Conn) int }); ok {
+			return owner.RouterVPNQUICReadSlots(exact)
+		}
+		return desktopKernelReadWidth
+	}
+	if slots(c) > desktopKernelReadWidth {
+		t.Fatal("Naive borrowed a QUIC group")
+	}
+	policy.options.NaiveH3UDP = false
+	policy.options.NativeQUICSocket = true
+	r := c.packet.ready.(*desktopFixedReader)
+	r.gro = new(desktopUDPGRO)
+	r.targetBytes = policy.options.receiveTarget(peer)
+	if slots(up) > desktopKernelReadWidth {
+		t.Fatal("foreign socket acquired a group")
+	}
+	read, current := c.RouterVPNQUICReadBatch(c)
+	if read == nil || current == nil || current() != nil {
+		t.Fatal("missing original QUIC admission")
+	}
+	var bufs [desktopFetchLimit][]byte
+	var sizes [desktopFetchLimit]int
+	for i := range bufs {
+		bufs[i] = make([]byte, 1452)
+	}
+	source := new(fixedModelSource)
+	r.raw = source
+	total := 11
+	calls := 0
+	source.load = func() error {
+		calls++
+		r.limit = 2
+		r.group(true)
+		r.frames[0].size = uint32((total-1)*1344 + 91)
+		r.frames[1].size = 20
+		for i := 0; i < total; i++ {
+			r.record(0)[i*1344] = byte(i + 1)
+		}
+		r.record(1)[0] = 191
+		ctl := segmentControl(unix.UDP_GRO, 4, 1344)
+		copy(r.gro.control[0][:], ctl)
+		r.frames[0].header.SetControllen(len(ctl))
+		r.frames[1].header.SetControllen(0)
+		return nil
+	}
+	width := slots(c)
+	n, e := read(bufs[:width], sizes[:width])
+	if n != total || e != nil || calls != 1 {
+		t.Fatalf("incomplete authenticated envelope: n=%d err=%v calls=%d", n, e, calls)
+	}
+	for i := range n {
+		expected := 1344
+		if i == n-1 {
+			expected = 91
+		}
+		if bufs[i][0] != byte(i+1) || sizes[i] != expected {
+			t.Fatal("changed record boundary", i)
+		}
+	}
+	n, e = read(bufs[:width], sizes[:width])
+	if n != 1 || e != nil || sizes[0] != 20 || bufs[0][0] != 191 || calls != 1 {
+		t.Fatal("consumed another record while completing a suffix")
+	}
+	total = 29
+	n, e = read(bufs[:width], sizes[:width])
+	if n != desktopFetchLimit || e != nil || calls != 2 {
+		t.Fatal("wide envelope exceeded slot ceiling")
+	}
+	n, e = read(bufs[:width], sizes[:width])
+	if n != 6 || e != nil || calls != 2 || sizes[4] != 91 || bufs[0][0] != 25 || bufs[5][0] != 191 {
+		t.Fatal("split tail lost its order")
+	}
+	s := c.packet.socket
+	s.mu.Lock()
+	delete(s.peers, peer)
+	s.mu.Unlock()
+	if current() == nil || slots(c) > desktopKernelReadWidth {
+		t.Fatal("revoked owner kept its receive grant")
+	}
+}

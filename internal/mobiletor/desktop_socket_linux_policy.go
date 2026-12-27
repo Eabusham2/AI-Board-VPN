@@ -169,6 +169,7 @@ type DesktopLinuxSocketPolicy struct {
 	command  *exec.Cmd
 	mu       sync.Mutex
 	sequence uint64
+	creators desktopLinuxCreateQueue
 	// socketActivity is monotonic under mu. Empty sets after an earlier socket
 	// retires cannot turn an already used source into a fresh preparation.
 	offSockets           map[string]*desktopLinuxOffDescriptor // Returned original descriptors, under mu.
@@ -293,6 +294,9 @@ func (p *DesktopLinuxSocketPolicy) Select(ctx context.Context, c DesktopSocketCa
 func (p *DesktopLinuxSocketPolicy) CreateSocket(ctx context.Context, c DesktopSocketCreation) (DesktopSocketCreated, error) {
 	if ctx == nil || ctx.Err() != nil || !p.Current(c.Capture, c.Binding.Owner) {
 		return DesktopSocketCreated{}, net.ErrClosed
+	}
+	if c.Network == "tcp" && !p.options.HostProtectionOff && p.nft != nil && p.nft.TableName == desktopLinuxNodeTable(p.capture) {
+		return p.createTCP(ctx, c)
 	}
 	reply, file, err := p.call(ctx, desktopLinuxRequest{Operation: "create", Capture: p.capture, Creation: c}, nil, true)
 	return DesktopSocketCreated{Creation: reply.Creation, File: file}, err
@@ -846,7 +850,7 @@ func (p *DesktopLinuxSocketPolicy) call(ctx context.Context, request desktopLinu
 
 // callLocked retains one complete captured request/receipt under mu. Ordinary
 // caller cancellation and the existing channel deadline remain authoritative.
-func (p *DesktopLinuxSocketPolicy) callLocked(ctx context.Context, request desktopLinuxRequest, file *os.File, requireCurrent bool) (desktopLinuxReply, *os.File, error) {
+func (p *DesktopLinuxSocketPolicy) callLocked(ctx context.Context, request desktopLinuxRequest, file *os.File, requireCurrent bool, extra ...DesktopSocketCreation) (desktopLinuxReply, *os.File, error) {
 	if ctx.Err() != nil || requireCurrent && !p.Current(p.capture, p.owner) {
 		return desktopLinuxReply{}, nil, request.beforeSendError(net.ErrClosed)
 	}
@@ -864,7 +868,11 @@ func (p *DesktopLinuxSocketPolicy) callLocked(ctx context.Context, request deskt
 	}
 	p.sequence++
 	request.Sequence = p.sequence
-	if err := desktopLinuxSend(p.channel, request, file); err != nil {
+	var message any = request
+	if len(extra) != 0 {
+		message = desktopLinuxControlRequest{desktopLinuxRequest: request, ReadyTCP: extra}
+	}
+	if err := desktopLinuxSend(p.channel, message, file); err != nil {
 		p.current.Store(false)
 		return desktopLinuxReply{}, nil, err
 	}

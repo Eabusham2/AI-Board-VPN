@@ -325,6 +325,87 @@ func TestIntactReverseMapping(t *testing.T) {
 				}
 			}
 		}
+		ackFrame := func(back bool, size int, flags byte, tail int) ([]byte, GSOOptions) {
+			constructor := upload
+			if back {
+				constructor = makeFrame
+			}
+			raw, _ := constructor(1228, size, 1, tail, flags)
+			v := virtioNetHdr{flags: unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, csumStart: 20, csumOffset: 16}
+			if err := v.encode(raw); err != nil {
+				t.Fatal(err)
+			}
+			_, o, err := parseVirtioRead(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw, o
+		}
+		t.Run("unsegmented ACK on accepted stream", func(t *testing.T) {
+			for _, back := range []bool{false, true} {
+				for _, size := range []int{20, 32, 60} {
+					frame, o := ackFrame(back, size, 0x10, 0)
+					backup := bytes.Clone(frame)
+					writes := 0
+					ok, err := routervpnTryTCPReturn(s, frame, o, func(raw []byte) (int, error) {
+						writes++
+						check(raw, backup)
+						return len(raw), nil
+					})
+					if !ok || err != nil || writes != 1 {
+						t.Fatal("accepted TCP ACK re-entered segmentation", back, size, err)
+					}
+					// A failed hardware write must leave an intact fallback frame.
+					frame = bytes.Clone(backup)
+					ok, err = routervpnTryTCPReturn(s, frame, o, func(raw []byte) (int, error) { return 0, unix.EINVAL })
+					if ok || err != nil || !bytes.Equal(frame, backup) {
+						t.Fatal("damaged fallback")
+					}
+				}
+			}
+			fail := func(frame []byte, o GSOOptions) {
+				before := bytes.Clone(frame)
+				ok, e := routervpnTryTCPReturn(s, frame, o, func([]byte) (int, error) { t.Fatal("accepted a non-ACK or unowned flow"); return 0, nil })
+				if ok || e != nil || !bytes.Equal(frame, before) {
+					t.Fatal("changed fallback on an ineligible packet")
+				}
+			}
+			for _, flags := range []byte{0, 0x18, 0x12, 0x14, 0x11, 0x50, 0x90} {
+				fail(ackFrame(false, 32, flags, 0))
+			}
+			fail(ackFrame(false, 32, 0x10, 1))
+			raw, o := ackFrame(false, 32, 0x10, 0)
+			for i := range 5 {
+				bad := o
+				switch i {
+				case 0:
+					bad.NeedsCsum = false
+				case 1:
+					bad.CsumStart++
+				case 2:
+					bad.CsumOffset++
+				case 3:
+					bad.GSOSize = 1
+				case 4:
+					bad.HdrLen = 1
+				}
+				fail(raw, bad)
+			}
+			for _, idx := range []int{0, 1, virtioNetHdrLen + 1 + 8, virtioNetHdrLen + 16, virtioNetHdrLen + 22, virtioNetHdrLen + 32, virtioNetHdrLen + 37} {
+				invalid := bytes.Clone(raw)
+				invalid[idx] ^= 1
+				fail(invalid, o)
+			}
+			for _, act := range []FlowAction{ActionReject, ActionDrop, ActionFlow} {
+				entry.action = act
+				fail(raw, o)
+			}
+			entry.action = ActionAccept
+			dispatch.resetPending.Store(true)
+			fail(raw, o)
+			dispatch.resetPending.Store(false)
+		})
+
 		if _, err := peer.Write(input); err != nil {
 			t.Fatal(err)
 		}

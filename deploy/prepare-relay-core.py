@@ -630,7 +630,64 @@ BURST_HY2 = HY2.OWNER.previous_module_copy(_PRE_MASK_HY2)
 BURST_HY2['extra'][_MASK_FILE] = desktop_mask()
 
 
+# Previous verified desktop listeners used the issue width as the total
+# number of slots. Keep their exact source so a prepared tree can be upgraded
+# or restored without touching the shared server / mobile modules.
+_NARROW_QUIC = BURST_QUIC
+BURST_QUIC = HY2.OWNER.previous_module_copy(_NARROW_QUIC)
+
+
+def desktop_receive_slots():
+    key, listener = _NARROW_QUIC['patches']['transport.go'][-1]
+    for old, new in (
+            ('buffers   [8]*packetBuffer', 'capacity  int\n\tbuffers   [24]*packetBuffer'),
+            ('wire      [8][]byte', 'wire      [24][]byte'),
+            ('sizes     [8]int', 'sizes     [24]int'),
+            ('group := &routerVPNReceiveGroup{basicConnectedConn: basic, read: read, current: current}', '''group := &routerVPNReceiveGroup{basicConnectedConn: basic, read: read, current: current, capacity: 8}
+	// Only an explicitly admitted Linux socket may finish the rest of an
+	// envelope it already received. No change to the read budget or GSO.
+	if extended, ok := basic.Conn.(interface{ RouterVPNQUICReadSlots(net.Conn) int }); ok &&
+		extended.RouterVPNQUICReadSlots(basic.Conn) == len(group.buffers) {
+		group.capacity = len(group.buffers)
+	}'''),
+            ('for i, b := range r.buffers {', 'for i, b := range r.buffers[:r.capacity] {'),
+            ('clear(r.sizes[:])', 'clear(r.sizes[:r.capacity])'),
+            ('r.read(r.wire[:], r.sizes[:])', 'r.read(r.wire[:r.capacity:r.capacity], r.sizes[:r.capacity:r.capacity])'),
+            ('n > len(r.wire)', 'n > r.capacity')):
+        if listener.count(old) != (2 if old.startswith('for i, b') else 1):
+            raise ValueError('Desktop QUIC reader changed before grouping')
+        listener = listener.replace(old, new)
+    return _NARROW_QUIC['patches']['transport.go'][:-1] + ((key, listener),)
+
+
+BURST_QUIC['patches']['transport.go'] = desktop_receive_slots()
+
+
 def prepare_desktop_hy2(vendor):
+    vendor = Path(vendor).resolve()
+    owner = HY2.OWNER
+    directory = vendor / BURST_QUIC['copy']
+    name = 'transport.go'
+    if directory.exists() and b'RouterVPNQUICReadSlots' in HY2.owned(directory, name).read_bytes():
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop QUIC reader has no verified routing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+    _prepare_before_slots(vendor)
+    path = HY2.owned(directory, name)
+    original = path.read_bytes()
+    upstream = owner.transform(_NARROW_QUIC, name, original, reverse=True)
+    expected = owner.transform(BURST_QUIC, name, upstream)
+    try:
+        owner.upgrade_prepared_file(BURST_QUIC, _NARROW_QUIC, directory, name)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not path.is_symlink() and path.read_bytes() == expected:
+            path.write_bytes(original)
+        raise
+
+
+def _prepare_before_slots(vendor):
     vendor = Path(vendor).resolve()
     owner = HY2.OWNER
     directory = vendor / BURST_HY2['copy']
@@ -638,7 +695,7 @@ def prepare_desktop_hy2(vendor):
     if directory.exists() and HY2.owned(directory, _MASK_FILE).read_bytes() == expected:
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop packet transform has no verified routing')
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_NARROW_QUIC, BURST_HY2))
         return
     _prepare_before_mask(vendor)
     path = HY2.owned(directory, _MASK_FILE)
@@ -647,7 +704,7 @@ def prepare_desktop_hy2(vendor):
         raise ValueError('Desktop packet helper changed before installation')
     try:
         path.write_bytes(expected)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_NARROW_QUIC, BURST_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)
@@ -657,22 +714,22 @@ def prepare_desktop_hy2(vendor):
 def _prepare_before_mask(vendor):
     vendor = Path(vendor).resolve()
     owner = HY2.OWNER
-    directory = vendor / BURST_QUIC['copy']
+    directory = vendor / _NARROW_QUIC['copy']
     name = 'transport.go'
     if directory.exists() and b'routerVPNListenReader' in HY2.owned(directory, name).read_bytes():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop QUIC listener has no verified routing')
-        owner.verify(vendor, modules=(BURST_QUIC, _PRE_MASK_HY2))
+        owner.verify(vendor, modules=(_NARROW_QUIC, _PRE_MASK_HY2))
         return
 
     _prepare_before_group(vendor)
     path = HY2.owned(directory, name)
     original = path.read_bytes()
     pristine = owner.transform(_PRE_LISTENER_QUIC, name, original, reverse=True)
-    expected = owner.transform(BURST_QUIC, name, pristine)
+    expected = owner.transform(_NARROW_QUIC, name, pristine)
     try:
-        owner.upgrade_prepared_file(BURST_QUIC, _PRE_LISTENER_QUIC, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, _PRE_MASK_HY2))
+        owner.upgrade_prepared_file(_NARROW_QUIC, _PRE_LISTENER_QUIC, directory, name)
+        owner.verify(vendor, modules=(_NARROW_QUIC, _PRE_MASK_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)

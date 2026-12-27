@@ -487,7 +487,7 @@ func RunDesktopLinuxSocketHelper(role string) (failure error) {
 	sequence := request.Sequence
 	for {
 		channel.SetDeadline(time.Now().Add(6 * time.Second))
-		var next desktopLinuxRequest
+		var next desktopLinuxControlRequest
 		file, err := desktopLinuxReceive(channel, &next, parent, 0)
 		if err != nil {
 			if file != nil {
@@ -495,7 +495,7 @@ func RunDesktopLinuxSocketHelper(role string) (failure error) {
 			}
 			return err
 		}
-		if next.Sequence != sequence+1 || next.Capture != g.capture {
+		if next.Sequence != sequence+1 || next.Capture != g.capture || len(next.ReadyTCP) > 0 && (file != nil || next.Operation != "create") {
 			if file != nil {
 				file.Close()
 			}
@@ -522,6 +522,18 @@ func RunDesktopLinuxSocketHelper(role string) (failure error) {
 				}
 			}
 		case "create":
+			if len(next.ReadyTCP) > 0 {
+				var sockets []*desktopLinuxOwnedSocket
+				sockets, err = g.createReady(ctx, next.Creation, next.ReadyTCP)
+				if err == nil {
+					cancel()
+					if err = desktopLinuxSendCreated(channel, reply, sockets); err != nil {
+						return err
+					}
+					continue
+				}
+				break
+			}
 			transferred, err = g.create(ctx, next.Creation)
 			reply.Creation = next.Creation
 		case "socks-associate":

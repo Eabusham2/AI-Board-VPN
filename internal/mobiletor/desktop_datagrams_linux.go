@@ -417,6 +417,13 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 	if sink != nil {
 		width = desktopKernelReadWidth
 	}
+	return r.deliverReady(ctx, p, udp, packets, sizes, sink, width)
+}
+
+// width bounds new records. Only a suffix already in quarantine may use
+// spare slots. Authenticate each sender and re-check the grant before and
+// after publication, including across a wider-than-allowed record.
+func (r *desktopFixedReader) deliverReady(ctx context.Context, p *desktopSocketPacket, udp *net.UDPConn, packets [][]byte, sizes []int, sink *desktopNaiveSink, width int) (int, error) {
 	s := p.socket
 	if ctx.Err() != nil || !p.connected || s.remote != r.peer || s.packet != udp {
 		r.erase()
@@ -450,10 +457,7 @@ func (r *desktopFixedReader) deliver(ctx context.Context, p *desktopSocketPacket
 		count := 0
 		bytesReady := 0
 		for r.head < r.end && count < len(eligible) && left > 0 {
-			// The private browser relay can finish a GRO envelope that
-			// it has already accepted. Do not start a new kernel record
-			// past the normal limit, or widen a caller-owned vector.
-			if count >= width && (sink == nil || r.gro == nil || r.gro.offset == 0) {
+			if (sink == nil && count >= len(packets)) || (count >= width && (r.gro == nil || r.gro.offset == 0)) {
 				break
 			}
 			// The target sizes the fetch, not an already received GRO
@@ -1020,6 +1024,17 @@ func (c *desktopConnectedPacket) quicPhysicalOwner(exact net.Conn) (*net.UDPConn
 	return up, reader
 }
 
+// The normal fetch budget still governs how many independent kernel
+// records may be read. Give only this exact fixed QUIC owner enough space
+// for the already-read suffix of a Linux UDP GRO record.
+func (c *desktopConnectedPacket) RouterVPNQUICReadSlots(exact net.Conn) int {
+	_, r := c.quicPhysicalOwner(exact)
+	if r == nil || r.gro == nil || r.targetBytes == 0 {
+		return desktopKernelReadWidth
+	}
+	return desktopFetchLimit
+}
+
 // RouterVPNQUICReadBatch lends only the fixed peer operation to the
 // connected Linux transport. No descriptor, address choice or alternate
 // read path leaves the broker. The second function checks any ready
@@ -1028,6 +1043,10 @@ func (c *desktopConnectedPacket) RouterVPNQUICReadBatch(exact net.Conn) (func([]
 	up, reader := c.quicPhysicalOwner(exact)
 	if up == nil || reader.gro == nil {
 		return nil, nil
+	}
+	limit := desktopKernelReadWidth
+	if reader.targetBytes > 0 {
+		limit = desktopFetchLimit
 	}
 	p := c.packet
 	s := p.socket
@@ -1039,7 +1058,7 @@ func (c *desktopConnectedPacket) RouterVPNQUICReadBatch(exact net.Conn) (func([]
 		return reader.checkReadDeadline(s)
 	}
 	read := func(packets [][]byte, sizes []int) (int, error) {
-		if len(packets) < 1 || len(packets) > desktopKernelReadWidth || len(sizes) < len(packets) {
+		if len(packets) < 1 || len(packets) > limit || len(sizes) < len(packets) {
 			return 0, io.ErrShortBuffer
 		}
 		// QUIC keeps a separate buffer for each wire record, including its
@@ -1055,7 +1074,7 @@ func (c *desktopConnectedPacket) RouterVPNQUICReadBatch(exact net.Conn) (func([]
 		if p.ready != reader {
 			return 0, net.ErrClosed
 		}
-		return reader.read(s.ctx, p, up, packets, sizes)
+		return reader.deliverReady(s.ctx, p, up, packets, sizes, nil, min(desktopKernelReadWidth, len(packets)))
 	}
 	return read, live
 }

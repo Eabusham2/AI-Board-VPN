@@ -553,3 +553,71 @@ func TestRouterVPNDesktopProtectedReceive(t *testing.T) {
 		}
 	}
 }
+
+// A coalesced kernel datagram can be wider than the default eight-entry
+// handoff. The listener must return only individually authorized records.
+type desktopReadyQUICOwner struct {
+	guardedSegmentOwner
+	reads, checks, stop int
+}
+
+func (s *desktopReadyQUICOwner) RouterVPNQUICReadSlots(exact net.Conn) int {
+	if exact != s {
+		return 0
+	}
+	return 24
+}
+func (s *desktopReadyQUICOwner) RouterVPNQUICReadBatch(exact net.Conn) (func([][]byte, []int) (int, error), func() error) {
+	if exact != s {
+		return nil, nil
+	}
+	return func(b [][]byte, z []int) (int, error) {
+			s.reads++
+			if len(b) != 24 || cap(b) != 24 || len(z) != 24 || cap(z) != 24 || s.reads > 1 {
+				return 0, net.ErrClosed
+			}
+			for i := range 11 {
+				z[i] = copy(b[i], []byte{3, 3, 3, 3, 3, 3, 3, 3, byte(1 + i)})
+			}
+			z[5] = 2
+			return 11, nil
+		}, func() error {
+			s.checks++
+			if s.checks == s.stop {
+				return net.ErrClosed
+			}
+			return nil
+		}
+}
+func TestRouterVPNDesktopProtectedReceiveWhole(t *testing.T) {
+	for _, cut := range []int{0, 9} {
+		s := &desktopReadyQUICOwner{stop: cut}
+		m := &guardedTransform{markerPackets{Conn: s}}
+		conn, e := wrapNetConn(m)
+		if e != nil {
+			t.Fatal(e)
+		}
+		tr := &Transport{nonQUICPackets: make(chan receivedPacket, 24), logger: utils.DefaultLogger}
+		tr.readingNonQUICPackets.Store(true)
+		tr.listen(conn)
+		var got []byte
+		for len(tr.nonQUICPackets) > 0 {
+			p := <-tr.nonQUICPackets
+			if p.remoteAddr.String() != s.RemoteAddr().String() || p.buffer == nil || len(p.data) != 1 {
+				t.Fatal("wrong boundary")
+			}
+			got = append(got, p.data[0])
+			p.buffer.Release()
+		}
+		want := []byte{1, 2, 3, 4, 5, 7, 8, 9, 10, 11}
+		if cut != 0 {
+			want = want[:7]
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("lost or exposed suffix %v when grant ended at %d", got, cut)
+		}
+		if cut == 0 && (m.seq != 11 || s.reads != 2) || cut != 0 && (m.seq != 8 || s.reads != 1) {
+			t.Fatal("unexpected grant or transform order")
+		}
+	}
+}
