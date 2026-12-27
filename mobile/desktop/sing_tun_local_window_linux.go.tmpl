@@ -364,16 +364,28 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 		!o.NeedsCsum || o.CsumStart != ipLen || o.CsumOffset != 16 {
 		return false, nil
 	}
-	// The kernel also supplies pure acknowledgments with an unfinished TCP
-	// checksum. A single header has nothing to split or coalesce. Reuse the
-	// existing accepted stream and the kernel's original checksum contract.
-	ack := o.GSOType == GSONone
-	if ack {
-		if len(frame) > guardLen || o.HdrLen != 0 || o.GSOSize != 0 ||
-			frame[0] != unix.VIRTIO_NET_HDR_F_NEEDS_CSUM || frame[1] != unix.VIRTIO_NET_HDR_GSO_NONE {
+	// A single ACK or a short pushed TCP message has no segment
+	// boundary to recover. Retain the kernel checksum contract on the
+	// accepted mapping. Full packets still go through ordinary coalescing.
+	single := o.GSOType == GSONone
+	if single {
+		if o.HdrLen != 0 || o.GSOSize != 0 || frame[0] != unix.VIRTIO_NET_HDR_F_NEEDS_CSUM ||
+			frame[1] != unix.VIRTIO_NET_HDR_GSO_NONE {
 			return false, nil
 		}
-		o.HdrLen = uint16(len(frame) - virtioNetHdrLen)
+		tcp := frame[virtioNetHdrLen+ipLen:]
+		hdr := int(tcp[12]>>4) * 4
+		if hdr < header.TCPMinimumSize || hdr > len(tcp) {
+			return false, nil
+		}
+		if len(tcp) == hdr {
+			if tcp[13] != 0x10 {
+				return false, nil
+			}
+		} else if tcp[13] != 0x18 || ipLen+len(tcp) >= s.mtu {
+			return false, nil
+		}
+		o.HdrLen = uint16(ipLen + hdr)
 	} else if o.GSOType != GSOTCPv4 || o.GSOSize == 0 || o.HdrLen < 40 || o.HdrLen > ipLen+60 ||
 		int(o.HdrLen)+int(o.GSOSize) > s.mtu || len(frame) <= virtioNetHdrLen+int(o.HdrLen)+int(o.GSOSize) {
 		return false, nil
@@ -386,7 +398,7 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 		return false, nil
 	}
 	tcp := header.TCP(pkt[ipLen:])
-	if ack && (tcp[13] != 0x10 || tcp.Checksum() != header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp)))) {
+	if single && tcp.Checksum() != header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))) {
 		return false, nil
 	}
 	if tcp.SourcePort() == 0 || tcp.DestinationPort() == 0 ||
@@ -430,7 +442,7 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 	ip.SetChecksum(^ip.CalculateChecksum())
 	tcp.SetChecksum(header.PseudoHeaderChecksum(unix.IPPROTO_TCP, pkt[12:16], pkt[16:20], uint16(len(tcp))))
 	v := virtioNetHdr{flags: unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: unix.VIRTIO_NET_HDR_GSO_TCPV4, hdrLen: o.HdrLen, gsoSize: o.GSOSize, csumStart: o.CsumStart, csumOffset: o.CsumOffset}
-	if ack {
+	if single {
 		v.gsoType = unix.VIRTIO_NET_HDR_GSO_NONE
 		v.hdrLen = 0
 	}
@@ -440,7 +452,7 @@ func routervpnTryTCPReturn(s *System, frame []byte, o GSOOptions, write func([]b
 	}
 	n, err := write(frame)
 	if n == 0 {
-		// A rejected large write has consumed nothing. Restore the original
+		// A rejected write has consumed nothing. Restore the original
 		// checksum and addresses before using the ordinary segment path.
 		copy(frame[:prefix], original[:])
 		return false, nil
@@ -575,10 +587,10 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 			fullFrames = 0
 			t.routervpnBulkRead = false
 		}
-		// Only an empty prefix may use the synchronous ACK path.
-		// A preceding packet must be delivered before the next reply.
-		singleACK := used == 0 && opt.GSOType == GSONone && len(payload) <= 80
-		if proxy != nil && (opt.GSOType == GSOTCPv4 || singleACK) && t.routervpnSegment == 0 {
+		// Preserve the earlier batch before considering a small TCP
+		// write. Never delay an unrelated datagram to collect a pair.
+		single := proxy != nil && used == 0 && opt.GSOType == GSONone && len(payload) < proxy.mtu
+		if proxy != nil && (opt.GSOType == GSOTCPv4 || single) && t.routervpnSegment == 0 {
 			// Preserve the ordering of earlier ordinary traffic. Never offer a
 			// partially consumed packet to the whole-frame path a second time.
 			if used > 0 {
