@@ -64,6 +64,17 @@ func (p *DesktopNodePolicy) desktopLayerFeedbackFor(sealed, target string) Linux
 	if order, ok := p.original.profile["custom_transports"].([]any); p.original.mode == "custom" && ok && len(order) > 0 {
 		first, _ = order[0].(string)
 	}
+	// For a direct captured v2 stream the selected reliable carrier
+	// already owns packet segmentation. Use the validated runtime graph
+	// instead of rebuilding the raw input and applying a UDP-only hint.
+	if target == "linux" && meta.Mode == "custom" && len(capture.PhysicalRoots) == 1 {
+		r := capture.PhysicalRoots[0]
+		if r.Type == "shadowsocks" && len(r.Networks) == 1 && r.Networks[0] == "tcp" {
+			if hint := linuxLayerFeedback(sealed, first); hint.PacketExit && hint.PacketStream && hint.ReadyOwners[0] == meta.FinalTag {
+				return hint
+			}
+		}
+	}
 	return p.original.desktopLaunchFeedback(first, target, meta.DeviceFixedMTU)
 }
 

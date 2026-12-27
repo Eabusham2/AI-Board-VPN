@@ -117,6 +117,28 @@ func sameNodeReply(stream net.Conn, metadata adapter.InboundContext, dst M.Socks
 		remote.AddrPort().Addr().Unmap() == src.Addr
 }
 
+// A directly attached SS2022 client can select a fixed UDP service at
+// this server's own address. Do not treat any other host on the subnet
+// as a local target. This is only a reply scheduling hint. The normal
+// credentials, service writer, routing, ACL and close policy still apply.
+func directLocalService(stream net.Conn, m adapter.InboundContext, dst M.Socksaddr) bool {
+	src := m.Source
+	if stream == nil || m.Inbound != "ss-in" || m.InboundType != C.TypeShadowsocks ||
+		m.User != "" || m.LastInbound != "" || m.Domain != uot.MagicAddress ||
+		m.Destination != dst || !dst.Addr.Is4() || !dst.Addr.IsPrivate() || dst.IsDomain() || dst.Port == 0 || dst.Port == 53 || dst.Port == 853 ||
+		!src.Addr.Is4() || !src.Addr.IsPrivate() || src.IsDomain() || src.Port == 0 || src.Addr == dst.Addr {
+		return false
+	}
+	local, ok := stream.LocalAddr().(*net.TCPAddr)
+	if !ok || local == nil || local.Port < 1024 || local.Port > 65535 || local.Port == int(dst.Port) ||
+		local.Zone != "" || local.AddrPort().Addr().Unmap() != dst.Addr {
+		return false
+	}
+	remote, ok := stream.RemoteAddr().(*net.TCPAddr)
+	return ok && remote != nil && remote.Zone == "" && remote.Port == int(src.Port) &&
+		remote.AddrPort().Addr().Unmap() == src.Addr
+}
+
 // Mark only the actual association created from a connected UoT-v2 request
 // on the local plugin's authenticated SS2022 service. The ordinary client
 // implements a method and a vector writer, but does not implement a service.
@@ -129,7 +151,8 @@ func maxRequest(ctx context.Context, stream net.Conn, request uot.Request, metad
 		dst.Addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) && dst.Port != 53
 	if request.IsConnect && (dst.Addr.IsPrivate() || localTunnel) && !dst.Addr.Is4In6() && dst.Addr.Zone() == "" &&
 		dst.Port != 0 && !dst.IsDomain() && metadata.InboundType == C.TypeShadowsocks &&
-		(metadata.Source.Addr.IsLoopback() || sameNodeReply(stream, metadata, dst)) {
+		(metadata.Source.Addr.IsLoopback() || sameNodeReply(stream, metadata, dst) ||
+			directLocalService(stream, metadata, dst)) {
 		if server, ok := stream.(interface {
 			shadowsocks.Service
 			N.VectorisedWriter

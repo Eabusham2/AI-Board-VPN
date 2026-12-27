@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"router-vpn/internal/nativecomposite"
 	"strings"
 	"testing"
@@ -136,6 +137,71 @@ func TestDesktopPacketStreamRetainedPairOnlyAfterSelection(t *testing.T) {
 	for _, mode := range []string{"", "all", "smart-auto", "xray", "external", "unknown"} {
 		if DesktopDarwinNodePhysicalGraphSupported(mode, "off") {
 			t.Fatal("unresolved owner", mode)
+		}
+	}
+}
+
+func TestPrivatePacketServiceBinding(t *testing.T) {
+	host := netip.MustParseAddr("192.168.43.1")
+	for _, address := range []string{"192.0.2.9", host.String()} {
+		for _, fault := range []string{"", "mode", "dns", "layer", "owner", "unsupported", "auth", "port", "other", "tcp", "private", "rekey", "second", "disabled", "outlet"} {
+			ss := map[string]any{"type": "shadowsocks", "tag": customUnitTag(1, "proxy"), "server": address, "server_port": float64(43000)}
+			ep := map[string]any{"type": PQType, "tag": "proxy", "detour": ss["tag"], "peers": []any{map[string]any{"address": host.String(), "port": float64(585)}}, "pq": map[string]any{"endpoint": "192.168.43.1:21010"}}
+			dst := PhysicalEgress{Host: address, Port: 43000, Network: "udp"}
+			c := NodeDesktopCapture{Mode: "custom", FinalTag: "proxy", KillSwitchPolicy: "on-connect", UDPAvailable: true, PhysicalRoots: []ExternalDesktopPhysicalRoot{{Tag: customUnitTag(1, "proxy"), Family: "outbounds", Type: "shadowsocks", ConfigSHA256: desktopExternalObjectDigest(ss), Networks: []string{"udp"}, Destinations: []PhysicalEgress{dst}}}}
+			if address == host.String() {
+				c.PrivateDestinations = []PhysicalEgress{dst}
+			}
+			r := &c.PhysicalRoots[0]
+			switch fault {
+			case "mode":
+				c.Mode = "wg-pq"
+			case "dns":
+				ep["peers"].([]any)[0].(map[string]any)["port"] = float64(53)
+			case "layer":
+				c.StartLayer = "direct-aes-256-gcm"
+			case "owner":
+				r.Tag = "another"
+			case "unsupported":
+				r.DynamicSOCKSUDP = true
+			case "auth":
+				r.ConfigSHA256 = ""
+			case "port":
+				r.Destinations[0].Port++
+			case "other":
+				r.Destinations[0].Host = "192.0.2.21"
+			case "tcp":
+				r.Networks[0] = "tcp"
+			case "private":
+				c.PrivateDestinations = []PhysicalEgress{{Network: "udp", Port: 7, Host: host.String()}}
+			case "rekey":
+				ep["pq"].(map[string]any)["endpoint"] = "192.168.43.2:21010"
+			case "second":
+				r.Destinations = append(r.Destinations, dst)
+			case "disabled":
+				c.KillSwitchPolicy = "off"
+			case "outlet":
+				ss["detour"] = "other"
+			}
+			before, _ := json.Marshal(c)
+			applied := projectDirectPacketOwner(&c, ss, ep, host)
+			after, _ := json.Marshal(c)
+			if applied != (fault == "") {
+				t.Fatal("incorrect eligibility", address, fault)
+			}
+			if !applied {
+				if string(before) != string(after) {
+					t.Fatal("rejected change mutated capture", fault)
+				}
+				continue
+			}
+			dst.Network = "tcp"
+			if r.Destinations[0] != dst || len(r.Destinations) != 1 || len(r.Networks) != 1 || r.Networks[0] != "tcp" ||
+				(address == host.String() && (len(c.PrivateDestinations) != 1 || c.PrivateDestinations[0] != dst)) ||
+				(address != host.String() && len(c.PrivateDestinations) != 0) ||
+				projectDirectPacketOwner(&c, ss, ep, host) {
+				t.Fatal("incorrect socket scope", address)
+			}
 		}
 	}
 }

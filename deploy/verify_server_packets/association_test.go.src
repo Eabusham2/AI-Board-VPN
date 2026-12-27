@@ -1,0 +1,120 @@
+package uot
+
+import (
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/uot"
+	"net"
+	"testing"
+)
+
+type localFixture struct {
+	net.Conn
+	a, b net.Addr
+}
+
+func (f localFixture) LocalAddr() net.Addr  { return f.a }
+func (f localFixture) RemoteAddr() net.Addr { return f.b }
+func TestRouterVPNBurst(t *testing.T) {
+	ip := net.IPv4(192, 168, 2, 4)
+	remote := net.IPv4(192, 168, 2, 5)
+	base := localFixture{nil, &net.TCPAddr{IP: ip, Port: 31900}, &net.TCPAddr{IP: ip, Port: 33900}}
+	m := adapter.InboundContext{Inbound: "ss-in", InboundType: C.TypeShadowsocks, Source: M.ParseSocksaddr("192.168.2.4:33900")}
+	dst := M.ParseSocksaddr("192.168.2.4:51820")
+	if !sameNodeReply(base, m, dst) || !sameNodeReply(base, m, M.ParseSocksaddr("192.168.2.4:585")) {
+		t.Fatal("same node not recognized")
+	}
+	for i, c := range []localFixture{
+		{nil, &net.TCPAddr{IP: remote, Port: 31900}, base.b},
+		{nil, base.a, &net.TCPAddr{IP: remote, Port: 33900}},
+		{nil, base.a, &net.TCPAddr{IP: ip, Port: 33901}},
+		{nil, base.a, nil},
+		{nil, &net.UDPAddr{IP: ip, Port: 31900}, base.b},
+	} {
+		if sameNodeReply(c, m, dst) {
+			t.Fatal("unrelated socket", i)
+		}
+	}
+	for _, key := range []string{"127.0.0.1:51820", "192.168.2.5:51901", "192.168.2.4:53", "example.net:51820", "[::ffff:192.168.2.4]:51820"} {
+		a := M.ParseSocksaddr(key)
+		if a == dst {
+			continue
+		}
+		if sameNodeReply(base, m, a) {
+			t.Error("unrelated destination")
+		}
+	}
+	for i, edit := range []func(*adapter.InboundContext){
+		func(m *adapter.InboundContext) { m.Inbound = "foreign" },
+		func(m *adapter.InboundContext) { m.InboundType = "tls" },
+		func(m *adapter.InboundContext) { m.User = "different" },
+		func(m *adapter.InboundContext) { m.LastInbound = "detour" },
+		func(m *adapter.InboundContext) { m.Source = M.ParseSocksaddr("192.168.2.7:33900") },
+	} {
+		copy := m
+		edit(&copy)
+		if sameNodeReply(base, copy, dst) {
+			t.Error("unrelated session", i)
+		}
+	}
+	t.Log("self-connection kept. Unrelated peers, ports, users, transports and destinations excluded.")
+}
+
+func TestDirectFixedReceiver(t *testing.T) {
+	local := &net.TCPAddr{IP: net.IPv4(192, 168, 43, 1), Port: 30033}
+	remote := &net.TCPAddr{IP: net.IPv4(192, 168, 43, 19), Port: 42355}
+	d := M.ParseSocksaddr("192.168.43.1:40128")
+	m := adapter.InboundContext{Inbound: "ss-in", InboundType: C.TypeShadowsocks, Source: M.ParseSocksaddr("192.168.43.19:42355"), Destination: d, Domain: uot.MagicAddress}
+	s := localFixture{nil, local, remote}
+	if !directLocalService(s, m, d) || sameNodeReply(s, m, d) {
+		t.Fatal("wrong local client classification")
+	}
+	if directLocalService(nil, m, d) {
+		t.Fatal("missing connection")
+	}
+	// A named tunnel can use a low non-DNS UDP port too.
+	low := d
+	low.Port = 585
+	observed := m
+	observed.Destination = low
+	if !directLocalService(s, observed, low) {
+		t.Fatal("captured low-port tunnel lost its paired reply reader")
+	}
+	for i, n := range []string{"192.168.43.1:0", "192.168.43.1:853", "192.168.43.1:53", "192.168.43.1:30033", "192.168.43.22:40128", "127.0.0.1:40128", "192.0.2.4:40128", "[::ffff:192.168.43.1]:40128", "localhost:40128", "[fc00::2]:40128"} {
+		q := m
+		q.Destination = M.ParseSocksaddr(n)
+		if directLocalService(s, q, q.Destination) {
+			t.Error("unrelated target", i)
+		}
+	}
+	for i, f := range []localFixture{
+		{nil, nil, remote}, {nil, local, nil}, {nil, remote, local},
+		{nil, &net.UDPAddr{IP: local.IP, Port: local.Port}, remote},
+		{nil, local, &net.UDPAddr{IP: remote.IP, Port: remote.Port}},
+		{nil, &net.TCPAddr{IP: local.IP, Port: 50}, remote},
+		{nil, local, &net.TCPAddr{IP: remote.IP, Port: 12345}},
+		{nil, local, &net.TCPAddr{IP: remote.IP, Port: remote.Port, Zone: "bad"}},
+	} {
+		if directLocalService(f, m, d) {
+			t.Error("invalid connection", i)
+		}
+	}
+	for i, mutate := range []func(*adapter.InboundContext){
+		func(x *adapter.InboundContext) { x.Inbound = "hy2-in" },
+		func(x *adapter.InboundContext) { x.InboundType = C.TypeHysteria2 },
+		func(x *adapter.InboundContext) { x.LastInbound = "relay" },
+		func(x *adapter.InboundContext) { x.User = "another" },
+		func(x *adapter.InboundContext) { x.Domain = "" },
+		func(x *adapter.InboundContext) { x.Destination.Port++ },
+		func(x *adapter.InboundContext) { x.Source.Port = 0 },
+		func(x *adapter.InboundContext) { x.Source.Addr = d.Addr },
+		func(x *adapter.InboundContext) { x.Source = M.ParseSocksaddr("192.0.2.1:42355") },
+	} {
+		q := m
+		mutate(&q)
+		if directLocalService(s, q, d) {
+			t.Error("unrelated input", i)
+		}
+	}
+}

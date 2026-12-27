@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SUITES = [
+    ('common/uot', 'association', ('TestRouterVPNBurst', 'TestDirectFixedReceiver')),
     ('common/listener', 'window', ('TestSSOutputOwnership', 'TestSSOutputKernel')),
 ]
 
@@ -47,7 +48,7 @@ def verify(source, race=False, pressure=False):
                        '-count=1', '-run=^(' + '|'.join(cases) + ')$', '-timeout=60s']
             if race:
                 command.append('-race')
-            if pressure:
+            if pressure and name == 'window':
                 # Build as the existing user. Only the explicitly requested
                 # private namespace owns a temporary loopback queue.
                 if os.geteuid() != 0:

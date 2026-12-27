@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -654,5 +655,180 @@ func testComparableUpload(t *testing.T) {
 		if f.signal != v.want {
 			t.Fatal("unexpected persistent pressure threshold", v)
 		}
+	}
+}
+
+// A lone mapped TCP return is common after an idle turn or a short
+// authenticated receive. Use a retired mapping to exercise the entire
+// reader decision without issuing a write to a real device.
+func TestDesktopSingleReturnAdmission(t *testing.T) {
+	peer := netip.MustParseAddrPort("10.0.0.2:49985")
+	raw := append(make([]byte, 10), tcpFlowFrame(peer, true)...)
+	parsed, ok := parseForwardPacket(raw[10:])
+	if !ok {
+		t.Fatal("setup")
+	}
+	key := parsed.flowKey()
+	nat := newPortNAT(nil)
+	flow := &forwardFlow{protocol: 6, nat: nat, clientAddress: netip.MustParseAddr("172.29.94.1"), clientSelector: 41122, reverseKey: key}
+	flow.routervpnPrepareTCP()
+	flow.closed.Store(true)
+	nat.insert(key, flow)
+	device := &NativeTun{vnetHdr: true, routervpnOwnedIndex: 2, options: Options{Name: "router-vpn", AutoRoute: true, GSO: true, MTU: 1360, RouterVPNNetworkLifetime: RouterVPNWithRouteECN(t.Context())}}
+	writer := &systemWritebackLinux{linuxTUN: device, frontHeadroom: 10}
+	dispatcher := NewForwardDispatcher(nil, writer, nil, 0, 0)
+	r := &dispatcher.returnPath
+	if !r.routervpnSynchronous() {
+		t.Fatal("expected Linux packet owner")
+	}
+	list := []*portNAT{nat}
+	dispatcher.natList.Store(&list)
+	frames := [][]byte{raw}
+	if cost := testing.AllocsPerRun(500, func() {
+		if len(r.ReturnPackets(frames)) != 0 {
+			t.Fatal("retired flow passed")
+		}
+	}); cost != 0 {
+		t.Fatalf("single mapped return allocated %.0f times", cost)
+	}
+	nat.delete(key)
+	if len(r.ReturnPackets(frames)) != 1 {
+		t.Fatal("removed flow still matched")
+	}
+}
+
+func TestDesktopReturnOwnerChanges(t *testing.T) {
+	peer := netip.MustParseAddrPort("10.0.0.2:49985")
+	nat := newPortNAT(nil)
+	original := tcpFlowFrame(peer, true)
+	parse, ok := parseForwardPacket(original)
+	if !ok {
+		t.Fatal("setup")
+	}
+	target := parse.flowKey()
+	makeFlow := func(key flowKey, port uint16) *forwardFlow {
+		f := &forwardFlow{protocol: 6, nat: nat, clientAddress: netip.MustParseAddr("172.29.94.1"), clientSelector: port, reverseKey: key}
+		f.routervpnPrepareTCP()
+		return f
+	}
+	a := makeFlow(target, 41333)
+	nat.insert(target, a)
+	changed := target
+	changed.source = netip.MustParseAddrPort("192.0.2.8:443")
+	if nat.lookup(changed) != nil {
+		t.Fatal("another sender matched the selector")
+	}
+	b := makeFlow(changed, 41334)
+	nat.insert(changed, b)
+	if nat.lookup(target) != a || nat.lookup(changed) != b {
+		t.Fatal("lost a live mapping on collision")
+	}
+	nat.delete(target)
+	if nat.lookup(target) != nil || nat.lookup(changed) != b {
+		t.Fatal("collision removal")
+	}
+	next := makeFlow(target, 41335)
+	nat.insert(target, next)
+	if nat.lookup(target) != next {
+		t.Fatal("selector not reusable")
+	}
+	fallback := &forwardFlow{nat: nat, reverseKey: target}
+	nat.insert(target, fallback)
+	if nat.lookup(target) != fallback {
+		t.Fatal("prior mapped flow shadowed replacement")
+	}
+	nat.delete(target)
+	if nat.lookup(target) != nil {
+		t.Fatal("mapping retained after retirement")
+	}
+}
+
+func TestDesktopReturnIndexLifetime(t *testing.T) {
+	// All tuples use the same selector. The reverse key must still
+	// distinguish the source address, source port and transport.
+	nat := newPortNAT(nil)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			server := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
+			key := nat.reverseKeyFor(6, netip.MustParseAddr("10.0.0.2"), server, 443, 51111)
+			other := key
+			other.protocol = 17
+			udp := &forwardFlow{nat: nat, protocol: 17, reverseKey: other}
+			nat.insert(other, udp)
+			defer nat.delete(other)
+			for j := range 300 {
+				f := &forwardFlow{nat: nat, protocol: 6, clientAddress: netip.MustParseAddr("172.29.94.1"), clientSelector: uint16(40000 + j), reverseKey: key}
+				f.routervpnPrepareTCP()
+				nat.insert(key, f)
+				if nat.lookup(key) != f || nat.lookup(other) != udp {
+					t.Error("collision changed owner")
+					return
+				}
+				f.closed.Store(true)
+				nat.delete(key)
+				if nat.lookup(key) != nil || nat.lookup(other) != udp {
+					t.Error("stale mapping")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range nat.routervpnReturns {
+		if nat.routervpnReturns[i].Load() != nil {
+			t.Fatal("obsolete hint")
+		}
+	}
+}
+
+func capturedRequestReader(t testing.TB) (*System, header.IPv4, flowKey) {
+	t.Helper()
+	ctx := RouterVPNWithProxyTCP(RouterVPNWithLocalWindow(t.Context()), "shadowsocks", "off", "system")
+	dev := &NativeTun{options: Options{Name: "router-vpn", MTU: 1380, AutoRoute: true, GSO: true, RouterVPNNetworkLifetime: ctx}, routervpnOwnedIndex: 2, routervpnNaiveVNET: true, vnetHdr: true}
+	dev.gro.disableUDPGRO()
+	src := netip.MustParseAddrPort("172.29.94.1:41109")
+	system := &System{tun: dev, ctx: ctx, mtu: 1380, inet4Address: src.Addr(), inet4NextAddress: src.Addr().Next(), tcpPort: 30401, tcpNat4: NewNat(ctx, time.Minute), frontHeadroom: virtioNetHdrLen}
+	system.dispatcher = NewForwardDispatcher(nil, nil, nil, 0, 0)
+	if dev.routervpnReplyReader(system) == nil {
+		t.Fatal("expected the owned TCP offload reader")
+	}
+	ip := header.IPv4(tcpFlowFrame(src, false))
+	parsed, ok := parseForwardPacket(ip)
+	if !ok {
+		t.Fatal("invalid application packet")
+	}
+	key := parsed.flowKey()
+	system.dispatcher.table[key] = &flowEntry{action: ActionAccept, idle: tcpEstablishedTimeout, deadline: system.dispatcher.now() + int64(tcpEstablishedTimeout)}
+	return system, ip, key
+}
+
+func TestDesktopAcceptedRequest(t *testing.T) {
+	s, p, key := capturedRequestReader(t)
+	d := s.dispatcher
+	entry := d.table[key]
+	original := bytes.Clone(p)
+	dst := p.DestinationAddr()
+	entry.deadline = int64(time.Second)
+	if s.dispatchIPv4(p, dst) || entry.deadline <= int64(time.Second) || !bytes.Equal(original, p) {
+		t.Fatal("accepted path did not account for request")
+	}
+	if cost := testing.AllocsPerRun(1000, func() {
+		if s.dispatchIPv4(p, dst) {
+			panic("changed flow verdict")
+		}
+	}); cost != 0 {
+		t.Fatalf("accepted TCP request allocated %.0f times", cost)
+	}
+	entry.action = ActionDrop
+	if !s.dispatchIPv4(p, dst) {
+		t.Fatal("changed drop policy")
+	}
+	entry.action = ActionAccept
+	p[33] = 0x14
+	if s.dispatchIPv4(p, dst) || d.table[key] != nil {
+		t.Fatal("missed original reset")
 	}
 }

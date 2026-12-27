@@ -46,6 +46,30 @@ MIXED_SOURCE_SHA256 = 'd817033cd394856bb1ee70c11d129135160c62702b959082b7785a9be
 FLOW_SOURCE_SHA256 = 'bdfc3bac4b20749310d9c61ce758fbd3c98ed2dff0fc613205f1d0319dded09e'
 
 
+def desktop_nat_patch(raw):
+    """Keep the desktop reverse index in the original NAT table's critical sections."""
+    raw = RETAINED.flow_nat_patch(raw)
+    patches = (
+        (b'type portNAT struct {', b'type portNAT struct {\n\troutervpnReturns routervpnReturnIndex'),
+        (b'func (n *portNAT) lookup(key flowKey) *forwardFlow {',
+         b'''func (n *portNAT) lookup(key flowKey) *forwardFlow {
+	if key.protocol == uint8(header.TCPProtocolNumber) {
+		if f := n.routervpnReturns.find(key); f != nil {
+			return f
+		}
+	}'''),
+        (b'\tshard.flows[key] = flow\n',
+         b'\tshard.flows[key] = flow\n\tn.routervpnReturns.install(n, key, flow)\n'),
+        (b'\tdelete(shard.flows, key)\n',
+         b'\tdelete(shard.flows, key)\n\tn.routervpnReturns.remove(key)\n'),
+    )
+    for before, after in patches:
+        if raw.count(before) != 1:
+            raise ValueError('Pinned desktop reverse flow boundary changed')
+        raw = raw.replace(before, after, 1)
+    return raw
+
+
 def desktop_flow_patch(raw):
     if hashlib.sha256(raw).hexdigest() != FLOW_SOURCE_SHA256:
         raise ValueError('Pinned desktop flow dispatcher changed')
@@ -72,6 +96,8 @@ def desktop_flow_patch(raw):
 	if entry.action == ActionFlow && entry.routervpnFinish.waiting {
 		return now >= entry.routervpnFinish.until
 	}"""),
+        (b'switch r.classifyReturn(packets[0], natList, revMap, headroom, now) {',
+         b'switch r.routervpnBatchDecision(packets[0], natList, revMap, headroom, now, r.routervpnSynchronous()) {'),
         (b'type ForwardDispatcher struct {', b'type ForwardDispatcher struct {\n\troutervpnNextUploadSignal atomic.Int64'),
         (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta\n\troutervpnUpload *routervpnUploadFlight'),
         (b"""		entry.idle = d.flowIdle(flow)
@@ -166,7 +192,13 @@ def system_reader_patch(raw):
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
     raw = linux_batch_reader(raw, mixed=False)
     edits = (
-        (b'type System struct {', b'type System struct {\n\troutervpnReply4      func(header.IPv4, header.TCP, *TCPSession)'),
+        (b'\tcase header.ICMPv4ProtocolNumber:\n\t\tif destination == s.inet4Address {',
+         b"""		if s.routervpnAccepted4 != nil && s.routervpnAccepted4(ipHdr) {
+			return false
+		}
+	case header.ICMPv4ProtocolNumber:
+		if destination == s.inet4Address {"""),
+        (b'type System struct {', b'type System struct {\n\troutervpnAccepted4 func(header.IPv4) bool\n\troutervpnReply4      func(header.IPv4, header.TCP, *TCPSession)'),
         (b'\tpacketBuffer := make([]byte, s.mtu+PacketOffset)', b"""	if link, ok := s.tun.(interface {
 		routervpnStreamReplies(*System) func(header.IPv4, header.TCP, *TCPSession)
 	}); ok {
@@ -396,6 +428,10 @@ def verify_linux_retirement_source(vendor, go='go'):
     if (upstream.is_symlink() or not upstream.is_file() or dispatch.is_symlink() or not dispatch.is_file()
             or dispatch.read_bytes() != desktop_flow_patch(upstream.read_bytes())):
         raise ValueError('Native flow dispatcher differs from the pinned desktop projection')
+    mapping, upstream = native / 'flow_nat.go', pristine.with_name('flow_nat.go')
+    if (upstream.is_symlink() or not upstream.is_file() or mapping.is_symlink() or not mapping.is_file()
+            or mapping.read_bytes() != desktop_nat_patch(upstream.read_bytes())):
+        raise ValueError('Native reverse map differs from the pinned desktop projection')
     # The address history is meaningful only with the exact constructor,
     # notification parser and shared receipt codec that produced it.
     for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
@@ -585,7 +621,7 @@ def prepare(vendor):
                 raise ValueError('Linked prepared native TUN source')
             raw = path.read_bytes()
             if relative.as_posix() == 'flow_nat.go':
-                raw = RETAINED.flow_nat_patch(raw)
+                raw = desktop_nat_patch(raw)
             elif relative.as_posix() == 'tun_offload.go':
                 raw = offload_patch(raw)
             elif relative.as_posix() == 'flow_dispatch.go':

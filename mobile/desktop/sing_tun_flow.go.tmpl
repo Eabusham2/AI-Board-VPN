@@ -18,6 +18,46 @@ func (r *forwardReturn) routervpnSynchronous() bool {
 	return ok && owner.RouterVPNImmediateReturn(r)
 }
 
+// A synchronous Linux packet tunnel sees the same return tuples many times
+// per received group. Publish a small index alongside the sharded NAT map.
+// A hit requires the full immutable tuple on the same port. The selector
+// only chooses a slot. A miss or collision uses the original locked lookup.
+// The caller still checks retirement and accounts for each packet.
+type routervpnReturnIndex [64]atomic.Pointer[forwardFlow]
+
+func (a *routervpnReturnIndex) slot(key flowKey) *atomic.Pointer[forwardFlow] {
+	return &a[key.destination.Port()%uint16(len(a))]
+}
+
+func (a *routervpnReturnIndex) find(key flowKey) *forwardFlow {
+	if f := a.slot(key).Load(); f != nil && f.reverseKey == key {
+		return f
+	}
+	return nil
+}
+
+// All writes run under the original shard's exclusive lock, before the
+// updated map becomes visible. A concurrent write from a different shard
+// can evict a hint but can never install a mapping for the wrong tuple.
+func (a *routervpnReturnIndex) install(n *portNAT, key flowKey, f *forwardFlow) {
+	if key.protocol != uint8(header.TCPProtocolNumber) {
+		return
+	}
+	if f != nil && f.routervpnUpload != nil && f.nat == n && f.reverseKey == key {
+		a.slot(key).Store(f)
+		return
+	}
+	a.remove(key)
+}
+func (a *routervpnReturnIndex) remove(key flowKey) {
+	if key.protocol != uint8(header.TCPProtocolNumber) {
+		return
+	}
+	if previous := a.find(key); previous != nil {
+		a.slot(key).CompareAndSwap(previous, nil)
+	}
+}
+
 // Each direction has a constant TCP address and port substitution for the
 // lifetime of a mapped flow. Compute its checksum contribution before the
 // flow is published. Neither direction caches a packet or a socket.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 
@@ -213,6 +214,8 @@ func (t *NativeTun) routervpnReplyReader(s *System) func([][]byte, int, []int) (
 		s.tcpNat4 == nil || s.tcpPort == 0 || !s.inet4Address.Is4() || !s.inet4NextAddress.Is4() {
 		return nil
 	}
+	// The system or mixed stack calls this once, on its sole TUN reader.
+	s.routervpnAccepted4 = s.routervpnEstablishedRequest
 	return func(bufs [][]byte, offset int, sizes []int) (int, error) {
 		return t.routervpnReadBatch(bufs, offset, sizes, s)
 	}
@@ -261,6 +264,53 @@ func (t *NativeTun) routervpnWriteReturn(frame []byte) (int, error) {
 	return t.tunFile.Write(frame)
 }
 
+// A captured local proxy already owns this established TCP stream.
+// Build only the fields ActionAccept consumes. In particular, a pure ACK
+// need not allocate a header.Network before looking up the flow. The
+// full parser still owns every new connection, reset, expiry and reject.
+func routervpnProxyPacket(ip header.IPv4) (forwardPacket, bool) {
+	if len(ip) < header.IPv4MinimumSize+header.TCPMinimumSize || ip[0] != 0x45 || ip[9] != uint8(header.TCPProtocolNumber) ||
+		int(ip.TotalLength()) != len(ip) || ip.More() || ip.FragmentOffset() != 0 {
+		return forwardPacket{}, false
+	}
+	tcp := header.TCP(ip[header.IPv4MinimumSize:])
+	if tcp.DataOffset() < header.TCPMinimumSize || int(tcp.DataOffset()) > len(tcp) ||
+		(tcp.Flags() != header.TCPFlagAck && tcp.Flags() != header.TCPFlagAck|header.TCPFlagPsh) {
+		return forwardPacket{}, false
+	}
+	return forwardPacket{ipVersion: 4, protocol: uint8(header.TCPProtocolNumber),
+		source: netip.AddrPortFrom(ip.SourceAddr(), tcp.SourcePort()), destination: netip.AddrPortFrom(ip.DestinationAddr(), tcp.DestinationPort()),
+		tcpFlags: tcp.Flags(), transport: tcp, hasFlow: true}, true
+}
+
+func (s *System) routervpnEstablishedRequest(ip header.IPv4) bool {
+	d := s.dispatcher
+	if d == nil {
+		return false
+	}
+	pkt, ok := routervpnProxyPacket(ip)
+	if !ok {
+		return false
+	}
+	d.access.RLock()
+	defer d.access.RUnlock()
+	if d.returnPath.closed.Load() || d.resetPending.Load() {
+		return false
+	}
+	key := pkt.flowKey()
+	entry := d.table[key]
+	if entry == nil || entry.action != ActionAccept || entry.idle != tcpEstablishedTimeout {
+		return false
+	}
+	now := d.now()
+	if d.entryExpired(entry, now) {
+		return false
+	}
+	// The normal hit handler retains its lifetime accounting. The caller
+	// continues through processIPv4TCP and the existing NAT and write paths.
+	return !d.handleHit(key, entry, &pkt, ip, now)
+}
+
 // A local TCP sender can give Linux a whole write, just like the proxy
 // listener can in the opposite direction. Keep it intact only on an
 // established proxy route. Never judge a new flow or create a translation
@@ -271,8 +321,8 @@ func routervpnUploadPort(s *System, ip header.IPv4) uint16 {
 	if d == nil || dst == s.inet4Address || dst == s.inet4NextAddress || slices.Contains(s.inet4LoopbackAddress, dst) {
 		return 0
 	}
-	packet, ok := parseForwardPacket(ip)
-	if !ok || !packet.hasFlow || packet.fragment {
+	packet, ok := routervpnProxyPacket(ip)
+	if !ok {
 		return 0
 	}
 	d.access.RLock()
