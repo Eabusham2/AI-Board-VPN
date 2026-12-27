@@ -74,6 +74,11 @@ def desktop_flow_patch(raw):
     if hashlib.sha256(raw).hexdigest() != FLOW_SOURCE_SHA256:
         raise ValueError('Pinned desktop flow dispatcher changed')
     patches = (
+        (b'\td.stagePort(flow.nat, raw)\n}', b"""	d.stagePort(flow.nat, raw)
+	if flow.routervpnUpload != nil && len(raw) <= 80 && len(flow.nat.pending) > 8 {
+		flow.routervpnReadyACK(flow.nat.pending)
+	}
+}"""),
         (b'type flowEntry struct {', b'type flowEntry struct {\n\troutervpnFinish routervpnTCPFinish'),
         (b"""			if packet.tcpFlags&header.TCPFlagRst != 0 {
 				d.forwardToPort(flow, packet, raw)

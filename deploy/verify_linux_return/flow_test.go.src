@@ -832,3 +832,136 @@ func TestDesktopAcceptedRequest(t *testing.T) {
 		t.Fatal("missed original reset")
 	}
 }
+
+func TestDesktopIndependentACK(t *testing.T) {
+	local := netip.MustParseAddrPort("172.29.94.1:42151")
+	mapped := netip.MustParseAddrPort("10.0.0.2:45007")
+	second := netip.AddrPortFrom(mapped.Addr(), mapped.Port()+1)
+	peer := netip.MustParseAddrPort("192.0.2.51:443")
+	payload := func(endpoint netip.AddrPort, n int) []byte {
+		b := make([]byte, n)
+		copy(b, tcpFlowFrame(endpoint, false))
+		header.IPv4(b).SetTotalLength(uint16(n))
+		b[32] = 0x80
+		return b
+	}
+	for _, test := range []string{"ready", "full", "smaller", "oversized", "same flow", "earlier ack", "earlier udp", "wrong source", "priority", "earlier marker", "invalid header", "truncated", "fragment", "earlier close", "app data", "fin", "reset", "urgent", "not established", "closed", "unowned", "other peer", "mixed family", "unknown port", "bad offset"} {
+		t.Run(test, func(t *testing.T) {
+			size := 16
+			switch test {
+			case "full":
+				size = 127
+			case "smaller":
+				size = 7
+			case "oversized":
+				size = 128
+			}
+			n := newPortNAT(nil)
+			flow := &forwardFlow{protocol: 6, nat: n, clientAddress: local.Addr(), clientSelector: local.Port(),
+				reverseKey: flowKey{protocol: 6, source: peer, destination: mapped}, effectiveMTU: 1380}
+			flow.forwardRule = rewriteRule{sourceAddress: addrToTCPIP(mapped.Addr()), sourcePort: mapped.Port(), rewriteSourcePort: true}
+			flow.routervpnPrepareTCP()
+			flow.established.Store(true)
+			var d ForwardDispatcher
+			for i := range size {
+				b := payload(second, 1380)
+				b[33] |= byte(i%2) << 3
+				binary.BigEndian.PutUint32(b[24:], uint32(i)*1328)
+				d.stagePort(n, b)
+			}
+			small := payload(local, 52)
+			mid := n.pending[3]
+			switch test {
+			case "same flow":
+				header.TCP(mid[20:]).SetSourcePort(mapped.Port())
+			case "earlier ack":
+				n.pending[2] = payload(second, 52)
+			case "earlier udp":
+				mid[9] = 17
+			case "wrong source":
+				mid[12] ^= 2
+			case "priority":
+				mid[1] = 0xb8
+			case "earlier marker":
+				mid[33] |= 0x80
+			case "invalid header":
+				mid[32] = 0x40
+			case "truncated":
+				n.pending[1] = mid[:19]
+			case "fragment":
+				mid[6] = 0x20
+			case "earlier close":
+				mid[33] |= 1
+			case "app data":
+				small = payload(local, 53)
+			case "fin":
+				small[33] |= 1
+			case "reset":
+				small[33] |= 4
+			case "urgent":
+				small[33] |= 32
+			case "not established":
+				flow.established.Store(false)
+			case "closed":
+				flow.closed.Store(true)
+			case "unowned":
+				flow.routervpnUpload = nil
+			case "other peer":
+				small[16] ^= 2
+			case "mixed family":
+				mid[0] = 0x60
+			case "unknown port":
+				header.TCP(mid[20:]).SetDestinationPort(0)
+			case "bad offset":
+				mid[32] = 0x51
+			}
+			pkt, ok := parseForwardPacket(small)
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			original := append([][]byte(nil), n.pending...)
+			saved := make([][]byte, len(original))
+			for i, b := range original {
+				saved[i] = bytes.Clone(b)
+			}
+			ack := bytes.Clone(small)
+			parsed, ok := parseForwardPacket(ack)
+			if !ok {
+				t.Fatal("bad control")
+			}
+			applyRewrite(&parsed, &flow.forwardRule)
+			d.forwardToPort(flow, &pkt, small)
+			if len(n.pending) != size+1 || len(d.activeNATs) != 1 || d.activeNATs[0] != n {
+				t.Fatal("batch length or ownership")
+			}
+			if !bytes.Equal(small, ack) {
+				t.Fatal("ACK bytes or checksums changed")
+			}
+			ahead := test == "ready" || test == "full"
+			idx := size
+			if ahead {
+				idx = 0
+			}
+			if &n.pending[idx][0] != &small[0] {
+				t.Fatalf("ACK in wrong slot, want %d", idx)
+			}
+			for i, b := range original {
+				slot := i
+				if ahead {
+					slot++
+				}
+				if &n.pending[slot][0] != &b[0] || !bytes.Equal(n.pending[slot], saved[i]) {
+					t.Fatal("bulk frame changed order, storage or bytes")
+				}
+			}
+			if ahead {
+				secondACK := payload(local, 52)
+				p, _ := parseForwardPacket(secondACK)
+				d.forwardToPort(flow, &p, secondACK)
+				if &n.pending[0][0] != &small[0] || &n.pending[size+1][0] != &secondACK[0] {
+					t.Fatal("a later ACK passed the first control")
+				}
+			}
+		})
+	}
+}

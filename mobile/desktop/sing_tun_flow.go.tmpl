@@ -415,3 +415,48 @@ func (d *routervpnRecentUpload) recovering(now int64) bool {
 	d.recoveryStart, d.beforeSignal = 0, 0
 	return false
 }
+
+// One authorized Linux packet burst can contain a small acknowledgment
+// behind a complete write from another connection. Give that ACK the first
+// slot in the same submission, before the tunnel assigns record numbers.
+// Never change which packets are sent or their order within a connection.
+func (f *forwardFlow) routervpnReadyACK(batch [][]byte) {
+	// Keep small batches as they are. An eight-frame carrier record
+	// must already precede the ACK for this path to do any useful work.
+	if len(batch) <= 8 || len(batch) > 128 || len(batch[0]) < 768 || f.routervpnUpload == nil ||
+		f.protocol != uint8(header.TCPProtocolNumber) || f.closed.Load() || !f.established.Load() ||
+		f.dnatAddress || f.dnatPort {
+		return
+	}
+	ack := batch[len(batch)-1]
+	if len(ack) < 40 || len(ack) > 80 || !routervpnSimpleACKPath(ack) || ack[33] != 0x10 || 20+int(ack[32]>>4)*4 != len(ack) {
+		return
+	}
+	ip := header.IPv4(ack)
+	tcp := header.TCP(ack[20:])
+	if f.reverseKey.protocol != uint8(header.TCPProtocolNumber) || f.reverseKey.source != netip.AddrPortFrom(ip.DestinationAddr(), tcp.DestinationPort()) ||
+		f.reverseKey.destination != netip.AddrPortFrom(ip.SourceAddr(), tcp.SourcePort()) || tcp.SourcePort() == 0 || tcp.DestinationPort() == 0 {
+		return
+	}
+	for _, prev := range batch[:len(batch)-1] {
+		// A different mapped source port proves a different TCP flow. Any
+		// prior control, fragment, short write, or mixed traffic is a barrier.
+		if len(prev) < 768 || len(prev) > 1500 || !routervpnSimpleACKPath(prev) ||
+			(prev[33] != 0x10 && prev[33] != 0x18) ||
+			binary.BigEndian.Uint16(prev[20:]) == tcp.SourcePort() || prev[1]&0xfc != ack[1]&0xfc ||
+			[4]byte(prev[12:16]) != [4]byte(ack[12:16]) ||
+			binary.BigEndian.Uint16(prev[20:]) == 0 || binary.BigEndian.Uint16(prev[22:]) == 0 {
+			return
+		}
+	}
+	// The next ACK sees this control packet and cannot move past it. This
+	// bounds the work to one rotation of a ready vector with no payload copy.
+	copy(batch[1:], batch[:len(batch)-1])
+	batch[0] = ack
+}
+
+// Both callers check the complete IPv4 and TCP header lengths first.
+func routervpnSimpleACKPath(v []byte) bool {
+	return len(v) >= 40 && v[0] == 0x45 && v[9] == uint8(header.TCPProtocolNumber) && int(binary.BigEndian.Uint16(v[2:])) == len(v) &&
+		binary.BigEndian.Uint16(v[6:])&0xbfff == 0 && v[32]&0xf == 0 && v[32] >= 0x50
+}
