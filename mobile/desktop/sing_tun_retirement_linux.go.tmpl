@@ -412,8 +412,24 @@ func routervpnLinuxRouteMetricsMatch(route *netlink.Route, object DesktopNetwork
 	}
 	if route.QuickACK != 0 {
 		body := routervpnLinuxNativeBody(object)
-		if object.Family != 4 || len(body) < 12 || body[1] != 32 || body[5] != unix.RTPROT_STATIC || body[6] != unix.RT_SCOPE_LINK || body[7] != unix.RTN_UNICAST {
+		if route.QuickACK != 1 || object.Family != 4 || len(body) < 12 || body[7] != unix.RTN_UNICAST {
 			return false
+		}
+		if len(route.Gw) == 0 {
+			if body[1] != 32 || body[5] != unix.RTPROT_STATIC || body[6] != unix.RT_SCOPE_LINK {
+				return false
+			}
+		} else {
+			// The ACK-enabled parent keeps the original gateway, protocol
+			// and scope. Its peer stays a distinct static host route.
+			addr, ok := netip.AddrFromSlice(route.Gw)
+			prefix, valid := routervpnLinuxRoutePrefix(route.Dst)
+			if !ok || !addr.Unmap().Is4() || !addr.Unmap().IsPrivate() || !valid ||
+				prefix != netip.PrefixFrom(netip.IPv4Unspecified(), 0) ||
+				route.Features != 0 || route.Window != 0 || route.Protocol != 0 || route.Scope != 0 ||
+				body[1] != 0 || body[5] != unix.RTPROT_BOOT || body[6] != unix.RT_SCOPE_UNIVERSE {
+				return false
+			}
 		}
 	}
 	var raw []byte
@@ -641,6 +657,39 @@ func routervpnLocalPeerAttempt(route netlink.Route, add func(*routerVPNLinuxRout
 	return err
 }
 
+// Both TCP endpoints of a system proxy are local. Linux acknowledges
+// uploads through the private peer and downloads through the VPN's
+// own IPv4 default. Delaying the last ACK of a segmented write on
+// the latter can cause the local sender to repeat delivered data.
+// Never put this metric on a selected prefix or on a packet tunnel.
+func (t *NativeTun) routervpnProxyRoute(parent netlink.Route, add func(*routerVPNLinuxRoutingCall) error) error {
+	peer, local := t.routervpnLocalPeerRoute(parent)
+	if !local {
+		return errors.New("native proxy route lost its original owner")
+	}
+	prefix, ok := routervpnLinuxRoutePrefix(parent.Dst)
+	if !ok || prefix != netip.PrefixFrom(netip.IPv4Unspecified(), 0) {
+		if err := routervpnLinuxRouteAttempts(parent, false, add); err != nil {
+			return err
+		}
+		return routervpnLocalPeerAttempt(peer, add)
+	}
+	enhanced := parent
+	enhanced.QuickACK = 1
+	call := &routerVPNLinuxRoutingCall{kind: "route", route: &enhanced, checkRouteMetrics: true}
+	if err := add(call); err != nil {
+		// A failure after an acknowledgement or an unknown netlink
+		// outcome belongs to the original owner. Never reissue that add.
+		if !call.rejected || call.acknowledged || call.bound || (err != syscall.EINVAL && err != syscall.EOPNOTSUPP) {
+			return err
+		}
+		if err = add(&routerVPNLinuxRoutingCall{kind: "route", route: &parent, checkRouteMetrics: true}); err != nil {
+			return err
+		}
+	}
+	return routervpnLocalPeerAttempt(peer, add)
+}
+
 func (t *NativeTun) routervpnLinuxAddRoute(route netlink.Route) error {
 	offer := t.routervpnLinuxECNRoute(route) && routervpnLinuxECNPolicy(os.ReadFile("/proc/sys/net/ipv4/tcp_ecn"))
 	// Attach feedback only to routes added for this owned TUN. Leave
@@ -668,13 +717,10 @@ func (t *NativeTun) routervpnLinuxAddRoute(route netlink.Route) error {
 	add := func(call *routerVPNLinuxRoutingCall) error {
 		return t.routervpnLinuxAdd(call, func() error { return netlink.RouteAdd(call.route) })
 	}
-	if err := routervpnLinuxRouteAttempts(copy, offer, add); err != nil {
-		return err
+	if _, ok := t.routervpnLocalPeerRoute(route); ok {
+		return t.routervpnProxyRoute(copy, add)
 	}
-	if local, ok := t.routervpnLocalPeerRoute(route); ok {
-		return routervpnLocalPeerAttempt(local, add)
-	}
-	return nil
+	return routervpnLinuxRouteAttempts(copy, offer, add)
 }
 
 func (t *NativeTun) routervpnLinuxAddRule(rule *netlink.Rule) error {

@@ -196,6 +196,90 @@ func checkDesktopLocalFeedback(t *testing.T) {
 		t.Fatal("incorrect local feedback route", ok, r)
 	}
 
+	// Parent and peer are separate, exact admissions. An ambiguous
+	// response on the required parent cannot become a successful retry.
+	if parent.Dst.String() != "0.0.0.0/0" {
+		t.Fatal("expected the native IPv4 default")
+	}
+	for _, one := range []struct {
+		err                    error
+		rejected, acked, bound bool
+		sequence               string
+		ok                     bool
+	}{
+		{nil, false, false, false, "feedback peer", true},
+		{syscall.EINVAL, true, false, false, "feedback default peer", true},
+		{syscall.EOPNOTSUPP, true, false, false, "feedback default peer", true},
+		{syscall.EEXIST, true, false, false, "feedback", false},
+		{syscall.EPERM, true, false, false, "feedback", false},
+		{syscall.EINVAL, false, false, false, "feedback", false},
+		{syscall.ETIMEDOUT, false, false, false, "feedback", false},
+		{syscall.EINVAL, true, true, false, "feedback", false},
+		{syscall.EOPNOTSUPP, true, false, true, "feedback", false},
+	} {
+		var seen string
+		err := dev().routervpnProxyRoute(parent, func(c *routerVPNLinuxRoutingCall) error {
+			if c.kind != "route" || !c.checkRouteMetrics || c.route.Table != 2022 || c.route.LinkIndex != 4 {
+				t.Fatal("unconfirmed route")
+			}
+			if c.route.Dst.String() == r.Dst.String() {
+				if len(c.route.Gw) != 0 || c.route.QuickACK != 1 || c.route.Scope != netlink.SCOPE_LINK {
+					t.Fatal("wrong peer")
+				}
+				seen += " peer"
+				return nil
+			}
+			if c.route.Dst.String() != "0.0.0.0/0" || !c.route.Gw.Equal(parent.Gw) {
+				t.Fatal("different gateway")
+			}
+			if c.route.QuickACK == 0 {
+				seen += " default"
+				return nil
+			}
+			if c.route.QuickACK != 1 {
+				t.Fatal("bad ACK metric")
+			}
+			seen += "feedback"
+			c.rejected, c.acknowledged, c.bound = one.rejected, one.acked, one.bound
+			return one.err
+		})
+		if (err == nil) != one.ok || seen != one.sequence || parent.QuickACK != 0 {
+			t.Fatalf("unexpected proxy admission %s want %s, %v", seen, one.sequence, err)
+		}
+	}
+	for _, failAt := range []int{2, 3} {
+		count := 0
+		err := dev().routervpnProxyRoute(parent, func(c *routerVPNLinuxRoutingCall) error {
+			count++
+			if count == 1 {
+				c.rejected = true
+				return syscall.EINVAL
+			}
+			if count == failAt {
+				return syscall.EACCES
+			}
+			return nil
+		})
+		if err != syscall.EACCES || count != failAt {
+			t.Fatal("lost failure during default or peer installation")
+		}
+	}
+	node := dev()
+	node.options.Inet4RouteAddress = []netip.Prefix{netip.MustParsePrefix("172.29.0.0/16")}
+	chosen := parent
+	chosen.Dst = prefixToIPNet(node.options.Inet4RouteAddress[0])
+	calls := 0
+	err = node.routervpnProxyRoute(chosen, func(c *routerVPNLinuxRoutingCall) error {
+		calls++
+		if calls == 1 && (c.route.QuickACK != 0 || c.route.Dst.String() != chosen.Dst.String()) {
+			t.Fatal("changed a selected prefix")
+		}
+		return nil
+	})
+	if calls != 2 || err != nil {
+		t.Fatal("selected prefix lost its original local peer", err)
+	}
+
 	for _, tc := range []struct {
 		mode, stack, home string
 		allowed           bool
@@ -276,6 +360,12 @@ func checkDesktopLocalFeedback(t *testing.T) {
 		change(n, &a)
 		if _, ok := n.routervpnLocalPeerRoute(a); ok {
 			t.Fatal("unexpected offer", name)
+		}
+		if err := n.routervpnProxyRoute(a, func(*routerVPNLinuxRoutingCall) error {
+			t.Fatal("admitted foreign or ineligible default", name)
+			return nil
+		}); err == nil {
+			t.Fatal("missing rejection", name)
 		}
 	}
 	cancel()
