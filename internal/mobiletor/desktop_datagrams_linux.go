@@ -1100,6 +1100,46 @@ func (c *desktopConnectedPacket) RouterVPNQUICReadBatch(exact net.Conn) (func([]
 	return read, live
 }
 
+// RouterVPNQUICPathMTU restores the native QUIC socket's no-fragment
+// probe behavior without giving its caller the network descriptor. The
+// second result distinguishes another transport from a failed setup.
+func (c *desktopConnectedPacket) RouterVPNQUICPathMTU(exact net.Conn) (supported, owned bool) {
+	up, _ := c.quicPhysicalOwner(exact)
+	if up == nil {
+		return false, false
+	}
+	s := c.packet.socket
+	peer := s.remote
+	if err := s.beginGrantedIO(peer); err != nil {
+		return false, true
+	}
+	defer s.io.Done()
+	raw, err := up.SyscallConn()
+	if err != nil {
+		return false, true
+	}
+	level, option := unix.IPPROTO_IP, unix.IP_MTU_DISCOVER
+	if peer.Addr().Is6() {
+		level, option = unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER
+	}
+	err = raw.Control(func(fd uintptr) {
+		mode, e := unix.GetsockoptInt(int(fd), level, option)
+		if e != nil {
+			return
+		}
+		// Only upgrade the kernel default. Retain an explicitly chosen
+		// discovery mode and never assume that setsockopt succeeded.
+		if mode == unix.IP_PMTUDISC_WANT {
+			if unix.SetsockoptInt(int(fd), level, option, unix.IP_PMTUDISC_PROBE) != nil {
+				return
+			}
+			mode, e = unix.GetsockoptInt(int(fd), level, option)
+		}
+		supported = e == nil && (mode == unix.IP_PMTUDISC_PROBE || mode == unix.IP_PMTUDISC_DO)
+	})
+	return err == nil && supported && s.ctx.Err() == nil && s.allowed(peer), true
+}
+
 // RouterVPNQUICSegments lets the connected QUIC adapter submit an already
 // encoded group to this peer. The transport gets neither a raw descriptor
 // nor an address argument. Only the existing physical Hysteria2 socket

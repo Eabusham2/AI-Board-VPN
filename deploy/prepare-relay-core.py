@@ -663,24 +663,70 @@ def desktop_receive_slots():
 BURST_QUIC['patches']['transport.go'] = desktop_receive_slots()
 
 
+# An unmodified connected QUIC transport sets DF on its own descriptor.
+# The protected physical owner can report the same capability after it has
+# configured and read back the exact socket. Retain existing behavior for
+# other wrappers that have their own packet-size policy.
+_PRE_PATH_MTU_QUIC = BURST_QUIC
+BURST_QUIC = HY2.OWNER.previous_module_copy(_PRE_PATH_MTU_QUIC)
+BURST_QUIC['patches']['sys_conn.go'] += (
+    ('''			basic.writeSegments = owner.RouterVPNQUICSegments(c)
+		}
+		return basic, nil''', '''			basic.writeSegments = owner.RouterVPNQUICSegments(c)
+		}
+		if owner, ok := c.(interface {
+			RouterVPNQUICPathMTU(net.Conn) (bool, bool)
+		}); ok {
+			if supported, owned := owner.RouterVPNQUICPathMTU(c); owned {
+				basic.supportsDF = supported
+			}
+		}
+		return basic, nil'''),
+)
+
+
 def prepare_desktop_hy2(vendor):
     vendor = Path(vendor).resolve()
     owner = HY2.OWNER
     directory = vendor / BURST_QUIC['copy']
+    name = 'sys_conn.go'
+    if directory.exists() and b'RouterVPNQUICPathMTU' in HY2.owned(directory, name).read_bytes():
+        if not HY2.plan(vendor)[4]:
+            raise ValueError('Desktop QUIC socket has no verified routing')
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        return
+    _prepare_before_path_mtu(vendor)
+    path = HY2.owned(directory, name)
+    original = path.read_bytes()
+    upstream = owner.transform(_PRE_PATH_MTU_QUIC, name, original, reverse=True)
+    expected = owner.transform(BURST_QUIC, name, upstream)
+    try:
+        owner.upgrade_prepared_file(BURST_QUIC, _PRE_PATH_MTU_QUIC, directory, name)
+        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+    except BaseException:
+        if not path.is_symlink() and path.read_bytes() == expected:
+            path.write_bytes(original)
+        raise
+
+
+def _prepare_before_path_mtu(vendor):
+    vendor = Path(vendor).resolve()
+    owner = HY2.OWNER
+    directory = vendor / _PRE_PATH_MTU_QUIC['copy']
     name = 'transport.go'
     if directory.exists() and b'RouterVPNQUICReadSlots' in HY2.owned(directory, name).read_bytes():
         if not HY2.plan(vendor)[4]:
             raise ValueError('Desktop QUIC reader has no verified routing')
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.verify(vendor, modules=(_PRE_PATH_MTU_QUIC, BURST_HY2))
         return
     _prepare_before_slots(vendor)
     path = HY2.owned(directory, name)
     original = path.read_bytes()
     upstream = owner.transform(_NARROW_QUIC, name, original, reverse=True)
-    expected = owner.transform(BURST_QUIC, name, upstream)
+    expected = owner.transform(_PRE_PATH_MTU_QUIC, name, upstream)
     try:
-        owner.upgrade_prepared_file(BURST_QUIC, _NARROW_QUIC, directory, name)
-        owner.verify(vendor, modules=(BURST_QUIC, BURST_HY2))
+        owner.upgrade_prepared_file(_PRE_PATH_MTU_QUIC, _NARROW_QUIC, directory, name)
+        owner.verify(vendor, modules=(_PRE_PATH_MTU_QUIC, BURST_HY2))
     except BaseException:
         if not path.is_symlink() and path.read_bytes() == expected:
             path.write_bytes(original)

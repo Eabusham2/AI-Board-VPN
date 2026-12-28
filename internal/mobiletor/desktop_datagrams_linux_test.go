@@ -2350,3 +2350,74 @@ func TestFixedGROPairBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// The old connected QUIC dialer owns the real UDP socket. The protected
+// reader must enforce the same packet boundary on the descriptor it owns.
+func TestDesktopQUICPathMTU(t *testing.T) {
+	for _, family := range []string{"udp4", "udp6"} {
+		t.Run(family, func(t *testing.T) {
+			local, remote := "127.0.0.1", "192.0.2.56:443"
+			level, opt := unix.IPPROTO_IP, unix.IP_MTU_DISCOVER
+			if family == "udp6" {
+				local, remote = "::1", "[2001:db8::56]:443"
+				level, opt = unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER
+			}
+			up, err := net.ListenUDP(family, &net.UDPAddr{IP: net.ParseIP(local)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer up.Close()
+			peer := netip.MustParseAddrPort(remote)
+			c, policy := naiveTestReceiver(t, up, peer)
+			raw, err := up.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := func(want int) int {
+				t.Helper()
+				var got int
+				var sockErr error
+				if err := raw.Control(func(fd uintptr) {
+					if want >= 0 {
+						sockErr = unix.SetsockoptInt(int(fd), level, opt, want)
+						if sockErr != nil {
+							return
+						}
+					}
+					got, sockErr = unix.GetsockoptInt(int(fd), level, opt)
+				}); err != nil || sockErr != nil {
+					t.Fatal(err, sockErr)
+				}
+				return got
+			}
+			check := func(conn net.Conn, support, owned bool, setting int) {
+				t.Helper()
+				actual, handled := c.RouterVPNQUICPathMTU(conn)
+				if actual != support || handled != owned || mode(-1) != setting {
+					t.Fatalf("support=%v ownership=%v mode=%d", actual, handled, mode(-1))
+				}
+			}
+			mode(unix.IP_PMTUDISC_WANT)
+			check(c, false, false, unix.IP_PMTUDISC_WANT) // Naive has a separate owner.
+			policy.options.NaiveH3UDP = false
+			policy.options.NativeQUICSocket = true
+			check(up, false, false, unix.IP_PMTUDISC_WANT)
+			policy.options.HostProtectionOff = true
+			check(c, false, false, unix.IP_PMTUDISC_WANT)
+			policy.options.HostProtectionOff = false
+			for _, m := range []int{unix.IP_PMTUDISC_DO, unix.IP_PMTUDISC_DONT, unix.IP_PMTUDISC_PROBE} {
+				mode(m)
+				check(c, m != unix.IP_PMTUDISC_DONT, true, m)
+			}
+			mode(unix.IP_PMTUDISC_WANT)
+			check(c, true, true, unix.IP_PMTUDISC_PROBE)
+			check(c, true, true, unix.IP_PMTUDISC_PROBE)
+			mode(unix.IP_PMTUDISC_WANT)
+			s := c.packet.socket
+			s.mu.Lock()
+			delete(s.peers, peer)
+			s.mu.Unlock()
+			check(c, false, false, unix.IP_PMTUDISC_WANT)
+		})
+	}
+}
