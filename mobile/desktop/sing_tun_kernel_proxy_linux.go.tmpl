@@ -1,0 +1,412 @@
+//go:build linux && !android
+
+package tun
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
+	nl "github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// A link belongs to one already opened proxy TUN. No pin, qdisc, system
+// setting, firewall entry or additional interface survives the owner.
+// Failure to acquire the optional capability leaves the system stack in
+// charge of every packet. No additional privileges are requested.
+type routervpnLocalReturn struct {
+	once         sync.Once
+	mu           sync.Mutex
+	closed       bool
+	attachment   link.Link
+	table        *ebpf.Map
+	stopLifetime func() bool
+	stopStack    func() bool
+	closeErr     error
+}
+
+func (p *routervpnLocalReturn) stop() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopLocked()
+}
+func (p *routervpnLocalReturn) stopLocked() error {
+	if p.closed {
+		return p.closeErr
+	}
+	p.closed = true
+	if p.stopLifetime != nil {
+		p.stopLifetime()
+		p.stopLifetime = nil
+	}
+	if p.stopStack != nil {
+		p.stopStack()
+		p.stopStack = nil
+	}
+	if p.attachment != nil {
+		p.closeErr = p.attachment.Close()
+		p.attachment = nil
+	}
+	if p.table != nil {
+		p.closeErr = errors.Join(p.closeErr, p.table.Close())
+		p.table = nil
+	}
+	return p.closeErr
+}
+
+func (p *routervpnLocalReturn) open(index int) error {
+	q := link.QueryOptions{Target: index, Attach: ebpf.AttachTCXEgress}
+	prior, err := link.QueryPrograms(q)
+	if err != nil {
+		return err
+	}
+	if len(prior.Programs) != 0 || prior.Revision == 0 {
+		return errors.New("proxy TUN egress is already in use or unversioned")
+	}
+	flows, err := ebpf.NewMap(&ebpf.MapSpec{Name: "rv_tcp4", Type: ebpf.Hash, KeySize: 8, ValueSize: 40, MaxEntries: 4096, Flags: unix.BPF_F_NO_PREALLOC})
+	if err != nil {
+		return err
+	}
+	program, err := ebpf.NewProgram(routervpnProxyProgram(flows.FD(), index))
+	if err != nil {
+		flows.Close()
+		return err
+	}
+	defer program.Close()
+	attachment, err := link.AttachTCX(link.TCXOptions{Interface: index, Program: program, Attach: q.Attach, ExpectedRevision: prior.Revision})
+	if err != nil {
+		flows.Close()
+		return err
+	}
+	p.attachment, p.table = attachment, flows
+	info, err := program.Info()
+	if err != nil {
+		return err
+	}
+	actual, err := link.QueryPrograms(q)
+	if err != nil {
+		return err
+	}
+	id, known := info.ID()
+	if !known || len(actual.Programs) != 1 || actual.Programs[0].ID != id {
+		return errors.New("proxy TUN link identity changed")
+	}
+	return nil
+}
+
+// Check the retained file and guard under the same lock used to retire
+// the route. Recheck after attach before admitting even a single tuple.
+func (t *NativeTun) routervpnStartLocalReturn(s *System) bool {
+	owner := &t.routervpnRetirement
+	p := &owner.localReturn
+	life := t.options.RouterVPNNetworkLifetime
+	p.once.Do(func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		owner.mu.Lock()
+		defer owner.mu.Unlock()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.closed || !owner.created || owner.closed || owner.fileClosed || owner.guardClosed || owner.failure != nil || owner.watch == nil || owner.original != nil ||
+			life.Err() != nil || s.ctx.Err() != nil || t.routervpnLinuxOriginal(life) != nil {
+			return
+		}
+		if p.open(t.routervpnOwnedIndex) != nil || t.routervpnLinuxOriginal(life) != nil || life.Err() != nil || s.ctx.Err() != nil {
+			p.stopLocked()
+			return
+		}
+		p.stopLifetime = context.AfterFunc(life, func() { _ = p.stop() })
+		p.stopStack = context.AfterFunc(s.ctx, func() { _ = p.stop() })
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.table != nil
+}
+
+func (t *NativeTun) routervpnStopLocalReturn() error { return t.routervpnRetirement.localReturn.stop() }
+
+// An exact SOCK_DIAG_BY_FAMILY request for the already mapped original
+// socket. Never enumerate connections or change a socket. Timeout, unknown
+// owner, wrong namespace or state all keep the normal virtual-device path.
+func routervpnRequestCookie(from, to netip.AddrPort) uint64 {
+	if !from.Addr().Is4() || !to.Addr().Is4() || from.Port() == 0 || to.Port() == 0 {
+		return 0
+	}
+	c, err := nl.Dial(unix.NETLINK_INET_DIAG, nil)
+	if err != nil {
+		return 0
+	}
+	defer c.Close()
+	if c.SetDeadline(time.Now().Add(25*time.Millisecond)) != nil {
+		return 0
+	}
+	// inet_diag_req_v2 and inet_diag_sockid from linux/inet_diag.h.
+	const established = 1
+	const sockDiagByFamily = 20
+	var data [56]byte
+	data[0], data[1] = unix.AF_INET, unix.IPPROTO_TCP
+	binary.NativeEndian.PutUint32(data[4:], 1<<established)
+	binary.BigEndian.PutUint16(data[8:], from.Port())
+	binary.BigEndian.PutUint16(data[10:], to.Port())
+	copy(data[12:16], from.Addr().AsSlice())
+	copy(data[28:32], to.Addr().AsSlice())
+	binary.NativeEndian.PutUint64(data[48:], ^uint64(0))
+	replies, err := c.Execute(nl.Message{Header: nl.Header{Type: sockDiagByFamily, Flags: nl.Request}, Data: data[:]})
+	if err != nil || len(replies) != 1 || replies[0].Header.Type != sockDiagByFamily {
+		return 0
+	}
+	return routervpnOriginalCookie(replies[0].Data, from, to)
+}
+
+func routervpnOriginalCookie(b []byte, from, to netip.AddrPort) uint64 {
+	const established = 1
+	if len(b) < 72 || b[0] != unix.AF_INET || b[1] != established || binary.NativeEndian.Uint32(b[68:]) == 0 ||
+		!from.Addr().Is4() || !to.Addr().Is4() ||
+		binary.BigEndian.Uint16(b[4:]) != from.Port() || binary.BigEndian.Uint16(b[6:]) != to.Port() ||
+		[4]byte(b[8:12]) != from.Addr().As4() || [4]byte(b[24:28]) != to.Addr().As4() {
+		return 0
+	}
+	cookie := uint64(binary.NativeEndian.Uint32(b[44:])) | uint64(binary.NativeEndian.Uint32(b[48:]))<<32
+	if cookie == ^uint64(0) {
+		return 0
+	}
+	return cookie
+}
+
+func routervpnListenerCookie(c *net.TCPConn) uint64 {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var id uint64
+	var readErr error
+	err = raw.Control(func(fd uintptr) { id, readErr = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE) })
+	if err != nil || readErr != nil || id == ^uint64(0) {
+		return 0
+	}
+	return id
+}
+
+type routervpnLocalPair struct {
+	owner              *routervpnLocalReturn
+	listener, original uint64
+}
+
+// These hooks run under TCPNat's port lock. Never wait for a NAT lock
+// while owning the kernel table lock. Purge and expiry delete both entries
+// before the old NAT port becomes available to another connection.
+func (pair *routervpnLocalPair) routervpnRemove() {
+	p := pair.owner
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.table == nil {
+		return
+	}
+	if p.table.Delete(pair.listener) != nil || p.table.Delete(pair.original) != nil {
+		p.stopLocked()
+	}
+}
+
+func (pair *routervpnLocalPair) routervpnIdleFor() (time.Duration, bool) {
+	p := pair.owner
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.table == nil {
+		return 0, false
+	}
+	var a, b routervpnProxyMapping
+	var when unix.Timespec
+	if p.table.Lookup(pair.listener, &a) != nil || p.table.Lookup(pair.original, &b) != nil || unix.ClockGettime(unix.CLOCK_MONOTONIC, &when) != nil {
+		p.stopLocked()
+		return 0, false
+	}
+	stamp := max(a.Last, b.Last)
+	if stamp == 0 || stamp > uint64(when.Nano()) {
+		return 0, false
+	}
+	return time.Duration(when.Nano() - int64(stamp)), true
+}
+
+func (p *routervpnLocalReturn) register(listener, original uint64, local, remote, src, dst netip.AddrPort) *routervpnLocalPair {
+	if listener == 0 || original == 0 || listener == original {
+		return nil
+	}
+	down := routervpnProxyMapping{Before: routervpnProxyEndpoints(local, remote), After: routervpnProxyEndpoints(dst, src)}
+	ack := routervpnProxyMapping{Before: routervpnProxyEndpoints(src, dst), After: routervpnProxyEndpoints(remote, local), OnlyACK: 1}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.table == nil {
+		return nil
+	}
+	if p.table.Update(listener, down, ebpf.UpdateNoExist) != nil {
+		return nil
+	}
+	if p.table.Update(original, ack, ebpf.UpdateNoExist) != nil {
+		if p.table.Delete(listener) != nil {
+			p.stopLocked()
+		}
+		return nil
+	}
+	return &routervpnLocalPair{p, listener, original}
+}
+
+func (t *NativeTun) routervpnTrackLocalTCP(s *System, n *TCPNat, session *TCPSession, accepted net.Conn) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return
+	}
+	life := t.options.RouterVPNNetworkLifetime
+	if s == nil || s.ctx == nil || s.ctx.Err() != nil || life == nil || life.Err() != nil || life.Value(routervpnNaiveTCPKey{}) != true ||
+		!t.routervpnNaiveTCPActive(s) || s.tcpPort == 0 || s.tcpNat4 != n || n == nil || session == nil || t.routervpnPressure != nil ||
+		t.options.Name != "router-vpn" || t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration ||
+		!t.options.AutoRoute || t.options.NetNs != "" || s.netNs != "" || s.tunName != t.options.Name ||
+		t.routervpnOwnedIndex <= 0 || !t.gro.canTCPGRO() || s.frontHeadroom != virtioNetHdrLen {
+		return
+	}
+	c, ok := accepted.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	local, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	remote, ok := c.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	l, r := local.AddrPort(), remote.AddrPort()
+	a, b := session.Source, session.Destination
+	if !routervpnLocalTuple(s, l, r, a, b) || !t.routervpnStartLocalReturn(s) {
+		return
+	}
+	server := routervpnListenerCookie(c)
+	if server == 0 {
+		return
+	}
+	client := routervpnRequestCookie(a, b)
+	if client == 0 {
+		return
+	}
+	n.portAccess.Lock()
+	defer n.portAccess.Unlock()
+	if n.portMap[r.Port()] != session || session.routervpnKernel != nil || life.Err() != nil || s.ctx.Err() != nil {
+		return
+	}
+	if pair := t.routervpnRetirement.localReturn.register(server, client, l, r, a, b); pair != nil {
+		session.routervpnKernel = pair
+	}
+}
+
+func routervpnLocalTuple(s *System, l, r, from, to netip.AddrPort) bool {
+	return s.inet4Address.Is4() && l == netip.AddrPortFrom(s.inet4Address, s.tcpPort) && s.tcpPort != 0 &&
+		r.Addr().Is4() && r.Addr() == s.inet4NextAddress && r.Port() >= 10000 && from.Addr() == s.inet4Address && from.Port() != 0 &&
+		to.Addr().Is4() && to.Addr().IsGlobalUnicast() && to.Addr() != s.inet4Address && to.Addr() != s.inet4NextAddress &&
+		to.Addr() != s.broadcastAddr && to.Port() != 0 && to.Port() != 53 && to.Port() != 853
+}
+
+// The only target is ingress on the very same TUN. Entries are created
+// from accepted, local TCP connections, never from a network packet.
+type routervpnProxyTuple [12]byte
+type routervpnProxyMapping struct {
+	Before, After routervpnProxyTuple
+	Last          uint64
+	OnlyACK       uint32
+	Pad           uint32
+}
+
+func routervpnProxyEndpoints(src, dst netip.AddrPort) routervpnProxyTuple {
+	var b routervpnProxyTuple
+	a, d := src.Addr().As4(), dst.Addr().As4()
+	copy(b[:4], a[:])
+	copy(b[4:8], d[:])
+	binary.BigEndian.PutUint16(b[8:10], src.Port())
+	binary.BigEndian.PutUint16(b[10:12], dst.Port())
+	return b
+}
+
+func routervpnProxyProgram(mapFD, index int) *ebpf.ProgramSpec {
+	// R6 = skb, R7 = registered flow, R10 = stack. Keep the original
+	// 20-byte IPv4 and fixed TCP headers in case a helper cannot update them.
+	// Linux __sk_buff offsets from the published BPF UAPI.
+	const skbLength, skbProtocol, skbIncoming, skbDevice = 0, 16, 36, 40
+	const hdr int16 = -48
+	const slot int16 = -8
+	const next = "normal"
+	const rollback = "restore"
+	const tcxNext, tcxDrop, tcxRedirect = -1, 2, 7
+	ipv4 := int32(binary.NativeEndian.Uint16([]byte{8, 0}))
+	fragments := int32(binary.NativeEndian.Uint16([]byte{0xbf, 0xff}))
+	// No forwarded frames, VLAN headers, IPv4 options or fragments.
+	// Restrict this to ordinary locally generated TCP data on the exact
+	// accepted socket. Control packets retain the user's original path.
+	ins := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1),
+		asm.LoadMem(asm.R0, asm.R6, skbDevice, asm.Word), asm.JNE.Imm(asm.R0, int32(index), next),
+		asm.LoadMem(asm.R0, asm.R6, skbIncoming, asm.Word), asm.JNE.Imm(asm.R0, 0, next),
+		asm.LoadMem(asm.R0, asm.R6, skbProtocol, asm.Word), asm.JNE.Imm(asm.R0, ipv4, next),
+		asm.FnGetSocketCookie.Call(), asm.JEq.Imm(asm.R0, 0, next),
+		asm.StoreMem(asm.R10, slot, asm.R0, asm.DWord),
+		asm.LoadMapPtr(asm.R1, mapFD),
+		asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(slot)),
+		asm.FnMapLookupElem.Call(), asm.JEq.Imm(asm.R0, 0, next),
+		asm.Mov.Reg(asm.R7, asm.R0),
+		asm.Mov.Reg(asm.R1, asm.R6), asm.Mov.Imm(asm.R2, 0), asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, int32(hdr)), asm.Mov.Imm(asm.R4, 40), asm.FnSkbLoadBytes.Call(),
+		asm.JNE.Imm(asm.R0, 0, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr, asm.Byte), asm.JNE.Imm(asm.R0, 0x45, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr+9, asm.Byte), asm.JNE.Imm(asm.R0, 6, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr+6, asm.Half), asm.JSet.Imm(asm.R0, fragments, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr+33, asm.Byte), asm.And.Imm(asm.R0, 0xf7), asm.JNE.Imm(asm.R0, 0x10, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr+32, asm.Byte), asm.JSet.Imm(asm.R0, 15, next), asm.JLT.Imm(asm.R0, 0x50, next),
+		asm.RSh.Imm(asm.R0, 2), asm.Add.Imm(asm.R0, 20),
+		asm.LoadMem(asm.R1, asm.R6, skbLength, asm.Word), asm.JGT.Reg(asm.R0, asm.R1, next),
+		// An original application socket is permitted only its header-only
+		// ACKs. Its payload must still be presented to the full dispatcher.
+		asm.LoadMem(asm.R2, asm.R7, 32, asm.Word),
+		asm.JEq.Imm(asm.R2, 0, "match"),
+		asm.JNE.Reg(asm.R0, asm.R1, next), asm.LoadMem(asm.R0, asm.R10, hdr+33, asm.Byte), asm.JNE.Imm(asm.R0, 0x10, next),
+		asm.LoadMem(asm.R0, asm.R10, hdr+2, asm.Half).WithSymbol("match"),
+		asm.HostTo(asm.BE, asm.R0, asm.Half),
+		asm.JNE.Reg(asm.R0, asm.R1, next),
+	}
+	for off := int16(0); off < 12; off += 4 {
+		ins = append(ins, asm.LoadMem(asm.R1, asm.R10, hdr+12+off, asm.Word), asm.LoadMem(asm.R2, asm.R7, off, asm.Word), asm.JNE.Reg(asm.R1, asm.R2, next))
+	}
+	// Linux performs the correct update for normal or partially offloaded
+	// TCP checksums. Adjust the pseudo header only for the two IP addresses.
+	fix := func(offset int16, field int32, helper asm.BuiltinFunc, flags int32) {
+		ins = append(ins, asm.Mov.Reg(asm.R1, asm.R6), asm.Mov.Imm(asm.R2, field), asm.LoadMem(asm.R3, asm.R7, offset, asm.Word),
+			asm.LoadMem(asm.R4, asm.R7, offset+12, asm.Word), asm.Mov.Imm(asm.R5, 4|flags), helper.Call(), asm.JNE.Imm(asm.R0, 0, rollback))
+	}
+	for _, off := range []int16{0, 4} {
+		fix(off, 10, asm.FnL3CsumReplace, 0)
+		fix(off, 36, asm.FnL4CsumReplace, unix.BPF_F_PSEUDO_HDR)
+	}
+	fix(8, 36, asm.FnL4CsumReplace, 0)
+	ins = append(ins, asm.Mov.Reg(asm.R1, asm.R6), asm.Mov.Imm(asm.R2, 12),
+		asm.Mov.Reg(asm.R3, asm.R7), asm.Add.Imm(asm.R3, 12), asm.Mov.Imm(asm.R4, 12), asm.Mov.Imm(asm.R5, unix.BPF_F_INVALIDATE_HASH),
+		asm.FnSkbStoreBytes.Call(), asm.JNE.Imm(asm.R0, 0, rollback),
+		// The NAT idle clock must see the same traffic when packets no
+		// longer come back through LookupBack. Last is a monotonic timestamp.
+		asm.FnKtimeGetNs.Call(), asm.StoreMem(asm.R7, 24, asm.R0, asm.DWord),
+		asm.Mov.Imm(asm.R1, int32(index)), asm.Mov.Imm(asm.R2, unix.BPF_F_INGRESS), asm.FnRedirect.Call(),
+		asm.JNE.Imm(asm.R0, tcxRedirect, rollback), asm.Return(),
+		// On any partial helper failure restore the complete original
+		// headers before fallthrough. Never forward a partially rewritten
+		// frame, even if restoring the saved header failed.
+		asm.Mov.Reg(asm.R1, asm.R6).WithSymbol(rollback), asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(hdr)), asm.Mov.Imm(asm.R4, 40), asm.Mov.Imm(asm.R5, unix.BPF_F_INVALIDATE_HASH),
+		asm.FnSkbStoreBytes.Call(), asm.JEq.Imm(asm.R0, 0, next),
+		asm.Mov.Imm(asm.R0, tcxDrop), asm.Return(),
+		asm.Mov.Imm(asm.R0, tcxNext).WithSymbol(next), asm.Return())
+	return &ebpf.ProgramSpec{Name: "rv_local_v4", Type: ebpf.SchedCLS, AttachType: ebpf.AttachTCXEgress, License: "MIT", Instructions: ins}
+}

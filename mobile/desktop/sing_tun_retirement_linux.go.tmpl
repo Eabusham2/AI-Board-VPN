@@ -45,6 +45,7 @@ type routerVPNLinuxRoutingCall struct {
 }
 
 type routerVPNLinuxRetirement struct {
+	localReturn                                                routervpnLocalReturn
 	startup                                                    context.Context
 	mu                                                         sync.Mutex
 	watch                                                      routerVPNLinuxRetirementObserver
@@ -1080,6 +1081,9 @@ func (t *NativeTun) RouterVPNDesktopNetworkRetire(ctx context.Context) (string, 
 	defer s.mu.Unlock()
 	if s.receipt != "" {
 		return s.receipt, nil
+	}
+	if err := s.localReturn.stop(); err != nil {
+		return "", err
 	}
 	if s.failure != nil {
 		return "", s.failure

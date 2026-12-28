@@ -110,6 +110,15 @@ Linux x64/ARM64 packages contain the native GTK application. Linux source includ
 
 Live distro/runtime integration, DNS/IPv4/IPv6, leak-negative and custom-exit testing remain release gates.
 
+On supported Linux systems the app can forward established IPv4 TCP replies and
+their acknowledgments inside the kernel on its own TUN. The connection still
+goes through the selected VPN. This works automatically with a supported TCX
+kernel and the permissions the controller already has. Keep the normal installer
+permissions. If the kernel rejects the link or a connection cannot be matched,
+the app uses its existing TUN reader. No new kernel module, firewall rule or
+system setting is required. The device byte counters can be lower because the
+kernel handles these frames before the userspace reader receives them.
+
 ## Android
 
 Android is a real native `VpnService` application. It includes WireGuard and AmneziaWG plus the pinned combined Libbox/Xray runtime for supported layered modes. AUTO/SMART/CUSTOM require exact selected-node proof. Multihop supports captured WG/AWG, PQ, proxy/Xray, helper/composite and complete MAX families, including separately captured Start Layers and supported Local/Server/Compare execution. Each accepted graph retains one system VPN owner and its policy/proof lifecycle.
@@ -262,3 +271,34 @@ speed test and SMART background ranking leave these counters off.
 A macOS report is partial because the local TCP API does not supply all
 the Linux fields. For example, a missing receive MSS or inferred loss
 count does not represent a measured zero.
+
+## Linux kernel link library notice
+
+The Linux desktop runtime uses [Cilium eBPF v0.16.0](https://github.com/cilium/ebpf/tree/v0.16.0)
+under the following license.
+
+```text
+MIT License
+
+Copyright (c) 2017 Nathan Sweet
+Copyright (c) 2018, 2019 Cloudflare
+Copyright (c) 2019 Authors of Cilium
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

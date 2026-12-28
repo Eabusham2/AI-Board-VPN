@@ -188,6 +188,43 @@ def mixed_reader_patch(raw):
     return linux_batch_reader(raw, mixed=True)
 
 
+def system_nat_patch(raw):
+    """Release a local TCP match before its translated port is reused."""
+    if hashlib.sha256(raw).hexdigest() != 'a6f46d1acc785c1c9b3746047bf7a48202d03e7efa13ff4d0a1eabb8b42f8e77':
+        raise ValueError('Pinned TCP session source changed')
+    edits = (
+        (b'type TCPSession struct {', b'''type TCPSession struct {
+	// Guarded by TCPNat.portAccess. Only the owned Linux proxy installs it.
+	routervpnKernel interface {
+		routervpnIdleFor() (time.Duration, bool)
+		routervpnRemove()
+	}'''),
+        (b'		if now.Sub(e.session.LastActive) > n.timeout {', b'''		// Purge may have retired the snapshot between the two passes.
+		if n.portMap[e.port] == e.session && now.Sub(e.session.LastActive) > n.timeout {
+			if k := e.session.routervpnKernel; k != nil {
+				if idle, ok := k.routervpnIdleFor(); ok && idle <= n.timeout {
+					e.session.LastActive = time.Now().Add(-idle)
+					e.session.Unlock()
+					continue
+				}
+				k.routervpnRemove()
+				e.session.routervpnKernel = nil
+			}'''),
+        (b'	clear(n.portMap)', b'''	for _, session := range n.portMap {
+		if k := session.routervpnKernel; k != nil {
+			k.routervpnRemove()
+			session.routervpnKernel = nil
+		}
+	}
+	clear(n.portMap)'''),
+    )
+    for before, after in edits:
+        if raw.count(before) != 1:
+            raise ValueError('TCP session lifetime changed')
+        raw = raw.replace(before, after, 1)
+    return raw
+
+
 def system_reader_patch(raw):
     """Bound the local TUN sender only after the system stack resolves its NAT session."""
     if hashlib.sha256(raw).hexdigest() != SYSTEM_SOURCE_SHA256:
@@ -195,6 +232,13 @@ def system_reader_patch(raw):
     original = b'\t\tgo s.handler.NewConnectionEx(s.ctx, conn, M.SocksaddrFromNetIP(session.Source), M.SocksaddrFromNetIP(session.Destination), nil)'
     if raw.count(original) != 1:
         raise ValueError('Expected exactly one accepted system TUN connection handoff')
+    close = b'func (s *System) Close() error {'
+    if raw.count(close) != 1:
+        raise ValueError('System TCP completion boundary changed')
+    raw = raw.replace(close, close + b"""
+	if owner, ok := s.tun.(interface{ routervpnStopLocalReturn() error }); ok {
+		_ = owner.routervpnStopLocalReturn()
+	}""", 1)
     raw = linux_batch_reader(raw, mixed=False)
     edits = (
         (b'\tcase header.ICMPv4ProtocolNumber:\n\t\tif destination == s.inet4Address {',
@@ -223,6 +267,9 @@ def system_reader_patch(raw):
         raw = raw.replace(before, after, 1)
     return raw.replace(original, b"""		if link, ok := s.tun.(interface{ routervpnLocalWindow(*System, net.Conn) }); ok {
 			link.routervpnLocalWindow(s, conn)
+		}
+		if link, ok := s.tun.(interface{ routervpnTrackLocalTCP(*System, *TCPNat, *TCPSession, net.Conn) }); ok {
+			link.routervpnTrackLocalTCP(s, tcpNat, session, conn)
 		}
 """ + original, 1)
 
@@ -405,6 +452,30 @@ def dbus_preparer():
     return module
 
 
+def verify_kernel_link_module(vendor, go='go', prepare=False):
+    dependency = 'github.com/cilium/ebpf'
+    version = 'v0.16.0'
+    path = Path(vendor)
+    for name in ('go.mod', 'go.sum'):
+        if (path/name).is_symlink() or not (path/name).is_file():
+            raise ValueError('Expected regular native module inputs')
+    sums = (path/'go.sum').read_text().splitlines()
+    for line in (
+        'github.com/cilium/ebpf v0.16.0 h1:+BiEnHL6Z7lXnlGUsXQPPAE7+kenAd4ES8MQ5min0Ok=',
+        'github.com/cilium/ebpf v0.16.0/go.mod h1:L7u2Blt2jMM/vLAVgjxluxtBKlz3/GWjB0dMOEngfwE=',
+    ):
+        if sums.count(line) != 1:
+            raise ValueError('Pinned Linux link API checksum changed')
+    spec = json.loads(subprocess.check_output([go, 'mod', 'edit', '-json'], cwd=path))
+    if any(row['Old']['Path'] == dependency for row in spec.get('Replace') or ()):
+        raise ValueError('Unexpected kernel link dependency replacement')
+    pins = [r['Version'] for r in spec.get('Require') or () if r['Path'] == dependency]
+    if not pins and prepare:
+        subprocess.run([go, 'mod', 'edit', '-require='+dependency+'@'+version], cwd=path, check=True)
+    elif pins != [version]:
+        raise ValueError('Expected pinned kernel link dependency')
+
+
 def verify_linux_retirement_source(vendor, go='go'):
     vendor = Path(vendor).resolve()
     cache = subprocess.check_output([go, 'env', 'GOMODCACHE'], cwd=vendor, text=True, timeout=30).strip()
@@ -412,6 +483,7 @@ def verify_linux_retirement_source(vendor, go='go'):
     if pristine.is_symlink() or not pristine.is_file():
         raise ValueError('Linux retirement gate lost its checksum-pinned native source')
     expected = network_receipt_patch('tun_linux.go', pristine.read_bytes())
+    verify_kernel_link_module(vendor, go)
     native = vendor / 'routervpn-desktop-tun'
     target = native / 'tun_linux.go'
     if native.is_symlink() or target.is_symlink() or not target.is_file() or target.read_bytes() != expected:
@@ -433,13 +505,17 @@ def verify_linux_retirement_source(vendor, go='go'):
     if (upstream.is_symlink() or not upstream.is_file() or dispatch.is_symlink() or not dispatch.is_file()
             or dispatch.read_bytes() != desktop_flow_patch(upstream.read_bytes())):
         raise ValueError('Native flow dispatcher differs from the pinned desktop projection')
+    sessions, upstream = native / 'stack_system_nat.go', pristine.with_name('stack_system_nat.go')
+    if (upstream.is_symlink() or not upstream.is_file() or sessions.is_symlink() or not sessions.is_file()
+            or sessions.read_bytes() != system_nat_patch(upstream.read_bytes())):
+        raise ValueError('Native TCP lifetime differs from the pinned desktop projection')
     mapping, upstream = native / 'flow_nat.go', pristine.with_name('flow_nat.go')
     if (upstream.is_symlink() or not upstream.is_file() or mapping.is_symlink() or not mapping.is_file()
             or mapping.read_bytes() != desktop_nat_patch(upstream.read_bytes())):
         raise ValueError('Native reverse map differs from the pinned desktop projection')
     # The address history is meaningful only with the exact constructor,
     # notification parser and shared receipt codec that produced it.
-    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
+    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_kernel_proxy_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl'):
         original = ROOT/'mobile/desktop'/name
         projected = native/('routervpn_'+name.removesuffix('.tmpl'))
         if original.is_symlink() or projected.is_symlink() or not projected.is_file() or projected.read_bytes() != original.read_bytes():
@@ -633,6 +709,8 @@ def prepare(vendor):
                 raw = desktop_flow_patch(raw)
             elif relative.as_posix() == 'stack_gvisor.go':
                 raw = RETAINED.gvisor_stack_patch(raw)
+            elif relative.as_posix() == 'stack_system_nat.go':
+                raw = system_nat_patch(raw)
             elif relative.as_posix() == 'stack_system.go':
                 raw = system_reader_patch(raw)
             elif relative.as_posix() == 'stack_mixed.go':
@@ -712,7 +790,7 @@ def prepare(vendor):
     prepared = inbound_retirement_patch(raw)
     if prepared != raw:
         inbound.write_bytes(prepared)
-    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
+    for name in ('sing_tun_flow.go.tmpl', 'sing_tun_local_window_linux.go.tmpl', 'sing_tun_kernel_proxy_linux.go.tmpl', 'sing_tun_monitor_context.go.tmpl', 'sing_tun_network.go.tmpl', 'sing_tun_network_linux.go.tmpl', 'sing_tun_network_inventory_linux.go.tmpl', 'sing_tun_retirement_linux.go.tmpl', 'sing_tun_address_retirement_linux.go.tmpl', 'sing_tun_retirement_socket_linux.go.tmpl', 'sing_tun_resolver_linux.go.tmpl', 'sing_tun_resolved_authority_linux.go.tmpl', 'sing_tun_resolved_anchor_linux.go.tmpl', 'sing_tun_resolved_server_state_linux.go.tmpl', 'sing_tun_resolved_root_ds_linux.go.tmpl', 'sing_tun_network_windows.go.tmpl', 'sing_tun_network_darwin.go.tmpl', 'sing_tun_retirement_darwin.go.tmpl'):
         path = ROOT/'mobile/desktop'/name
         if path.is_symlink():
             raise ValueError('Linked native network receipt template')
@@ -728,6 +806,9 @@ def prepare(vendor):
     if target.is_symlink():
         raise ValueError('Linked Darwin native TUN control destination')
     target.write_bytes(raw)
+    # The pinned core already authenticates this version transitively.
+    # Make the Linux link API an explicit import for read-only builds.
+    verify_kernel_link_module(vendor, prepare=True)
     subprocess.run(['go', 'mod', 'edit', '-replace='+MODULE+'=./routervpn-desktop-tun'], cwd=vendor, check=True)
     specification = importlib.util.spec_from_file_location('desktop_command_retirement', ROOT/'deploy/prepare-desktop-command-retirement.py')
     command_retirement = importlib.util.module_from_spec(specification)
