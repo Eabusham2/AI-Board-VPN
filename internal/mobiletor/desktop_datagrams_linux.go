@@ -456,35 +456,52 @@ func (r *desktopFixedReader) deliverReady(ctx context.Context, p *desktopSocketP
 		return 0, errDesktopFixedUnsupported
 	}
 	var eligible [desktopFetchLimit][]byte
+	// The encrypted QUIC listener and the local H3 relay can accept an
+	// entire GRO pair. Their ordinary vector of separate datagrams stays
+	// at the smaller read width. Keep the byte target for that vector.
+	capacity := len(packets)
+	if sink != nil {
+		capacity = len(eligible)
+	}
+	proxyPair := width == desktopKernelReadWidth && capacity == desktopFetchLimit &&
+		r.gro != nil && r.targetBytes > 0
 	for left := DesktopSocketPeerLimit; left > 0; {
 		if r.head < r.end {
 			if err := r.checkReadDeadline(s); err != nil {
 				return 0, err
 			}
-		} else if e := r.fill(r.readWidth(left, width)); e != nil {
-			// A bad length or an interrupted read has no trusted prefix.
-			r.wipe()
-			if e == errDesktopFixedUnsupported {
-				if left != DesktopSocketPeerLimit {
-					return 0, os.NewSyscallError("recvmmsg", r.errno)
-				}
-				r.fallback = true
+		} else {
+			fetch := r.readWidth(left, width)
+			if proxyPair && r.coalesced && left > 1 {
+				// A group can exhaust the byte target. A second ready
+				// record may still fit without waiting for more data.
+				fetch = max(fetch, 2)
 			}
-			return 0, s.packetReadError(e)
+			if e := r.fill(fetch); e != nil {
+				// A bad length or an interrupted read has no trusted prefix.
+				r.wipe()
+				if e == errDesktopFixedUnsupported {
+					if left != DesktopSocketPeerLimit {
+						return 0, os.NewSyscallError("recvmmsg", r.errno)
+					}
+					r.fallback = true
+				}
+				return 0, s.packetReadError(e)
+			}
 		}
 		count := 0
 		bytesReady := 0
 		first := r.head
 		for r.head < r.end && count < len(eligible) && left > 0 {
-			if (sink == nil && count >= len(packets)) || (count >= width && (r.gro == nil || r.gro.offset == 0)) {
+			if count >= capacity {
 				break
 			}
-			// Finish the current GRO record. For the physical tunnel,
-			// also keep its already received partner in this handoff if
-			// the whole second record fits. No extra read or wait here.
-			if width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes &&
-				(r.gro == nil || r.gro.offset == 0) {
-				if width != desktopFetchLimit || !r.readyGROPair(first, min(len(packets)-count, left)) {
+			// Cross the ordinary delivery limit only when a whole
+			// pair fits. A short caller, a single datagram, or a third
+			// record still observes the original boundary.
+			full := count >= width || width > desktopKernelReadWidth && r.targetBytes > 0 && bytesReady >= r.targetBytes
+			if full && (r.gro == nil || r.gro.offset == 0) {
+				if !(width == desktopFetchLimit || proxyPair) || !r.readyGROPair(first, min(capacity-count, left)) {
 					break
 				}
 			}
@@ -725,41 +742,18 @@ func (c *desktopConnectedPacket) RouterVPNFixedWriter(ctx context.Context, exact
 	}
 }
 
-var errDesktopSplitSend = errors.New("protected UDP batch needs separate messages")
-
-// The bind reserves a larger inbound vector. If the device uses that
-// capacity for an outgoing group, verify the entire shape before sending
-// any prefix and retain the existing send pressure and grant checks.
+// Validate the full input before sending any prefix. Linux can submit
+// several GSO runs in one sendmmsg call, including runs of different
+// sizes. Each original datagram still has its own scatter descriptor.
 func (p *desktopSocketPacket) sendPhysical(ctx context.Context, raw syscall.RawConn, peer netip.AddrPort, packets [][]byte, offset int, send desktopSendCall) error {
 	if len(packets) > desktopKernelReadWidth {
 		if len(packets) > desktopFetchLimit || offset < 0 {
 			return io.ErrShortBuffer
 		}
-		// One native GSO submission is atomic. Restore the original
-		// physical bind's scatter list without increasing the number of
-		// kernel messages, adding a wait or changing the per-peer budget.
-		whole := p.room != nil && p.room.segment.Load()
-		stride, total := len(packets[0])-offset, 0
-		for i, b := range packets {
-			n := len(b) - offset
-			if n <= 0 || n > 65507 {
+		for _, b := range packets {
+			if n := len(b) - offset; n <= 0 || n > 65507 {
 				return io.ErrShortBuffer
 			}
-			total += n
-			whole = whole && (n == stride || (i == len(packets)-1 && n < stride))
-		}
-		if whole && total <= 65507 {
-			if err := p.sendFixed(ctx, raw, peer, packets, offset, send); err != errDesktopSplitSend {
-				return err
-			}
-		}
-		for len(packets) > desktopKernelReadWidth {
-			// Leave at least two records for the final vector.
-			n := min(desktopKernelReadWidth, len(packets)-2)
-			if err := p.sendFixed(ctx, raw, peer, packets[:n], offset, send); err != nil {
-				return err
-			}
-			packets = packets[n:]
 		}
 	}
 	return p.sendFixed(ctx, raw, peer, packets, offset, send)
@@ -849,9 +843,9 @@ func (w *desktopWriteVector) write(raw syscall.RawConn, first, last int) (int, s
 // message gathers equal-size records and at most one shorter final
 // record. No data is copied or resliced outside the caller's payloads.
 // Each message's Iovlen is the exact number of original datagrams.
-func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment bool) int {
+func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment, reserved bool) int {
 	count, controls := 0, 0
-	for at := first; at < last; {
+	for at := first; at < last && count < len(w.frames); {
 		stride := w.vec[at].Len
 		end, total := at+1, stride
 		if segment {
@@ -867,10 +861,16 @@ func (w *desktopWriteVector) messages(first, last int, nameLen uint32, segment b
 				}
 			}
 		}
-		// Only a single GSO message may use the longer scatter list.
-		// A concurrent writer can disable segmentation during a wait.
-		if last-first > desktopKernelReadWidth && end != last {
-			return 0
+		// The original single GSO run is atomic. A mixed vector may
+		// span more than eight datagrams only on a fresh reservation for
+		// every one. After a partial send or loss of GSO, the next call
+		// starts at the unsent suffix with the ordinary message limit.
+		if at == first && !reserved && end < last {
+			last = min(last, first+desktopKernelReadWidth)
+			end = min(end, last)
+		}
+		if end > at+1 && controls == len(w.control) {
+			break
 		}
 		h := unix.Msghdr{Name: &w.name[0], Namelen: nameLen, Iov: &w.vec[at], Iovlen: uint64(end - at)}
 		if end > at+1 {
@@ -945,11 +945,9 @@ func (p *desktopSocketPacket) sendFixed(ctx context.Context, raw syscall.RawConn
 			}
 		}
 		segment := p.room != nil && p.room.segment.Load()
-		messages := v.messages(pos, len(packets), size, segment)
+		messages := v.messages(pos, len(packets), size, segment, reserved)
 		if messages == 0 {
-			// No message was submitted. Release the reservation and return
-			// to the existing bounded writer, which rechecks every grant.
-			return errDesktopSplitSend
+			return io.ErrNoProgress
 		}
 		sent, errno, err := v.write(raw, 0, messages)
 		runtime.KeepAlive(packets)

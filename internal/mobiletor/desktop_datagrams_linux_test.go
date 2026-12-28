@@ -2421,3 +2421,200 @@ func TestDesktopQUICPathMTU(t *testing.T) {
 		})
 	}
 }
+
+// When two QUIC groups are already queued, the listener has room for
+// both even though a batch of individual datagrams is still limited to
+// eight. The previous read must not strand the second group in Linux.
+func TestDesktopQUICCoalescedGroups(t *testing.T) {
+	for _, name := range []string{"hysteria", "naive-h3"} {
+		t.Run(name, func(t *testing.T) {
+			rx, tx := naiveTestSocket(t), naiveTestSocket(t)
+			peer := tx.LocalAddr().(*net.UDPAddr).AddrPort()
+			c, policy := naiveTestReceiver(t, rx, peer)
+			r := c.packet.ready.(*desktopFixedReader)
+			if r.gro == nil {
+				t.Skip("Linux UDP GRO unavailable")
+			}
+			var sink *desktopNaiveSink
+			var receiver *net.UnixConn
+			if name == "naive-h3" {
+				left, right := naiveLocalPair(t, unix.SOCK_DGRAM)
+				receiver = right
+				raw, err := left.SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				sink = &desktopNaiveSink{pipe: left, raw: raw, live: func() bool { return c.packet.socket.allowed(peer) }}
+			} else {
+				policy.options.NaiveH3UDP = false
+				policy.options.NativeQUICSocket = true
+				r.targetBytes = policy.options.receiveTarget(peer)
+			}
+			var out [desktopFetchLimit][]byte
+			var sizes [desktopFetchLimit]int
+			for i := range out {
+				out[i] = make([]byte, 1452)
+			}
+			const stride = 1376
+			// Train the existing per-peer budget, then queue two complete
+			// groups. The final datagram in each group is intentionally short.
+			send := func(first int) {
+				data := make([]byte, 8*stride-37)
+				for i := range data {
+					data[i] = byte(first + i/stride)
+				}
+				n, _, err := tx.WriteMsgUDP(data, segmentControl(unix.UDP_SEGMENT, 2, stride), rx.LocalAddr().(*net.UDPAddr))
+				if err != nil || n != len(data) {
+					t.Fatal(n, err)
+				}
+			}
+			expect := func(count int) {
+				t.Helper()
+				c.packet.readMu.Lock()
+				n, err := r.deliverReady(t.Context(), c.packet, rx, out[:], sizes[:], sink, desktopKernelReadWidth)
+				c.packet.readMu.Unlock()
+				if err != nil || n != count {
+					t.Fatalf("ready QUIC groups: got %d datagrams, want %d, err %v", n, count, err)
+				}
+				for i := range n {
+					if receiver != nil {
+						sizes[i], err = receiver.Read(out[i])
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					length := stride
+					if i%8 == 7 {
+						length -= 37
+					}
+					if sizes[i] != length || !bytes.Equal(out[i][:length], bytes.Repeat([]byte{byte(i + 1)}, length)) {
+						t.Fatalf("datagram %d changed", i)
+					}
+				}
+			}
+			send(1)
+			expect(8)
+			send(1)
+			send(9)
+			expect(16)
+		})
+	}
+}
+
+// A short datagram terminates its segment, not the entire native write.
+// Exercise the real Linux segmentation and verify every wire boundary.
+func TestFixedReadyMixedSegments(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1", "::1"} {
+		t.Run(addr, func(t *testing.T) {
+			open := func() *net.UDPConn {
+				u, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(addr)})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { u.Close() })
+				if e = u.SetDeadline(time.Now().Add(3 * time.Second)); e != nil {
+					t.Fatal(e)
+				}
+				return u
+			}
+			tx, rx := open(), open()
+			src, dst := tx.LocalAddr().(*net.UDPAddr).AddrPort(), rx.LocalAddr().(*net.UDPAddr).AddrPort()
+			raw, err := tx.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := fixedBurstSocket(t.Context(), new(fixedBurstAuthority), tx, src, dst)
+			defer c.packet.socket.cancel()
+			c.packet.room = &desktopSendRoom{available: func() int { return 24 }}
+			c.packet.room.segment.Store(true)
+			// A short final segment can occur at a record boundary anywhere in
+			// a tunnel read. Every frame retains its existing transport prefix.
+			input := make([][]byte, 24)
+			for i := range input {
+				n := 1408
+				if i == 10 || i == 21 {
+					n = 192
+				}
+				input[i] = bytes.Repeat([]byte{byte(i + 1)}, n+16)
+			}
+			calls := 0
+			err = c.packet.sendPhysical(t.Context(), raw, dst, input, 16, func(fd uintptr, v []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				return desktopSendMMsg(fd, v)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var read [1500]byte
+			for i, frame := range input {
+				n, sender, e := rx.ReadFromUDPAddrPort(read[:])
+				if e != nil || sender != src || !bytes.Equal(read[:n], frame[16:]) {
+					t.Fatalf("bad frame %d: %d %v", i, n, e)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("ready mixed vector split across %d submissions", calls)
+			}
+		})
+	}
+}
+
+func TestFixedMixedSegmentSuffix(t *testing.T) {
+	for _, tc := range []string{"partial", "unsupported", "revoke", "control-capacity", "scalar-prefix"} {
+		t.Run(tc, func(t *testing.T) {
+			peer := netip.MustParseAddrPort("192.0.2.44:12000")
+			p, raw := physicalGSOTestSocket(t, peer, DesktopLinuxSocketOptions{NativePacketTunnel: true})
+			p.room.available = func() int { return 24 }
+			input := make([][]byte, 24)
+			for i := range input {
+				n := 1408
+				if i%8 == 7 || tc == "control-capacity" && i%2 == 1 || tc == "scalar-prefix" && i == 0 {
+					n = 128
+				}
+				input[i] = bytes.Repeat([]byte{byte(i + 1)}, n)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			accepted, calls := 0, 0
+			err := p.sendPhysical(ctx, raw, peer, input, 0, func(_ uintptr, v []desktopFixedMessage) (int, syscall.Errno) {
+				calls++
+				if len(v) > 8 || len(v) == 0 || calls > 5 {
+					t.Fatal("unbounded message vector", len(v), calls)
+				}
+				if calls == 1 && tc != "control-capacity" && len(v) < 3 {
+					t.Fatalf("mixed submission missing suffix: %d", len(v))
+				}
+				if calls == 2 && tc == "unsupported" {
+					return -1, unix.EINVAL
+				}
+				if calls == 1 && tc != "control-capacity" {
+					v = v[:1]
+				}
+				for i := range v {
+					h := v[i].header
+					if tc == "unsupported" && calls > 2 && (h.Iovlen != 1 || h.Control != nil) {
+						t.Fatal("GSO fallback not applied")
+					}
+					for _, b := range unsafe.Slice(h.Iov, h.Iovlen) {
+						if accepted >= len(input) || b.Base != &input[accepted][0] || b.Len != uint64(len(input[accepted])) {
+							t.Fatal("replayed or reordered", accepted)
+						}
+						v[i].size += uint32(b.Len)
+						accepted++
+					}
+				}
+				if tc == "revoke" {
+					cancel()
+				}
+				return len(v), 0
+			})
+			if tc == "revoke" {
+				if !errors.Is(err, net.ErrClosed) || calls != 1 || accepted != 8 {
+					t.Fatal(err, calls, accepted)
+				}
+			} else if err != nil || accepted != len(input) {
+				t.Fatal(err, calls, accepted)
+			}
+		})
+	}
+}

@@ -166,6 +166,45 @@ func TestIntactReverseMapping(t *testing.T) {
 	// A single application request arriving after a merged response
 	// must hand readiness back to the ordinary reader. An ACK or the
 	// server's response tail must keep the active upload/download path.
+	t.Run("short final segment counts toward the same four-packet burst", func(t *testing.T) {
+		for _, tc := range []struct {
+			parts int
+			tail  int
+			want  bool
+		}{
+			{3, 1228, false},
+			{4, 412, true}, // 4096 application bytes at MTU 1280
+			{4, 1228, true},
+		} {
+			device.routervpnBulkRead = false
+			frame, _ := makeFrame(1228, 32, tc.parts, tc.tail, 0x18)
+			if _, err := peer.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			n, err := read(bufs, virtioNetHdrLen, sizes)
+			if err != nil || n != 0 || device.pendingLength != 0 {
+				t.Fatal(n, err)
+			}
+			out := make([]byte, len(frame)+1)
+			m, err := peer.Read(out)
+			if m != len(frame) || err != nil {
+				t.Fatal(m, err)
+			}
+			before, after := split(frame, true), split(out[:m], false)
+			if len(after) != tc.parts || len(before) != tc.parts {
+				t.Fatal("TCP segment count changed")
+			}
+			for i := range before {
+				if !bytes.Equal(before[i], after[i]) {
+					t.Fatal("changed TCP data", i)
+				}
+			}
+			if device.routervpnBulkRead != tc.want {
+				t.Errorf("missed TCP burst of %d segments with tail %d", tc.parts, tc.tail)
+			}
+		}
+	})
+
 	t.Run("request after burst", func(t *testing.T) {
 		if !device.routervpnBulkRead {
 			t.Fatal("merged response did not arm the reader")

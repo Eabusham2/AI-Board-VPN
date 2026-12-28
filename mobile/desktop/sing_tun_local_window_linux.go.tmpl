@@ -574,13 +574,16 @@ func (t *NativeTun) routervpnReadBatch(buffers [][]byte, offset int, sizes []int
 		// transfer. A false wake here can stall the local response even
 		// when the kernel and tunnel have plenty of capacity. Apply the
 		// same four-full-frame rule to the captured packet device.
+		// A TCP proxy returns its GSO frame intact. Its last segment
+		// can be short, so use Linux's actual segment count there.
 		if frameMTU > 0 && len(payload) >= frameMTU && opt.GSOType == GSONone {
 			fullFrames++
 		}
 		// Readers outside the captured desktop path retain their
 		// original packet-count behavior.
 		if (frameMTU == 0 && used >= 3) || fullFrames >= 4 ||
-			opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 && len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) {
+			opt.GSOType == GSOTCPv4 && opt.GSOSize != 0 &&
+				(len(payload) >= int(opt.HdrLen)+4*int(opt.GSOSize) || proxy != nil && gsoSegmentCount(payload, opt) >= 4) {
 			t.routervpnBulkRead = true
 		}
 		if t.routervpnBulkRead && proxy != nil && opt.GSOType == GSONone && proxy.routervpnProxyRequest(payload) {
