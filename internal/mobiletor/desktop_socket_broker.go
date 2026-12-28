@@ -798,6 +798,11 @@ func (s *desktopSocket) finishApply(ctx context.Context, peer *desktopSocketPeer
 		s.stop()
 		return errors.Join(err, errors.New("desktop physical permit has no current complete readback"))
 	}
+	// The independently decoded grant has already matched every field
+	// of this request. Share its immutable string storage so repeated I/O
+	// checks don't have to walk copies of the same identity. Keep the
+	// observed timestamps and revalidate the full grant on each operation.
+	receipt.Grant = request
 	peer.mu.Lock()
 	peer.receipt, peer.valid = receipt, true
 	peer.applying = false

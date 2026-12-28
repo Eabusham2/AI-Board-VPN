@@ -56,43 +56,29 @@ func routervpnLinuxInterfaceIdentityContext(ctx context.Context, expectedIndex i
 	if ctx == nil {
 		return nil, errors.New("native link inventory lost its original caller")
 	}
-	rows, err := linuxDump(ctx, syscall.RTM_GETLINK, syscall.RTM_NEWLINK)
+	data, err := linuxLinkByIndex(ctx, expectedIndex)
 	if err != nil {
 		return nil, err
 	}
-	var result *net.Interface
-	for _, row := range rows {
-		if len(row.Data) < 16 {
-			return nil, errors.New("native TUN link record is truncated")
-		}
-		index := int(int32(binary.LittleEndian.Uint32(row.Data[4:])))
-		if index != expectedIndex {
-			continue
-		}
-		attrs, err := linuxIdentityFields(row.Data[16:], true)
-		if err != nil {
-			return nil, err
-		}
-		name, mtu := attrs[syscall.IFLA_IFNAME], attrs[syscall.IFLA_MTU]
-		if result != nil || len(name) < 2 || name[len(name)-1] != 0 || bytes.IndexByte(name[:len(name)-1], 0) >= 0 || string(name[:len(name)-1]) != expectedName || len(mtu) != 4 {
-			return nil, errors.New("native TUN link lost its original name or MTU")
-		}
-		flags := binary.LittleEndian.Uint32(row.Data[8:])
-		value := &net.Interface{Index: index, Name: expectedName, MTU: int(binary.LittleEndian.Uint32(mtu)), HardwareAddr: net.HardwareAddr(append([]byte(nil), attrs[syscall.IFLA_ADDRESS]...))}
-		for _, mapping := range []struct {
-			native uint32
-			flag   net.Flags
-		}{{syscall.IFF_UP, net.FlagUp}, {syscall.IFF_RUNNING, net.FlagRunning}, {syscall.IFF_BROADCAST, net.FlagBroadcast}, {syscall.IFF_LOOPBACK, net.FlagLoopback}, {syscall.IFF_POINTOPOINT, net.FlagPointToPoint}, {syscall.IFF_MULTICAST, net.FlagMulticast}} {
-			if flags&mapping.native != 0 {
-				value.Flags |= mapping.flag
-			}
-		}
-		result = value
+	attrs, err := linuxIdentityFields(data[16:], true)
+	if err != nil {
+		return nil, err
 	}
-	if result == nil {
-		return nil, errors.New("native TUN interface disappeared")
+	name, mtu := attrs[syscall.IFLA_IFNAME], attrs[syscall.IFLA_MTU]
+	if len(name) < 2 || name[len(name)-1] != 0 || bytes.IndexByte(name[:len(name)-1], 0) >= 0 || string(name[:len(name)-1]) != expectedName || len(mtu) != 4 {
+		return nil, errors.New("native TUN link lost its original name or MTU")
 	}
-	return result, ctx.Err()
+	flags := binary.LittleEndian.Uint32(data[8:])
+	value := &net.Interface{Index: expectedIndex, Name: expectedName, MTU: int(binary.LittleEndian.Uint32(mtu)), HardwareAddr: net.HardwareAddr(append([]byte(nil), attrs[syscall.IFLA_ADDRESS]...))}
+	for _, mapping := range []struct {
+		native uint32
+		flag   net.Flags
+	}{{syscall.IFF_UP, net.FlagUp}, {syscall.IFF_RUNNING, net.FlagRunning}, {syscall.IFF_BROADCAST, net.FlagBroadcast}, {syscall.IFF_LOOPBACK, net.FlagLoopback}, {syscall.IFF_POINTOPOINT, net.FlagPointToPoint}, {syscall.IFF_MULTICAST, net.FlagMulticast}} {
+		if flags&mapping.native != 0 {
+			value.Flags |= mapping.flag
+		}
+	}
+	return value, ctx.Err()
 }
 
 // The selected physical interface can already carry a tentative link-local

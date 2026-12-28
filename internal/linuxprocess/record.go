@@ -37,10 +37,22 @@ type Stat struct {
 	State     byte
 }
 
+// Linux uses canonical, unsigned decimal task identifiers. Validate the
+// original bytes without allocating another decimal string to compare.
+func taskDecimal(field []byte, bits int) (uint64, bool) {
+	if len(field) == 0 || field[0] < '0' || field[0] > '9' || len(field) > 1 && field[0] == '0' {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(string(field), 10, bits)
+	return v, err == nil
+}
+
+var invalidStat = errors.New("Linux process has no bounded native stat identity")
+
 // ParseStat reads only the bounded native identity fields. The executable's
 // comm may contain spaces and parentheses; it is never treated as a path.
 func ParseStat(raw []byte) (Stat, error) {
-	invalid := errors.New("Linux process has no bounded native stat identity")
+	invalid := invalidStat
 	if len(raw) == 0 || len(raw) > 8192 {
 		return Stat{}, invalid
 	}
@@ -48,8 +60,8 @@ func ParseStat(raw []byte) (Stat, error) {
 	if begin < 1 || end <= begin+1 {
 		return Stat{}, invalid
 	}
-	pid, err := strconv.ParseUint(string(raw[:begin]), 10, 31)
-	if err != nil || pid == 0 || strconv.FormatUint(pid, 10) != string(raw[:begin]) {
+	pid, ok := taskDecimal(raw[:begin], 31)
+	if !ok || pid == 0 {
 		return Stat{}, invalid
 	}
 	// Scan the full record to keep the upper bound even after field 22.
@@ -65,14 +77,14 @@ func ParseStat(raw []byte) (Stat, error) {
 			}
 			result.State = field[0]
 		case 1:
-			parent, e := strconv.ParseUint(string(field), 10, 31)
-			if e != nil || strconv.FormatUint(parent, 10) != string(field) {
+			parent, valid := taskDecimal(field, 31)
+			if !valid {
 				return Stat{}, invalid
 			}
 			result.ParentID = int(parent)
 		case 19:
-			start, e := strconv.ParseUint(string(field), 10, 64)
-			if e != nil || start == 0 || strconv.FormatUint(start, 10) != string(field) {
+			start, valid := taskDecimal(field, 64)
+			if !valid || start == 0 {
 				return Stat{}, invalid
 			}
 			result.Start = start

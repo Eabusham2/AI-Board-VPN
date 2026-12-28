@@ -3,12 +3,11 @@
 package linuxprocess
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
-	"strconv"
-	"strings"
 	"syscall"
 )
 
@@ -271,47 +270,89 @@ func statusIdentity(body []byte, processID, procProcessID, parentID int) error {
 	if len(body) == 0 || len(body) > 65536 {
 		return errors.New("Linux process status exceeds its native bound")
 	}
-	wanted := map[string]bool{"Pid": false, "Tgid": false, "PPid": false, "NSpid": false, "NStgid": false, "Uid": false, "Gid": false}
-	for line := range strings.SplitSeq(string(body), "\n") {
-		key, value, found := strings.Cut(line, ":")
-		seen, needed := wanted[key]
-		if !found || !needed {
+	// Inspect a fresh status record on every observation. Slices into the
+	// witness's scratch page are used only within this call.
+	const (
+		pid = 1 << iota
+		tgid
+		ppid
+		nspid
+		nstgid
+		uid
+		gid
+	)
+	seen := 0
+	for line := range bytes.SplitSeq(body, []byte{'\n'}) {
+		key, values, ok := bytes.Cut(line, []byte{':'})
+		if !ok {
 			continue
 		}
-		if seen {
+		var bit int
+		switch string(key) {
+		case "Pid":
+			bit = pid
+		case "Tgid":
+			bit = tgid
+		case "PPid":
+			bit = ppid
+		case "NSpid":
+			bit = nspid
+		case "NStgid":
+			bit = nstgid
+		case "Uid":
+			bit = uid
+		case "Gid":
+			bit = gid
+		default:
+			continue
+		}
+		if seen&bit != 0 {
 			return errors.New("Linux process status repeated a native identity field")
 		}
-		wanted[key] = true
-		fields := strings.Fields(value)
-		switch key {
-		case "Uid", "Gid":
-			if len(fields) != 4 || fields[0] != "0" || fields[1] != "0" || fields[2] != "0" || fields[3] != "0" {
-				return errors.New("Linux process lost its complete privileged credentials")
+		seen |= bit
+		var first, last, count int
+		for field := range bytes.FieldsSeq(values) {
+			value, valid := taskDecimal(field, 31)
+			if !valid || count == 32 {
+				return errors.New("Linux process has an invalid native identity value")
 			}
-		case "NSpid", "NStgid":
-			if len(fields) < 1 || len(fields) > 32 || fields[0] != strconv.Itoa(procProcessID) || fields[len(fields)-1] != strconv.Itoa(processID) {
-				return errors.New("Linux process changed its native PID namespace mapping")
+			if count == 0 {
+				first = int(value)
 			}
-			for _, field := range fields {
-				value, err := strconv.ParseUint(field, 10, 31)
-				if err != nil || value == 0 || strconv.FormatUint(value, 10) != field {
+			count++
+			last = int(value)
+			switch bit {
+			case uid, gid:
+				if value != 0 {
+					return errors.New("Linux process lost its complete privileged credentials")
+				}
+			case nspid, nstgid:
+				if value == 0 {
 					return errors.New("Linux process has an invalid native namespace PID")
 				}
 			}
-		default:
-			want := procProcessID
-			if key == "PPid" {
-				want = parentID
+		}
+		switch bit {
+		case uid, gid:
+			if count != 4 {
+				return errors.New("Linux process lost its complete privileged credentials")
 			}
-			if len(fields) != 1 || fields[0] != strconv.Itoa(want) {
+		case nspid, nstgid:
+			if count == 0 || first != procProcessID || last != processID {
+				return errors.New("Linux process changed its native PID namespace mapping")
+			}
+		default:
+			expected := procProcessID
+			if bit == ppid {
+				expected = parentID
+			}
+			if count != 1 || first != expected {
 				return errors.New("Linux process stat/status disagree about the original task")
 			}
 		}
 	}
-	for _, found := range wanted {
-		if !found {
-			return errors.New("Linux process status omitted a required native identity")
-		}
+	if seen != pid|tgid|ppid|nspid|nstgid|uid|gid {
+		return errors.New("Linux process status omitted a required native identity")
 	}
 	return nil
 }

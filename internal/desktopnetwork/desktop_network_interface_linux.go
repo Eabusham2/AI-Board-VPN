@@ -10,7 +10,16 @@ import (
 )
 
 func interfaceContextNative(ctx context.Context, index int) (*net.Interface, []net.Addr, error) {
-	return linuxInterfaceContext(ctx, index, linuxDump)
+	return linuxInterfaceContext(ctx, index, func(ctx context.Context, request int, response uint16) ([]syscall.NetlinkMessage, error) {
+		if request != syscall.RTM_GETLINK || response != syscall.RTM_NEWLINK {
+			return linuxDump(ctx, request, response)
+		}
+		data, err := linuxLinkByIndex(ctx, index)
+		if err != nil {
+			return nil, err
+		}
+		return []syscall.NetlinkMessage{{Data: data}}, nil
+	})
 }
 
 func linuxInterfaceContext(ctx context.Context, index int, dump func(context.Context, int, uint16) ([]syscall.NetlinkMessage, error)) (*net.Interface, []net.Addr, error) {
