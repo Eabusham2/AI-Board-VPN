@@ -74,11 +74,13 @@ def desktop_flow_patch(raw):
     if hashlib.sha256(raw).hexdigest() != FLOW_SOURCE_SHA256:
         raise ValueError('Pinned desktop flow dispatcher changed')
     patches = (
-        (b'\td.stagePort(flow.nat, raw)\n}', b"""	d.stagePort(flow.nat, raw)
-	if flow.routervpnUpload != nil && len(raw) <= 80 && len(flow.nat.pending) > 8 {
-		flow.routervpnReadyACK(flow.nat.pending)
+        (b'\tparsed, ok := parseForwardPacket(packet)\n',
+         b'''	if d.routervpnMappedTCP.Load() && d.routervpnForwardTCP(packet) {
+		return true
 	}
-}"""),
+	parsed, ok := parseForwardPacket(packet)
+'''),
+        (b'\td.stagePort(flow.nat, raw)\n}', b'\td.routervpnStageForward(flow, raw)\n}'),
         (b'type flowEntry struct {', b'type flowEntry struct {\n\troutervpnFinish routervpnTCPFinish'),
         (b"""			if packet.tcpFlags&header.TCPFlagRst != 0 {
 				d.forwardToPort(flow, packet, raw)
@@ -103,7 +105,7 @@ def desktop_flow_patch(raw):
 	}"""),
         (b'switch r.classifyReturn(packets[0], natList, revMap, headroom, now) {',
          b'switch r.routervpnBatchDecision(packets[0], natList, revMap, headroom, now, r.routervpnSynchronous()) {'),
-        (b'type ForwardDispatcher struct {', b'type ForwardDispatcher struct {\n\troutervpnNextUploadSignal atomic.Int64'),
+        (b'type ForwardDispatcher struct {', b'type ForwardDispatcher struct {\n\troutervpnNextUploadSignal atomic.Int64\n\troutervpnMappedTCP atomic.Bool'),
         (b'type forwardFlow struct {', b'type forwardFlow struct {\n\troutervpnForward, routervpnReverse routervpnTCPDelta\n\troutervpnUpload *routervpnUploadFlight'),
         (b"""		entry.idle = d.flowIdle(flow)
 		entry.deadline = now + int64(entry.idle)
@@ -122,6 +124,7 @@ def desktop_flow_patch(raw):
 		flow.routervpnPrepareTCP()
 		if flight := flow.routervpnUpload; flight != nil {
 			flight.linkDeadline = &d.routervpnNextUploadSignal
+			d.routervpnMappedTCP.Store(true)
 		}
 	}
 	nat.insert(reverseKey, flow)"""),

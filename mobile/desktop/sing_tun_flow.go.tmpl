@@ -455,8 +455,63 @@ func (f *forwardFlow) routervpnReadyACK(batch [][]byte) {
 	batch[0] = ack
 }
 
-// Both callers check the complete IPv4 and TCP header lengths first.
+// Callers separately check the TCP data offset against the complete packet.
 func routervpnSimpleACKPath(v []byte) bool {
 	return len(v) >= 40 && v[0] == 0x45 && v[9] == uint8(header.TCPProtocolNumber) && int(binary.BigEndian.Uint16(v[2:])) == len(v) &&
 		binary.BigEndian.Uint16(v[6:])&0xbfff == 0 && v[32]&0xf == 0 && v[32] >= 0x50
+}
+
+// routervpnForwardTCP handles plain data and ACKs on an existing Linux
+// packet tunnel. The reverse path already works directly on header slices.
+// Look up the full tuple for every packet before changing the caller's
+// buffer. Keep new flows, state transitions and MTU work in Dispatch.
+func (d *ForwardDispatcher) routervpnForwardTCP(raw []byte) bool {
+	if !routervpnSimpleACKPath(raw) || (raw[33] != 0x10 && raw[33] != 0x18) || 20+int(raw[32]>>4)*4 > len(raw) {
+		return false
+	}
+	ip, tcp := header.IPv4(raw), header.TCP(raw[20:])
+	key := flowKey{protocol: uint8(header.TCPProtocolNumber),
+		source:      netip.AddrPortFrom(ip.SourceAddr(), tcp.SourcePort()),
+		destination: netip.AddrPortFrom(ip.DestinationAddr(), tcp.DestinationPort())}
+	d.access.RLock()
+	defer d.access.RUnlock()
+	if d.returnPath.closed.Load() {
+		return false
+	}
+	entry := d.table[key]
+	if entry == nil || entry.action != ActionFlow || entry.routervpnFinish.waiting {
+		return false
+	}
+	flow := entry.flow
+	if flow == nil || flow.dnatAddress || flow.dnatPort || flow.routervpnForward.port == 0 || flow.routervpnUpload == nil || !flow.established.Load() ||
+		flow.closed.Load() || flow.finForward.Load() || flow.finReverse.Load() ||
+		flow.effectiveMTU != 0 && uint32(len(raw)) > flow.effectiveMTU {
+		return false
+	}
+	delta := &flow.routervpnForward
+	if tcp.SourcePort() != delta.port || [4]byte(ip[12:16]) != delta.from {
+		return false
+	}
+	now := d.now()
+	if d.entryExpired(entry, now) {
+		return false
+	}
+	entry.idle = d.flowIdle(flow)
+	entry.deadline = now + int64(entry.idle)
+	if int(tcp.DataOffset()) < len(tcp) {
+		flow.routervpnUpload.sentPacket(ip, tcp, now)
+	}
+	if flow.tracker != nil {
+		flow.tracker.CountForward(len(raw))
+	}
+	delta.replace(ip, tcp, false)
+	d.routervpnStageForward(flow, raw)
+	return true
+}
+
+func (d *ForwardDispatcher) routervpnStageForward(flow *forwardFlow, raw []byte) {
+	d.stagePort(flow.nat, raw)
+	if flow.routervpnUpload != nil && len(raw) <= 80 && len(flow.nat.pending) > 8 {
+		flow.routervpnReadyACK(flow.nat.pending)
+	}
 }

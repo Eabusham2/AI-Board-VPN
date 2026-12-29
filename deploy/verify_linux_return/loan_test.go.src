@@ -575,3 +575,172 @@ func TestRouterVPNLoanBackpressure(t *testing.T) {
 		})
 	}
 }
+
+// The caller uses its own writable packet buffers while waiting in Read.
+// A ready Linux writer should fill them without parking another copy on
+// the output channel. Count pool requests rather than sampling wall time.
+func TestRouterVPNLoanIntoWaitingInput(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux packet handoff")
+	}
+	for _, width := range []int{8, physicalReceiveLimit} {
+		synctest.Test(t, func(t *testing.T) {
+			dev := &nativeTun{Device: new(outputProbeDevice), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+			reader := dev.deviceInput()
+			if e := dev.configuredPadding(32); e != nil {
+				t.Fatal(e)
+			}
+			defer dev.Close()
+			dev.outputWidth.Store(int32(width))
+			copies := 0
+			dev.recycle.New = func() any { copies++; return new([outputPacketSize]byte) }
+			slots := make([][]byte, width)
+			sizes := make([]int, width)
+			packets := make([][]byte, width)
+			for i := range slots {
+				slots[i] = bytes.Repeat([]byte{0xab}, 2048)
+				packets[i] = make([]byte, 52+i)
+				packets[i][0] = 0x45
+				packets[i][45] = byte(i)
+			}
+			type result struct {
+				n   int
+				err error
+			}
+			reply := make(chan result, 1)
+			go func() { n, e := reader.Read(slots, sizes, 48); reply <- result{n, e} }()
+			synctest.Wait()
+			if len(reply) != 0 {
+				t.Fatal("early read")
+			}
+			if e := dev.inject(packets, nil); e != nil {
+				t.Fatal(e)
+			}
+			for _, p := range packets {
+				clear(p)
+			}
+			r := <-reply
+			if r.n != width || r.err != nil || len(dev.output) != 0 {
+				t.Fatal("handoff width", r.n, r.err)
+			}
+			for i, b := range slots {
+				if sizes[i] != 52+i || b[48] != 0x45 || b[48+45] != byte(i) || b[47] != 0xab || b[48+sizes[i]] != 0xab {
+					t.Fatal("incorrect delivered frame", i)
+				}
+			}
+			if copies != 0 {
+				t.Fatalf("waiting engine still queued %d copies", copies)
+			}
+		})
+	}
+}
+func TestRouterVPNLoanWaitingFallback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux packet handoff")
+	}
+	for _, scenario := range []string{"busy", "cancel", "short", "retired", "close", "partial", "empty"} {
+		synctest.Test(t, func(t *testing.T) {
+			dev := &nativeTun{Device: new(outputProbeDevice), output: make(chan []byte, 128), done: make(chan struct{}), configured: make(chan struct{})}
+			reader := dev.deviceInput()
+			if e := dev.configuredPadding(32); e != nil {
+				t.Fatal(e)
+			}
+			defer dev.Close()
+			dev.outputWidth.Store(8)
+			slots := make([][]byte, 8)
+			sizes := make([]int, len(slots))
+			packets := make([][]byte, len(slots))
+			for i := range slots {
+				slots[i] = make([]byte, 2048)
+				packets[i] = make([]byte, 52)
+				packets[i][0] = 0x45
+				packets[i][51] = byte(1 + i)
+			}
+			if scenario == "busy" {
+				if err := dev.inject(packets[:1], nil); err != nil {
+					t.Fatal(err)
+				}
+				packets = packets[1:]
+			}
+			if scenario == "short" {
+				slots[0] = slots[0][:49]
+			}
+			if scenario == "partial" {
+				slots = slots[:3]
+				sizes = sizes[:3]
+			}
+			if scenario == "empty" {
+				packets[0] = nil
+			}
+			type result struct {
+				n   int
+				err error
+			}
+			reply := make(chan result, 1)
+			go func() { n, e := reader.Read(slots, sizes, 48); reply <- result{n, e} }()
+			synctest.Wait()
+			if scenario == "close" {
+				if err := dev.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if got := <-reply; !errors.Is(got.err, net.ErrClosed) {
+					t.Fatal("read survived close")
+				}
+				return
+			}
+			if scenario == "retired" {
+				dev.outputWidth.Store(0)
+			}
+			cancel := make(chan struct{})
+			if scenario == "cancel" {
+				close(cancel)
+			}
+			err := dev.inject(packets, cancel)
+			if scenario == "cancel" {
+				if !errors.Is(err, net.ErrClosed) || len(dev.output) != 0 || len(reply) != 0 {
+					t.Fatal("cancelled write accepted")
+				}
+				dev.Close()
+				if !errors.Is((<-reply).err, net.ErrClosed) {
+					t.Fatal("reader survived close")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := <-reply
+			if scenario == "short" {
+				if first.err == nil || first.n != 0 || len(dev.output) != 7 {
+					t.Fatal("short reader skipped queue")
+				}
+				return
+			}
+			if first.err != nil || first.n < 1 || (scenario == "retired" || scenario == "busy") && first.n != 1 {
+				t.Fatal(scenario, first)
+			}
+			seen := 0
+			if scenario == "empty" {
+				seen = 1
+			}
+			for n := first.n; seen < 8; {
+				for i := 0; i < n; i++ {
+					seen++
+					if sizes[i] != 52 || slots[i][48+51] != byte(seen) {
+						t.Fatal(scenario, "out of order", seen)
+					}
+				}
+				if seen == 8 {
+					break
+				}
+				if len(dev.output) == 0 {
+					t.Fatal("lost suffix", scenario)
+				}
+				n, err = reader.Read(slots, sizes, 48)
+				if err != nil || n == 0 {
+					t.Fatal(scenario, err)
+				}
+			}
+		})
+	}
+}

@@ -965,3 +965,143 @@ func TestDesktopIndependentACK(t *testing.T) {
 		})
 	}
 }
+
+type desktopForwardCounts struct {
+	FlowTracker
+	bytes int
+}
+
+func (t *desktopForwardCounts) CountForward(n int) { t.bytes += n }
+
+func desktopForwardFixture() (*ForwardDispatcher, *flowEntry, *desktopForwardCounts, []byte) {
+	client := netip.MustParseAddrPort("172.29.94.1:44141")
+	mapped := netip.MustParseAddrPort("10.0.0.2:49985")
+	request := tcpFlowFrame(client, false)
+	request[32] = 0xa0 // complete ACK with twenty bytes of options
+	parsed, _ := parseForwardPacket(request)
+	key := parsed.flowKey()
+	d := NewForwardDispatcher(nil, nil, nil, 0, 0)
+	d.epoch = time.Now().Add(-time.Second)
+	tracker := &desktopForwardCounts{}
+	flow := &forwardFlow{protocol: 6, nat: newPortNAT(nil), tracker: tracker, clientAddress: client.Addr(), clientSelector: client.Port(), reverseKey: flowKey{protocol: 6, source: key.destination, destination: mapped}, effectiveMTU: 1360}
+	flow.forwardRule = rewriteRule{sourceAddress: addrToTCPIP(mapped.Addr()), sourcePort: mapped.Port(), rewriteSourcePort: true}
+	flow.established.Store(true)
+	flow.routervpnPrepareTCP()
+	flow.routervpnUpload.linkDeadline = &d.routervpnNextUploadSignal
+	d.routervpnMappedTCP.Store(true)
+	entry := &flowEntry{action: ActionFlow, flow: flow, idle: time.Minute, deadline: int64(time.Minute)}
+	d.table[key] = entry
+	return d, entry, tracker, request
+}
+func TestDesktopMappedForward(t *testing.T) {
+	d, entry, tracker, raw := desktopForwardFixture()
+	saved := bytes.Clone(raw)
+	expected := bytes.Clone(raw)
+	p, ok := parseForwardPacket(expected)
+	if !ok {
+		t.Fatal("ACK fixture")
+	}
+	applyRewrite(&p, &entry.flow.forwardRule)
+	send := func() {
+		copy(raw, saved)
+		entry.flow.nat.pending = entry.flow.nat.pending[:0]
+		d.activeNATs = d.activeNATs[:0]
+		if !d.Dispatch(raw) || len(entry.flow.nat.pending) != 1 || len(d.activeNATs) != 1 {
+			t.Fatal("mapped packet was not staged exactly once")
+		}
+	}
+	send()
+	if !bytes.Equal(expected, raw) || tracker.bytes != len(raw) {
+		t.Fatal("mapped ACK translation or accounting changed")
+	}
+	if count := testing.AllocsPerRun(500, send); count != 0 {
+		t.Fatalf("mapped ACK allocated %.1f objects per packet", count)
+	}
+}
+
+func TestDesktopMappedForwardBounds(t *testing.T) {
+	for _, size := range []int{40, 52, 60, 61, 512, 1360} {
+		for _, flag := range []byte{0x10, 0x18} {
+			d, e, c, original := desktopForwardFixture()
+			frame := make([]byte, size)
+			copy(frame, original)
+			binary.BigEndian.PutUint16(frame[2:], uint16(size))
+			frame[32], frame[33] = byte(min(size-20, 32)/4)<<4, flag
+			for i := 40; i < size; i++ {
+				frame[i] = byte(i)
+			}
+			frame[1] = 2
+			reference := bytes.Clone(frame)
+			p, ok := parseForwardPacket(reference)
+			if !ok {
+				t.Fatal("reference packet")
+			}
+			d.rewriteForward(e.flow, &p)
+			if !d.routervpnForwardTCP(frame) || c.bytes != size || len(e.flow.nat.pending) != 1 || !bytes.Equal(frame, reference) || !bytes.Equal(e.flow.nat.pending[0], reference) || e.deadline <= d.now() {
+				t.Fatal("different established packet", size, flag)
+			}
+			if size > 52 && e.flow.routervpnUpload.sent == 0 {
+				t.Fatal("missing upload observation")
+			}
+		}
+	}
+	for _, key := range []string{"closed", "deadline", "released", "SYN", "FIN", "reset", "options", "fragment", "short", "offset", "tuple", "alias", "oversized", "pending", "control", "pass", "terminal", "dnat", "unmapped", "wrong-ip", "wrong-port", "udp", "ipv6", "length", "establishing"} {
+		d, e, c, raw := desktopForwardFixture()
+		switch key {
+		case "closed":
+			d.returnPath.closed.Store(true)
+		case "deadline":
+			e.deadline = -1
+		case "released":
+			e.flow.closed.Store(true)
+		case "SYN":
+			raw[33] = 2
+		case "FIN":
+			raw[33] = 0x11
+		case "reset":
+			raw[33] = 0x14
+		case "options":
+			raw[0] = 0x46
+		case "fragment":
+			raw[6] = 0x20
+		case "short":
+			raw = raw[:32]
+		case "offset":
+			raw[32] = 0xf0
+		case "tuple":
+			raw[23]++
+		case "alias":
+			raw[16]++
+		case "oversized":
+			e.flow.effectiveMTU = 55
+		case "pending":
+			e.routervpnFinish.waiting = true
+		case "control":
+			raw[33] = 0x50
+		case "pass":
+			e.action = ActionAccept
+		case "terminal":
+			e.flow.finReverse.Store(true)
+		case "dnat":
+			e.flow.dnatPort = true
+		case "unmapped":
+			e.flow.routervpnUpload = nil
+		case "wrong-ip":
+			e.flow.routervpnForward.from[2]++
+		case "wrong-port":
+			e.flow.routervpnForward.port++
+		case "udp":
+			raw[9] = 17
+		case "ipv6":
+			raw[0] = 0x60
+		case "length":
+			raw[3]--
+		case "establishing":
+			e.flow.established.Store(false)
+		}
+		original := bytes.Clone(raw)
+		if d.routervpnForwardTCP(raw) || c.bytes != 0 || len(e.flow.nat.pending) > 0 || !bytes.Equal(raw, original) {
+			t.Fatal("must leave the original dispatcher in charge", key)
+		}
+	}
+}

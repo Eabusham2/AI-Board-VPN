@@ -20,6 +20,7 @@ type nativeTun struct {
 	wg.Device
 	events          chan awgtun.Event
 	output          chan []byte
+	input           atomic.Pointer[awgInputBridge]
 	recycle         sync.Pool
 	done            chan struct{}
 	once            sync.Once
@@ -166,10 +167,11 @@ func (t *nativeTun) Read(buffers [][]byte, sizes []int, offset int) (int, error)
 	for i := 0; i < limit; i++ {
 		var packet []byte
 		if i == 0 {
-			select {
-			case <-t.done:
-				return 0, net.ErrClosed
-			case packet = <-t.output:
+			var delivered int
+			var err error
+			packet, delivered, err = t.firstOutput(buffers, sizes, offset)
+			if delivered > 0 || err != nil {
+				return delivered, err
 			}
 			// The engine starts reading before the bind opens. The exact
 			// writer can also retire while this read is waiting. Sample its
@@ -355,6 +357,87 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 	return len(buffers), nil
 }
 
+// A Linux engine can be waiting with writable message buffers while the
+// packet dispatcher already has a complete group. Pass only that waiting
+// read to the producer. The offer is unbuffered. A busy reader, an older
+// queued packet or a scalar bind continues to use the existing FIFO.
+type awgInputOffer struct {
+	buffers [][]byte
+	sizes   []int
+	offset  int
+}
+type awgInputBridge struct {
+	waiting atomic.Bool
+	offer   chan awgInputOffer
+	filled  chan int
+}
+
+// firstOutput waits for the same first packet as Read. Only a reader
+// already parked at this boundary can lend its private storage. Once an
+// offer is accepted, join that one synchronous copy even during Close.
+func (t *nativeTun) firstOutput(buffers [][]byte, sizes []int, offset int) ([]byte, int, error) {
+	if bridge := t.input.Load(); bridge != nil && len(buffers) > 1 && len(t.output) == 0 &&
+		t.outputWidth.Load() > 1 && bridge.waiting.CompareAndSwap(false, true) {
+		defer bridge.waiting.Store(false)
+		select {
+		case <-t.done:
+			return nil, 0, net.ErrClosed
+		case packet := <-t.output:
+			return packet, 0, nil
+		case bridge.offer <- awgInputOffer{buffers: buffers, sizes: sizes, offset: offset}:
+			if n := <-bridge.filled; n > 0 {
+				return nil, n, nil
+			}
+			// A width change or a short buffer left the data with the
+			// producer. Follow the ordinary FIFO and error handling below.
+		}
+	}
+	select {
+	case <-t.done:
+		return nil, 0, net.ErrClosed
+	case packet := <-t.output:
+		return packet, 0, nil
+	}
+}
+
+// The publisher holds publish and never waits for a reader. Accepting an
+// offer pins the reader's buffers until filled, including during Close.
+// Only the selected reader can own the single completion slot.
+func (t *nativeTun) fillWaiting(packets [][]byte, cancelled <-chan struct{}) (int, error) {
+	bridge := t.input.Load()
+	if bridge == nil || len(t.output) != 0 || !bridge.waiting.Load() {
+		return 0, nil
+	}
+	select {
+	case read := <-bridge.offer:
+		select {
+		case <-t.done:
+			bridge.filled <- 0
+			return 0, net.ErrClosed
+		case <-cancelled:
+			bridge.filled <- 0
+			return 0, net.ErrClosed
+		default:
+		}
+		// The bind can retire while its reader is waiting. Recheck the live
+		// limit and leave any non-fitting suffix for the ordinary queue.
+		limit := min(len(packets), len(read.buffers), int(t.outputWidth.Load()))
+		n := 0
+		for n < limit {
+			packet := packets[n]
+			if len(packet) == 0 || read.offset > len(read.buffers[n]) || len(packet) > len(read.buffers[n])-read.offset {
+				break
+			}
+			read.sizes[n] = copy(read.buffers[n][read.offset:], packet)
+			n++
+		}
+		bridge.filled <- n
+		return n, nil
+	default:
+		return 0, nil
+	}
+}
+
 // Publish only packets that arrived together. A blocked consumer can
 // receive the head immediately, but it must see the already supplied
 // suffix before deciding that a burst ended. Never wait for queue space
@@ -362,6 +445,9 @@ func (t *nativeTun) Write(buffers [][]byte, offset int) (int, error) {
 func (t *nativeTun) tryOutputGroup(packets [][]byte, cancelled <-chan struct{}) (int, error) {
 	t.publish.Lock()
 	defer t.publish.Unlock()
+	if n, err := t.fillWaiting(packets, cancelled); n != 0 || err != nil {
+		return n, err
+	}
 	for i, b := range packets {
 		if len(b) == 0 {
 			continue
@@ -542,6 +628,7 @@ type awgReceiveOwner struct{ *nativeTun }
 
 func (t *nativeTun) deviceInput() awgtun.Device {
 	if runtime.GOOS == "linux" {
+		t.input.CompareAndSwap(nil, &awgInputBridge{offer: make(chan awgInputOffer), filled: make(chan int, 1)})
 		return &awgReceiveOwner{t}
 	}
 	return t

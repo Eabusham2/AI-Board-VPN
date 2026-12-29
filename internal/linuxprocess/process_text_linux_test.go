@@ -4,6 +4,7 @@ package linuxprocess
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -79,5 +80,83 @@ func TestLiveStatBoundaries(t *testing.T) {
 		if statusIdentity([]byte(v), 7, 302, 1) == nil {
 			t.Fatal("invalid ownership accepted")
 		}
+	}
+}
+
+func TestRepeatedProcessReadback(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("privileged native owner")
+	}
+	w, err := CaptureSelf(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close(t.Context())
+	before, err := w.Current(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.ProcessID != os.Getpid() {
+		t.Fatal("wrong process")
+	}
+	// Repeated checks must read the live task. Never substitute a saved
+	// observation after a cancelled check or a lost namespace witness.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = w.Current(ctx); err == nil {
+		t.Fatal("cancelled check passed")
+	}
+	for range 10 {
+		got, e := w.Current(t.Context())
+		if e != nil || got != before {
+			t.Fatal("live process changed", e)
+		}
+	}
+	if _, err = w.text("status", 1, w.scratch[:]); err == nil {
+		t.Fatal("truncated status")
+	}
+	if _, err = w.text("ns/net", 4096, w.scratch[:]); err == nil {
+		t.Fatal("followed task link as text")
+	}
+	if _, err = w.text("../status", 4096, w.scratch[:]); err == nil {
+		t.Fatal("non-task path")
+	}
+	original := w.network
+	w.network = w.namespace
+	_, err = w.Current(t.Context())
+	w.network = original
+	if err == nil {
+		t.Fatal("replaced namespace was not detected")
+	}
+	if _, err = w.Current(t.Context()); err == nil {
+		t.Fatal("revoked witness revived")
+	}
+}
+
+func TestTemporaryTaskFiles(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("privileged native owner")
+	}
+	w, e := CaptureSelf(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer w.Close(t.Context())
+	before, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Directory and long-lived files retain their owners. A short stat read
+	// needs only the checked descriptor and the witness's bounded scratch.
+	if allocs := testing.AllocsPerRun(64, func() {
+		if _, e := w.text("stat", 8192, w.scratch[:]); e != nil {
+			t.Fatal(e)
+		}
+	}); allocs > 2 {
+		t.Fatalf("temporary task file wrappers allocated %.1f objects", allocs)
+	}
+	after, err := os.ReadDir("/proc/self/fd")
+	if err != nil || len(after) > len(before) {
+		t.Fatal("temporary task file leaked", err)
 	}
 }

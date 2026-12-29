@@ -172,18 +172,18 @@ func checkProcFilesystem(file *os.File) error {
 
 // Only constant kernel task entries reach this helper. exe/ns are intentional
 // proc magic links; user-supplied paths and filenames never reach openat.
-func (w *Witness) open(name string, nofollow bool) (*os.File, error) {
+func (w *Witness) openTaskFD(name string, nofollow bool) (int, error) {
 	switch name {
 	case "stat", "status", "fdinfo":
 		if !nofollow {
-			return nil, errors.New("Linux process text read requires a fixed native entry")
+			return -1, errors.New("Linux process text read requires a fixed native entry")
 		}
 	case "exe", "ns/net", "ns/pid":
 		if nofollow {
-			return nil, errors.New("Linux process object read requires its kernel link")
+			return -1, errors.New("Linux process object read requires its kernel link")
 		}
 	default:
-		return nil, errors.New("Linux process cannot open an arbitrary task path")
+		return -1, errors.New("Linux process cannot open an arbitrary task path")
 	}
 	flags := syscall.O_RDONLY | syscall.O_CLOEXEC
 	if nofollow {
@@ -194,13 +194,24 @@ func (w *Witness) open(name string, nofollow bool) (*os.File, error) {
 	}
 	raw, err := w.directory.SyscallConn()
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
 	fd := -1
 	var nativeErr error
 	err = raw.Control(func(parent uintptr) { fd, nativeErr = syscall.Openat(int(parent), name, flags, 0) })
 	if err != nil || nativeErr != nil {
-		return nil, errors.Join(err, nativeErr)
+		return -1, errors.Join(err, nativeErr)
+	}
+	return fd, nil
+}
+
+// Only descriptors retained beyond an immediate read or fstat need an
+// os.File and its poller and finalizer. Both paths open the same fixed
+// entries relative to the same live directory, with the original flags.
+func (w *Witness) open(name string, nofollow bool) (*os.File, error) {
+	fd, err := w.openTaskFD(name, nofollow)
+	if err != nil {
+		return nil, err
 	}
 	return os.NewFile(uintptr(fd), "retained-linux-process-"+name), nil
 }
@@ -220,7 +231,7 @@ func readBounded(file *os.File, maximum int) ([]byte, error) {
 // namespace checks. The normal stat and status records fit in one page.
 // Use the same storage for successive observations in this call only.
 // Keep the original maximum plus a byte to detect oversized records.
-func readProcessText(file *os.File, storage []byte, maximum int) ([]byte, error) {
+func readProcessText(file io.Reader, storage []byte, maximum int) ([]byte, error) {
 	if file == nil || maximum < 1 || maximum > 65536 {
 		return nil, errors.New("invalid Linux process text source")
 	}
@@ -242,13 +253,54 @@ func readProcessText(file *os.File, storage []byte, maximum int) ([]byte, error)
 	}
 }
 
+// A task text descriptor is private to one synchronous bounded read.
+type taskTextFD int
+
+func (fd taskTextFD) Read(p []byte) (int, error) {
+	for {
+		n, err := syscall.Read(int(fd), p)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, io.EOF
+		}
+		return n, nil
+	}
+}
+
 func (w *Witness) text(name string, maximum int, storage []byte) ([]byte, error) {
-	file, err := w.open(name, true)
+	fd, err := w.openTaskFD(name, true)
 	if err != nil {
 		return nil, err
 	}
-	body, readErr := readProcessText(file, storage, maximum)
-	return body, errors.Join(readErr, file.Close())
+	body, readErr := readProcessText(taskTextFD(fd), storage, maximum)
+	return body, errors.Join(readErr, syscall.Close(fd))
+}
+
+// Reopen and compare the live entry on each observation. A Linux
+// os.SameFile check compares the device and inode. The retained file's
+// full identity, seals and link count are still checked by the caller.
+func (w *Witness) sameTaskObject(name string, expected Object) error {
+	fd, err := w.openTaskFD(name, false)
+	if err != nil {
+		return err
+	}
+	var actual syscall.Stat_t
+	for {
+		err = syscall.Fstat(fd, &actual)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	closeErr := syscall.Close(fd)
+	if err != nil || closeErr != nil || uint64(actual.Dev) != expected.Device || actual.Ino != expected.Inode {
+		return errors.Join(err, closeErr, errors.New("Linux process changed its retained executable or namespace"))
+	}
+	return nil
 }
 
 func ReadBootID() (string, error) {
@@ -405,14 +457,8 @@ func (w *Witness) read(processID int) (Observation, error) {
 		if err != nil {
 			return Observation{}, err
 		}
-		actual, err := w.open(native.name, false)
-		if err != nil {
+		if err := w.sameTaskObject(native.name, *native.out); err != nil {
 			return Observation{}, err
-		}
-		current, statErr := actual.Stat()
-		closeErr := actual.Close()
-		if statErr != nil || closeErr != nil || !os.SameFile(original, current) {
-			return Observation{}, errors.Join(statErr, closeErr, errors.New("Linux process changed its retained executable or namespace"))
 		}
 		if native.name == "exe" {
 			st, ok := original.Sys().(*syscall.Stat_t)
