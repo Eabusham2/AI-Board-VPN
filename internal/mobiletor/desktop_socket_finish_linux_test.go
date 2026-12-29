@@ -343,3 +343,35 @@ func TestTCPPortChoice(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxBurstBeforeFinalWriteACK(t *testing.T) {
+	const now int64 = 10000
+	ack := DesktopSocketReceipt{ObservedAt: now, ExpiresAt: now + 7000}
+	flight := unix.TCPInfo{State: desktopTCPEstablished, Bytes_received: 2 << 20, Unacked: 1, Rtt: 1800}
+	if got := desktopBurstWait(&flight, &ack, now); got != 4 {
+		t.Fatalf("last ACK cannot arrive in time: %d", got)
+	}
+	// Readiness may be checked even with one segment in flight. Final
+	// shutdown must still preserve outstanding writes (TestLinuxFinishOrder).
+	for _, edit := range []func(*unix.TCPInfo){
+		func(i *unix.TCPInfo) { i.State = 8 },
+		func(i *unix.TCPInfo) { i.Unacked = 2 },
+		func(i *unix.TCPInfo) { i.Notsent_bytes = 1 },
+		func(i *unix.TCPInfo) { i.Bytes_received = 512 },
+		func(i *unix.TCPInfo) { i.Last_data_recv = 101 },
+	} {
+		info := flight
+		edit(&info)
+		if desktopBurstWait(&info, &ack, now) != 0 {
+			t.Fatal("ineligible stream extended")
+		}
+	}
+	flight.Rtt = ^uint32(0)
+	if got := desktopBurstWait(&flight, &ack, now); got != 10 {
+		t.Fatal(got)
+	}
+	ack.ExpiresAt = now + 11
+	if desktopBurstWait(&flight, &ack, now) != 0 || desktopBurstWait(&flight, &ack, now-1) != 0 {
+		t.Fatal("unverified wait")
+	}
+}

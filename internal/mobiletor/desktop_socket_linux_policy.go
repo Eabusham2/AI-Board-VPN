@@ -679,27 +679,50 @@ func desktopLinuxAvailablePort(span, minimum, reserved string) uint16 {
 }
 
 // A reader that just drained a large response may stop between segments.
-// Check for another readable edge after the consumer has gone away. Never
+// Check for a final response or acknowledgment after the consumer exits. Never
 // read payload, write data, renew the permit or extend its lifetime here.
 // Do this once at final close only, never between reads on an active stream.
 func desktopCheckTCPBurst(fd int, receipt *DesktopSocketReceipt) {
 	unread, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
-	if err != nil || unread != 0 {
+	if err != nil {
 		return
 	}
 	info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO)
-	if err != nil || !desktopRecentTCPReply(info) || info.State != desktopTCPEstablished || info.Unacked != 0 || info.Notsent_bytes != 0 {
+	if err != nil {
 		return
 	}
-	// Allow up to two measured round trips, capped at 10 ms. Leave room
-	// for a fresh lease check even when the kernel rounds the timeout up.
-	timeout := min(10, max(1, int((2*uint64(info.Rtt)+999)/1000)))
-	now := time.Now().UnixMilli()
-	if !receipt.freshAt(now) || !receipt.freshAt(now+int64(timeout)+1) {
+	timeout := desktopBurstWait(info, receipt, time.Now().UnixMilli())
+	if timeout == 0 {
 		return
 	}
-	events := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	event := int16(unix.POLLIN)
+	if info.Unacked == 1 {
+		// Already queued bytes can predate the last write. POLLIN could
+		// return immediately without its ACK. Wait only for this short
+		// acknowledgment window or an earlier peer close, whichever comes
+		// first. Never delay an unsent write or a multi-segment upload.
+		event = unix.POLLRDHUP
+	} else if unread > 0 {
+		return
+	}
+	events := [1]unix.PollFd{{Fd: int32(fd), Events: event}}
 	_, _ = unix.Poll(events[:], timeout)
+}
+
+func desktopBurstWait(info *unix.TCPInfo, receipt *DesktopSocketReceipt, now int64) int {
+	// A final short write can be acknowledged by the next response segment.
+	// Permit that one segment to arrive. The separate termination check still
+	// requires zero outstanding bytes after the wait.
+	if !desktopRecentTCPReply(info) || info.State != desktopTCPEstablished || info.Unacked > 1 || info.Notsent_bytes != 0 {
+		return 0
+	}
+	// Keep the readiness budget within the current permit. Account for
+	// timer granularity on short local RTTs and cap it on slow links.
+	timeout := min(10, max(2, int((2*uint64(info.Rtt)+999)/1000)))
+	if !receipt.freshAt(now) || !receipt.freshAt(now+int64(timeout)+1) {
+		return 0
+	}
+	return timeout
 }
 
 const desktopTCPEstablished = 1 // Linux TCP_ESTABLISHED
