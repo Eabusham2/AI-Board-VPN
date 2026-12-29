@@ -4,10 +4,12 @@ package mobiletor
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -615,11 +618,122 @@ func (p *DesktopLinuxSocketPolicy) Grant(ctx context.Context, g DesktopSocketGra
 	return reply.Receipt, err
 }
 
+// A socket assigned a port by bind(0) can lose its local port as soon
+// as Linux disconnects TCP, even while the guardian retains the descriptor.
+// For protected node connections prefer an explicit ephemeral port. There
+// is a single bind attempt and no change to system or firewall settings.
+// A collision or an unavailable range keeps the ordinary kernel allocation.
+func (p *DesktopLinuxSocketPolicy) bindNodeTCP(raw syscall.RawConn, addr netip.Addr) (*desktopSocketKeeper, netip.AddrPort, error) {
+	if p != nil && p.nft != nil && !p.options.HostProtectionOff && p.nft.TableName == desktopLinuxNodeTable(p.capture) && p.Current(p.capture, p.owner) {
+		if port := desktopLinuxEphemeralPort(); port != 0 {
+			k, local, err := desktopSocketBindTCPPort(raw, addr, port)
+			if err == nil || k != nil || local.IsValid() || !(errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
+				return k, local, err
+			}
+		}
+	}
+	return desktopSocketBindTCP(raw, addr)
+}
+
+func desktopLinuxEphemeralPort() uint16 {
+	const path = "/proc/sys/net/ipv4/"
+	raw, e := os.ReadFile(path + "ip_local_port_range")
+	if e != nil {
+		return 0
+	}
+	reserved, e := os.ReadFile(path + "ip_local_reserved_ports")
+	if e != nil {
+		return 0
+	}
+	minimum, e := os.ReadFile(path + "ip_unprivileged_port_start")
+	if e != nil {
+		return 0
+	}
+	return desktopLinuxAvailablePort(string(raw), string(minimum), string(reserved))
+}
+
+// Never select a privileged port or take over a custom allocation policy.
+// A restricted range or an administrator's reservations keep bind(0).
+func desktopLinuxAvailablePort(span, minimum, reserved string) uint16 {
+	if strings.TrimSpace(reserved) != "" {
+		return 0
+	}
+	bounds := strings.Fields(span)
+	if len(bounds) != 2 {
+		return 0
+	}
+	start, ea := strconv.ParseUint(bounds[0], 10, 16)
+	end, eb := strconv.ParseUint(bounds[1], 10, 16)
+	if ea != nil || eb != nil || start < 1024 || end < start+4095 {
+		return 0
+	}
+	free, e := strconv.ParseUint(strings.TrimSpace(minimum), 10, 16)
+	if e != nil || start < free {
+		return 0
+	}
+	n, e := rand.Int(rand.Reader, big.NewInt(int64(end-start+1)))
+	if e != nil {
+		return 0
+	}
+	return uint16(start + n.Uint64())
+}
+
+// Only final, joined shutdown can reach this code. For a cancelled bulk
+// download Linux normally tells the sender to stop when it discards unread
+// data. The retained guardian file delays that notification past revoke.
+// Never interrupt a write, a drained reply or an ordinary half-close.
+func desktopEndUnreadTCP(fd int, k *desktopSocketKeeper, local netip.AddrPort) bool {
+	if k == nil || k.file == nil || k.fixedTCP != local || !local.IsValid() || local.Port() == 0 {
+		return false
+	}
+	// Leave short control messages and ordinary half-closes alone.
+	const bulkReply = 16 << 10
+	const established = 1 // Linux TCP_ESTABLISHED
+	unread, e := unix.IoctlGetInt(fd, unix.TIOCINQ)
+	if e != nil || unread < bulkReply {
+		return false
+	}
+	pending, e := unix.IoctlGetInt(fd, unix.TIOCOUTQ)
+	if e != nil || pending != 0 {
+		return false
+	}
+	info, e := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO)
+	if e != nil || info.State != established || info.Unacked != 0 || info.Notsent_bytes != 0 {
+		return false
+	}
+	ctrl, e := k.file.SyscallConn()
+	if e != nil {
+		return false
+	}
+	var owned, original syscall.Stat_t
+	if syscall.Fstat(fd, &original) != nil || original.Ino == 0 {
+		return false
+	}
+	var ended bool
+	err := ctrl.Control(func(held uintptr) {
+		if int(held) == fd || syscall.Fstat(int(held), &owned) != nil || owned.Dev != original.Dev || owned.Ino != original.Ino {
+			return
+		}
+		for _, opt := range []int{unix.SO_REUSEADDR, unix.SO_REUSEPORT} {
+			v, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, opt)
+			if err != nil || v != 0 {
+				return
+			}
+		}
+		// End this socket's connection without releasing the retained bind.
+		// The same permission is still revoked and verified by the original owner.
+		addr := unix.RawSockaddr{Family: unix.AF_UNSPEC}
+		_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&addr)), unsafe.Sizeof(addr))
+		ended = errno == 0
+	})
+	return err == nil && ended
+}
+
 // The guardian retains a duplicate of the TCP descriptor until the port
 // is no longer permitted. Closing the final handle may then be too late
-// for the server to receive a FIN. End the write side before revocation,
+// for the server to receive a close. Notify it before revocation,
 // without a new write, a wait for the peer, or a change to the firewall.
-func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSocketGrant) {
+func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSocketGrant, keeper *desktopSocketKeeper) {
 	c, ok := conn.(*desktopImportedTCP)
 	if !ok || c == nil || c.TCPConn == nil || c.remote != g.Remote || g.Network != "tcp" || g.Application ||
 		g.Sequence == 0 || g.Binding.InterfaceName == "" || g.Local.Addr() != g.Binding.LocalAddress ||
@@ -644,6 +758,10 @@ func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSoc
 		}
 		device, e := desktopLinuxBoundDevice(fd)
 		if e != nil || device != g.Binding.InterfaceName {
+			return
+		}
+		if p.nft != nil && p.nft.TableName == desktopLinuxNodeTable(p.capture) &&
+			p.Current(g.Capture, g.Binding.Owner) && desktopEndUnreadTCP(fd, keeper, local) {
 			return
 		}
 		// This hint can race with peer closure. Even if it fails we still

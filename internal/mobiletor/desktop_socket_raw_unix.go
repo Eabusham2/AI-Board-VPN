@@ -14,9 +14,10 @@ import (
 )
 
 type desktopSocketKeeper struct {
-	file *os.File
-	once sync.Once
-	err  error
+	fixedTCP netip.AddrPort // Set only by an explicit nonzero bind on this very socket.
+	file     *os.File
+	once     sync.Once
+	err      error
 }
 
 func (k *desktopSocketKeeper) Close() error {
@@ -84,6 +85,10 @@ func desktopSocketDuplicate(fd int) (*desktopSocketKeeper, error) {
 }
 
 func desktopSocketBindTCP(raw syscall.RawConn, address netip.Addr) (*desktopSocketKeeper, netip.AddrPort, error) {
+	return desktopSocketBindTCPPort(raw, address, 0)
+}
+
+func desktopSocketBindTCPPort(raw syscall.RawConn, address netip.Addr, port uint16) (*desktopSocketKeeper, netip.AddrPort, error) {
 	var keeper *desktopSocketKeeper
 	var local netip.AddrPort
 	var result error
@@ -94,9 +99,9 @@ func desktopSocketBindTCP(raw syscall.RawConn, address netip.Addr) (*desktopSock
 		}
 		var target syscall.Sockaddr
 		if address.Is4() {
-			target = &syscall.SockaddrInet4{Addr: address.As4()}
+			target = &syscall.SockaddrInet4{Addr: address.As4(), Port: int(port)}
 		} else {
-			target = &syscall.SockaddrInet6{Addr: address.As16()}
+			target = &syscall.SockaddrInet6{Addr: address.As16(), Port: int(port)}
 		}
 		if result = syscall.Bind(fd, target); result != nil {
 			return
@@ -105,7 +110,14 @@ func desktopSocketBindTCP(raw syscall.RawConn, address netip.Addr) (*desktopSock
 		if result != nil {
 			return
 		}
+		if port != 0 && (local.Addr() != address || local.Port() != port) {
+			result = errors.New("retained TCP bind differs from the selected local tuple")
+			return
+		}
 		keeper, result = desktopSocketDuplicate(fd)
+		if result == nil && port != 0 {
+			keeper.fixedTCP = local
+		}
 	})
 	return keeper, local, errors.Join(err, result)
 }

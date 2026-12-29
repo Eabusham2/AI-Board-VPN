@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type linuxStopProbe struct {
@@ -20,6 +22,7 @@ type linuxStopProbe struct {
 	file             *os.File
 	expected         DesktopSocketGrant
 	notices, revokes int
+	reset            bool
 	retained         bool
 	failure          error
 }
@@ -34,7 +37,22 @@ func (p *linuxStopProbe) Revoke(ctx context.Context, g DesktopSocketGrant) error
 	}
 	var b [16]byte
 	n, e := p.peer.Read(b[:])
-	if e == io.EOF && n == 0 {
+	if errors.Is(e, syscall.ECONNRESET) && n == 0 {
+		p.reset = true
+		// A disconnected descriptor can still report the old address.
+		// Check real port exclusion while the permission remains installed.
+		network := "tcp4"
+		if g.Local.Addr().Is6() {
+			network = "tcp6"
+		}
+		duplicate, err := net.ListenTCP(network, net.TCPAddrFromAddrPort(g.Local))
+		if duplicate != nil {
+			duplicate.Close()
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			p.failure = errors.New("early TCP port release")
+		}
+	} else if e == io.EOF && n == 0 {
 		p.notices++
 	} else if !errors.Is(e, os.ErrDeadlineExceeded) || n != 0 {
 		p.failure = errors.New("unexpected peer payload or socket error during retirement")
@@ -43,7 +61,7 @@ func (p *linuxStopProbe) Revoke(ctx context.Context, g DesktopSocketGrant) error
 }
 func TestLinuxFinishOrder(t *testing.T) {
 	for _, family := range []string{"tcp4", "tcp6"} {
-		for _, scenario := range []string{"connected", "peer-writing", "expired", "mismatch", "owner changed", "address changed", "other interface", "external", "unknown grant"} {
+		for _, scenario := range []string{"connected", "peer-writing", "cancelled bulk", "drained bulk", "wrong socket", "small reply", "expired bulk", "writing", "off", "non-node", "expired", "mismatch", "owner changed", "address changed", "other interface", "external", "unknown grant"} {
 			t.Run(family+"/"+scenario, func(t *testing.T) {
 				// Only the requested loopback addresses are used. No global rules,
 				// interface configuration or external permissions are changed.
@@ -56,18 +74,42 @@ func TestLinuxFinishOrder(t *testing.T) {
 					t.Fatal(e)
 				}
 				defer listener.Close()
+				bulk := scenario == "cancelled bulk" || scenario == "drained bulk" || scenario == "small reply" || scenario == "wrong socket" || scenario == "expired bulk" || scenario == "writing" || scenario == "off" || scenario == "non-node"
+				var keeper *desktopSocketKeeper
 				d := net.Dialer{Timeout: time.Second, Control: func(_, _ string, c syscall.RawConn) error {
 					var x error
 					e := c.Control(func(fd uintptr) {
 						x = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "lo")
 					})
-					return errors.Join(e, x)
+					if err := errors.Join(e, x); err != nil || !bulk {
+						return err
+					}
+					// Like the protected client, bind explicitly before the permit.
+					ip := netip.MustParseAddr("127.0.0.1")
+					if family == "tcp6" {
+						ip = netip.IPv6Loopback()
+					}
+					for range 8 {
+						port := desktopLinuxAvailablePort("32768 60999", "1024", "")
+						if port == 0 {
+							return errors.New("no port")
+						}
+						var err error
+						keeper, _, err = desktopSocketBindTCPPort(c, ip, port)
+						if !errors.Is(err, syscall.EADDRINUSE) {
+							return err
+						}
+					}
+					return syscall.EADDRINUSE
 				}}
 				stream, e := d.DialContext(t.Context(), family, listener.Addr().String())
 				if e != nil {
 					t.Fatal(e)
 				}
 				defer stream.Close()
+				if keeper != nil {
+					defer keeper.Close()
+				}
 				other, e := listener.Accept()
 				if e != nil {
 					t.Fatal(e)
@@ -96,6 +138,9 @@ func TestLinuxFinishOrder(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				owner := new(DesktopLinuxSocketPolicy)
+				if bulk && scenario != "non-node" {
+					owner.nft = &desktopLinuxNFT{TableName: desktopLinuxNodeTable(owner.capture)}
+				}
 				owner.observed.Store(time.Now().UnixMilli())
 				owner.current.Store(true)
 				owner.options.PrivateDestinations = []DesktopLinuxSocketDestination{{Network: "tcp", Address: remote}}
@@ -105,13 +150,80 @@ func TestLinuxFinishOrder(t *testing.T) {
 				b := &DesktopSocketBroker{ctx: ctx, capture: owner.capture, policy: r, owner: owner.owner, current: func() bool { return true }}
 				c := &desktopImportedTCP{TCPConn: tcp, remote: remote}
 				q := &desktopSocketPeer{}
-				s := &desktopSocket{ctx: ctx, cancel: cancel, broker: b, conn: c, network: "tcp", id: g.SocketID, binding: binding, remote: remote, local: local, sourceFile: file,
+				s := &desktopSocket{keeper: keeper, ctx: ctx, cancel: cancel, broker: b, conn: c, network: "tcp", id: g.SocketID, binding: binding, remote: remote, local: local, sourceFile: file,
 					operation: make(chan struct{}), done: make(chan struct{}), peers: map[netip.AddrPort]*desktopSocketPeer{remote: q}}
 				b.sockets = map[*desktopSocket]struct{}{s: {}}
 				now := time.Now()
 				q.valid = true
 				want := 0
 				switch scenario {
+				case "cancelled bulk", "drained bulk", "small reply", "wrong socket", "expired bulk", "writing", "off", "non-node":
+					body := make([]byte, 64<<10)
+					if scenario == "small reply" {
+						body = body[:32]
+					}
+					if n, err := other.Write(body); err != nil || n != len(body) {
+						t.Fatal("queued response", n, err)
+					}
+					if scenario == "drained bulk" {
+						if _, err := io.ReadFull(tcp, body); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						// Wait for actual queued data rather than a scheduling delay.
+						until := time.Now().Add(time.Second)
+						for {
+							var queued int
+							if e = raw.Control(func(h uintptr) { queued, _ = unix.IoctlGetInt(int(h), unix.TIOCINQ) }); e != nil {
+								t.Fatal(e)
+							}
+							if queued >= len(body) {
+								break
+							}
+							if time.Now().After(until) {
+								t.Fatal("missing test response")
+							}
+							time.Sleep(time.Millisecond)
+						}
+					}
+					if scenario != "cancelled bulk" {
+						want = 1
+					}
+					switch scenario {
+					case "writing":
+						// Fill a local direction with a bounded write. A real unacknowledged
+						// upload and an unread reply must not be discarded together.
+						if e := other.(*net.TCPConn).SetReadBuffer(4096); e != nil {
+							t.Fatal(e)
+						}
+						if e := tcp.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); e != nil {
+							t.Fatal(e)
+						}
+						if _, e := tcp.Write(make([]byte, 4<<20)); e != nil && !errors.Is(e, os.ErrDeadlineExceeded) {
+							t.Fatal(e)
+						}
+						var pending int
+						var ended bool
+						if e = raw.Control(func(h uintptr) {
+							pending, _ = unix.IoctlGetInt(int(h), unix.TIOCOUTQ)
+							ended = desktopEndUnreadTCP(int(h), keeper, local)
+						}); e != nil || pending <= 0 || ended {
+							t.Fatal("pending write changed", pending, ended, e)
+						}
+						return
+					case "wrong socket":
+						otherFile, e := os.Open(os.DevNull)
+						if e != nil {
+							t.Fatal(e)
+						}
+						s.keeper = &desktopSocketKeeper{file: otherFile, fixedTCP: local}
+					case "expired bulk":
+						now = now.Add(-time.Minute)
+						want = 0
+					case "off":
+						owner.options.HostProtectionOff = true
+						want = 0
+					}
 				case "connected":
 					want = 1
 				case "peer-writing":
@@ -154,6 +266,9 @@ func TestLinuxFinishOrder(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("shutdown did not complete")
 				}
+				if r.reset != (scenario == "cancelled bulk") {
+					t.Fatalf("unexpected termination for %s: reset=%t", scenario, r.reset)
+				}
 				if r.failure != nil || r.revokes != 1 || !r.retained || r.notices != want {
 					t.Fatalf("peer completion before revoke got %d want %d, revokes %d, held %t, error %v", r.notices, want, r.revokes, r.retained, r.failure)
 				}
@@ -161,6 +276,32 @@ func TestLinuxFinishOrder(t *testing.T) {
 					t.Fatal("retained after socket retirement")
 				}
 			})
+		}
+	}
+}
+
+func TestTCPPortChoice(t *testing.T) {
+	for _, item := range []struct {
+		bounds, min, reserved string
+		usable                bool
+	}{
+		{"32768 60999\n", "1024\n", "\n", true},
+		{"32768 60999", "1024", "49000-50000", false},
+		{"34567 35000", "0", "", false},
+		{"45000 40000", "0", "", false},
+		{"22 65535", "0", "", false},
+		{"32768 65536", "0", "", false},
+		{"32768 65535", "45000", "", false},
+		{"invalid", "0", "", false},
+		{"32768 65535", "invalid", "", false},
+	} {
+		port := desktopLinuxAvailablePort(item.bounds, item.min, item.reserved)
+		if item.usable {
+			if port < 32768 || port > 60999 {
+				t.Fatal("outside local allocation range", port)
+			}
+		} else if port != 0 {
+			t.Fatal("an uncertain range must use the kernel allocator")
 		}
 	}
 }

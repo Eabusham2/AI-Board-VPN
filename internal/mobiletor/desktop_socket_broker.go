@@ -532,7 +532,13 @@ func (b *DesktopSocketBroker) dialContext(ctx context.Context, network, address 
 				return err
 			}
 		} else {
-			if err := s.adoptRetained(desktopSocketBindTCP(raw, s.binding.LocalAddress)); err != nil {
+			bind := desktopSocketBindTCP
+			if owner, ok := b.policy.(interface {
+				bindNodeTCP(syscall.RawConn, netip.Addr) (*desktopSocketKeeper, netip.AddrPort, error)
+			}); ok && s.sourceFile != nil && s.applicationCurrent == nil && s.scopedPolicy == nil && s.parent == nil {
+				bind = owner.bindNodeTCP
+			}
+			if err := s.adoptRetained(bind(raw, s.binding.LocalAddress)); err != nil {
 				return err
 			}
 		}
@@ -1013,14 +1019,14 @@ func (s *desktopSocket) drain() {
 		if s.network == "tcp" && s.conn != nil && s.scopedPolicy == nil && s.parent == nil &&
 			s.applicationCurrent == nil && len(peers) == 1 && s.sourceFile != nil {
 			if owner, ok := s.policy().(interface {
-				finishSocketWrite(net.Conn, DesktopSocketGrant)
+				finishSocketWrite(net.Conn, DesktopSocketGrant, *desktopSocketKeeper)
 			}); ok {
 				ack, valid := peer.snapshot()
 				g := peer.request
 				if valid && validDesktopSocketReceipt(ack, g, time.Now()) && g.SocketID == s.id &&
 					g.Network == s.network && g.Capture == s.broker.capture && g.Binding == s.binding &&
 					g.Local == s.local && g.Remote == s.remote && !g.Application {
-					owner.finishSocketWrite(s.conn, g)
+					owner.finishSocketWrite(s.conn, g, s.keeper)
 				}
 			}
 		}
