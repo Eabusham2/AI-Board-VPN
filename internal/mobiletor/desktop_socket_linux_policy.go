@@ -678,6 +678,38 @@ func desktopLinuxAvailablePort(span, minimum, reserved string) uint16 {
 	return uint16(start + n.Uint64())
 }
 
+// A reader that just drained a large response may stop between segments.
+// Check for another readable edge after the consumer has gone away. Never
+// read payload, write data, renew the permit or extend its lifetime here.
+// Do this once at final close only, never between reads on an active stream.
+func desktopCheckTCPBurst(fd int, receipt *DesktopSocketReceipt) {
+	unread, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
+	if err != nil || unread != 0 {
+		return
+	}
+	info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO)
+	if err != nil || !desktopRecentTCPReply(info) || info.State != desktopTCPEstablished || info.Unacked != 0 || info.Notsent_bytes != 0 {
+		return
+	}
+	// Allow up to two measured round trips, capped at 10 ms. Leave room
+	// for a fresh lease check even when the kernel rounds the timeout up.
+	timeout := min(10, max(1, int((2*uint64(info.Rtt)+999)/1000)))
+	now := time.Now().UnixMilli()
+	if !receipt.freshAt(now) || !receipt.freshAt(now+int64(timeout)+1) {
+		return
+	}
+	events := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	_, _ = unix.Poll(events[:], timeout)
+}
+
+const desktopTCPEstablished = 1 // Linux TCP_ESTABLISHED
+
+func desktopRecentTCPReply(info *unix.TCPInfo) bool {
+	// A short segment is conclusive only after a sustained transfer. TCP_INFO
+	// measures received bytes on this stream and last-data age in milliseconds.
+	return info.Bytes_received >= 1<<20 && info.Last_data_recv <= 100
+}
+
 // Only final, joined shutdown can reach this code. For a cancelled bulk
 // download Linux normally tells the sender to stop when it discards unread
 // data. The retained guardian file delays that notification past revoke.
@@ -688,9 +720,8 @@ func desktopEndUnreadTCP(fd int, k *desktopSocketKeeper, local netip.AddrPort) b
 	}
 	// Leave short control messages and ordinary half-closes alone.
 	const bulkReply = 16 << 10
-	const established = 1 // Linux TCP_ESTABLISHED
 	unread, e := unix.IoctlGetInt(fd, unix.TIOCINQ)
-	if e != nil || unread < bulkReply {
+	if e != nil || unread <= 0 {
 		return false
 	}
 	pending, e := unix.IoctlGetInt(fd, unix.TIOCOUTQ)
@@ -698,7 +729,8 @@ func desktopEndUnreadTCP(fd int, k *desktopSocketKeeper, local netip.AddrPort) b
 		return false
 	}
 	info, e := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO)
-	if e != nil || info.State != established || info.Unacked != 0 || info.Notsent_bytes != 0 {
+	if e != nil || info.State != desktopTCPEstablished || info.Unacked != 0 || info.Notsent_bytes != 0 ||
+		(unread < bulkReply && !desktopRecentTCPReply(info)) {
 		return false
 	}
 	ctrl, e := k.file.SyscallConn()
@@ -732,8 +764,9 @@ func desktopEndUnreadTCP(fd int, k *desktopSocketKeeper, local netip.AddrPort) b
 // The guardian retains a duplicate of the TCP descriptor until the port
 // is no longer permitted. Closing the final handle may then be too late
 // for the server to receive a close. Notify it before revocation,
-// without a new write, a wait for the peer, or a change to the firewall.
-func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSocketGrant, keeper *desktopSocketKeeper) {
+// without a new write or a change to the firewall.
+func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, ack DesktopSocketReceipt, keeper *desktopSocketKeeper) {
+	g := ack.Grant
 	c, ok := conn.(*desktopImportedTCP)
 	if !ok || c == nil || c.TCPConn == nil || c.remote != g.Remote || g.Network != "tcp" || g.Application ||
 		g.Sequence == 0 || g.Binding.InterfaceName == "" || g.Local.Addr() != g.Binding.LocalAddress ||
@@ -760,9 +793,16 @@ func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, g DesktopSoc
 		if e != nil || device != g.Binding.InterfaceName {
 			return
 		}
-		if p.nft != nil && p.nft.TableName == desktopLinuxNodeTable(p.capture) &&
-			p.Current(g.Capture, g.Binding.Owner) && desktopEndUnreadTCP(fd, keeper, local) {
-			return
+		if keeper != nil && keeper.fixedTCP == local && p.nft != nil && p.nft.TableName == desktopLinuxNodeTable(p.capture) {
+			desktopCheckTCPBurst(fd, &ack)
+			if !p.Current(g.Capture, g.Binding.Owner) || !ack.freshAt(time.Now().UnixMilli()) {
+				return
+			}
+			// Re-read all queue and connection state. A readable event alone
+			// can also be a FIN and can never authorize a reset.
+			if desktopEndUnreadTCP(fd, keeper, local) {
+				return
+			}
 		}
 		// This hint can race with peer closure. Even if it fails we still
 		// revoke and verify the original grant before closing any handles.
