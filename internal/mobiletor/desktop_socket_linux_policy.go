@@ -681,8 +681,8 @@ func desktopLinuxAvailablePort(span, minimum, reserved string) uint16 {
 // A reader that just drained a large response may stop between segments.
 // Check for a final response or acknowledgment after the consumer exits. Never
 // read payload, write data, renew the permit or extend its lifetime here.
-// Do this once at final close only, never between reads on an active stream.
-func desktopCheckTCPBurst(fd int, receipt *DesktopSocketReceipt) {
+// This runs at final close only, never between reads on an active stream.
+func (p *DesktopLinuxSocketPolicy) desktopCheckTCPBurst(fd int, receipt *DesktopSocketReceipt) {
 	unread, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
 	if err != nil {
 		return
@@ -695,18 +695,66 @@ func desktopCheckTCPBurst(fd int, receipt *DesktopSocketReceipt) {
 	if timeout == 0 {
 		return
 	}
-	event := int16(unix.POLLIN)
-	if info.Unacked == 1 {
-		// Already queued bytes can predate the last write. POLLIN could
-		// return immediately without its ACK. Wait only for this short
-		// acknowledgment window or an earlier peer close, whichever comes
-		// first. Never delay an unsent write or a multi-segment upload.
-		event = unix.POLLRDHUP
-	} else if unread > 0 {
+	if unread == 0 {
+		events := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, e := unix.Poll(events[:], timeout)
+		if e != nil || n != 1 || events[0].Revents != unix.POLLIN {
+			return
+		}
+	}
+	if info.Unacked != 1 {
 		return
 	}
-	events := [1]unix.PollFd{{Fd: int32(fd), Events: event}}
-	_, _ = unix.Poll(events[:], timeout)
+	// A short final write may need a delayed ACK even when the receive
+	// queue is already readable. Only follow that ACK when there is
+	// confirmed unread data and the application has stopped both directions.
+	unread, err = unix.IoctlGetInt(fd, unix.TIOCINQ)
+	if err != nil || unread <= 0 {
+		return
+	}
+	p.desktopWaitFinalACK(fd, receipt, info)
+}
+
+const desktopTCPRecentMS = 100
+
+// Cap the time at the earlier of the original connection's retransmission
+// interval and the live-response window. Recheck the outstanding bytes
+// with backoff and stop immediately on shutdown. This path does not read
+// application data, rearm the network lease or delay its expiration.
+func (p *DesktopLinuxSocketPolicy) desktopWaitFinalACK(fd int, receipt *DesktopSocketReceipt, info *unix.TCPInfo) {
+	budget := min(time.Duration(info.Rto)*time.Microsecond, desktopTCPRecentMS*time.Millisecond)
+	if budget <= 0 || info.Snd_mss == 0 {
+		return
+	}
+	until := time.Now().Add(budget)
+	step := min(4*time.Millisecond, max(time.Millisecond, time.Duration(info.Rtt)*time.Microsecond))
+	var timer *time.Timer
+	for {
+		if !p.Current(receipt.Grant.Capture, receipt.Grant.Binding.Owner) {
+			return
+		}
+		pending, err := unix.IoctlGetInt(fd, unix.TIOCOUTQ)
+		if err != nil || pending <= 0 || uint64(pending) > uint64(info.Snd_mss) {
+			return
+		}
+		now := time.Now()
+		pause := min(step, until.Sub(now))
+		if pause <= 0 || !receipt.freshAt(now.UnixMilli()) || !receipt.freshAt(now.Add(pause+time.Millisecond).UnixMilli()) {
+			return
+		}
+		if timer == nil {
+			timer = time.NewTimer(pause)
+		} else {
+			timer.Reset(pause)
+		}
+		select {
+		case <-p.monitorStop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		step = min(2*step, 8*time.Millisecond)
+	}
 }
 
 func desktopBurstWait(info *unix.TCPInfo, receipt *DesktopSocketReceipt, now int64) int {
@@ -730,7 +778,7 @@ const desktopTCPEstablished = 1 // Linux TCP_ESTABLISHED
 func desktopRecentTCPReply(info *unix.TCPInfo) bool {
 	// A short segment is conclusive only after a sustained transfer. TCP_INFO
 	// measures received bytes on this stream and last-data age in milliseconds.
-	return info.Bytes_received >= 1<<20 && info.Last_data_recv <= 100
+	return info.Bytes_received >= 1<<20 && info.Last_data_recv <= desktopTCPRecentMS
 }
 
 // Only final, joined shutdown can reach this code. For a cancelled bulk
@@ -817,7 +865,7 @@ func (p *DesktopLinuxSocketPolicy) finishSocketWrite(conn net.Conn, ack DesktopS
 			return
 		}
 		if keeper != nil && keeper.fixedTCP == local && p.nft != nil && p.nft.TableName == desktopLinuxNodeTable(p.capture) {
-			desktopCheckTCPBurst(fd, &ack)
+			p.desktopCheckTCPBurst(fd, &ack)
 			if !p.Current(g.Capture, g.Binding.Owner) || !ack.freshAt(time.Now().UnixMilli()) {
 				return
 			}

@@ -61,7 +61,7 @@ func (p *linuxStopProbe) Revoke(ctx context.Context, g DesktopSocketGrant) error
 }
 func TestLinuxFinishOrder(t *testing.T) {
 	for _, family := range []string{"tcp4", "tcp6"} {
-		for _, scenario := range []string{"connected", "peer-writing", "stream stopped", "stream complete", "stream EOF", "stream expired", "cancelled bulk", "drained bulk", "wrong socket", "small reply", "expired bulk", "writing", "off", "non-node", "expired", "mismatch", "owner changed", "address changed", "other interface", "external", "unknown grant"} {
+		for _, scenario := range []string{"connected", "peer-writing", "late ack", "drained late ack", "stream stopped", "stream complete", "stream EOF", "stream expired", "cancelled bulk", "drained bulk", "wrong socket", "small reply", "expired bulk", "writing", "off", "non-node", "expired", "mismatch", "owner changed", "address changed", "other interface", "external", "unknown grant"} {
 			t.Run(family+"/"+scenario, func(t *testing.T) {
 				// Only the requested loopback addresses are used. No global rules,
 				// interface configuration or external permissions are changed.
@@ -74,7 +74,7 @@ func TestLinuxFinishOrder(t *testing.T) {
 					t.Fatal(e)
 				}
 				defer listener.Close()
-				streaming := scenario == "stream stopped" || scenario == "stream complete" || scenario == "stream EOF" || scenario == "stream expired"
+				streaming := scenario == "late ack" || scenario == "drained late ack" || scenario == "stream stopped" || scenario == "stream complete" || scenario == "stream EOF" || scenario == "stream expired"
 				bulk := streaming || scenario == "cancelled bulk" || scenario == "drained bulk" || scenario == "small reply" || scenario == "wrong socket" || scenario == "expired bulk" || scenario == "writing" || scenario == "off" || scenario == "non-node"
 				var keeper *desktopSocketKeeper
 				d := net.Dialer{Timeout: time.Second, Control: func(_, _ string, c syscall.RawConn) error {
@@ -225,7 +225,7 @@ func TestLinuxFinishOrder(t *testing.T) {
 						owner.options.HostProtectionOff = true
 						want = 0
 					}
-				case "stream stopped", "stream complete", "stream EOF", "stream expired":
+				case "stream stopped", "stream complete", "stream EOF", "stream expired", "late ack", "drained late ack":
 					// The reader may have consumed every full burst when the user
 					// cancels. There may be only a final short segment in flight.
 					if e := other.SetWriteDeadline(time.Now().Add(time.Second)); e != nil {
@@ -244,6 +244,30 @@ func TestLinuxFinishOrder(t *testing.T) {
 						}
 					}
 					switch scenario {
+					case "late ack", "drained late ack":
+						// The peer can defer the ACK for a short final request. Make it
+						// independent of the arrival of additional response data.
+						if scenario == "late ack" {
+							if _, err := other.Write(chunk[:1100]); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							want = 1
+						}
+						peerFD, err := other.(*net.TCPConn).SyscallConn()
+						if err != nil {
+							t.Fatal(err)
+						}
+						var setErr error
+						if err := peerFD.Control(func(fd uintptr) { setErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_QUICKACK, 0) }); err != nil || setErr != nil {
+							t.Fatal(err, setErr)
+						}
+						if _, err := tcp.Write(chunk[:25]); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := io.ReadFull(other, chunk[:25]); err != nil {
+							t.Fatal(err)
+						}
 					case "stream EOF":
 						if err := other.(*net.TCPConn).CloseWrite(); err != nil {
 							t.Fatal(err)
@@ -304,7 +328,7 @@ func TestLinuxFinishOrder(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("shutdown did not complete")
 				}
-				if r.reset != (scenario == "cancelled bulk" || scenario == "stream stopped") {
+				if r.reset != (scenario == "cancelled bulk" || scenario == "stream stopped" || scenario == "late ack") {
 					t.Fatalf("unexpected termination for %s: reset=%t", scenario, r.reset)
 				}
 				if r.failure != nil || r.revokes != 1 || !r.retained || r.notices != want {
